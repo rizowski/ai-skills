@@ -5,6 +5,10 @@ Read this the first time in a session that you ask me to close tasks.
 A task is ready to close when all of its PRs are merged, or closed on purpose and
 replaced. Check this against the PR, not against a worker's claim.
 
+Under one PR per feature, a task's PR is the feature PR. The task is ready to close only
+when that PR is merged. Each task comment names the feature branch, and later the PR. A
+task with no PR yet never counts as "all PRs merged".
+
 ## The question
 
 - Ask in the same message as your next report, without waiting for me to ask.

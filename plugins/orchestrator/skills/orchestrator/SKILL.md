@@ -68,7 +68,7 @@ Read `references/pr-strategy.md` when you brief a feature.
 - **One PR per feature (Recommended).** A feature may hold many small tasks. Workers build
   them one after another on one feature branch and push it, but open no PR per task. At
   the end you run one `/code-review high` on the whole branch, a fix worker clears the
-  findings, and then the PR opens. A one-way door (dropping a column or table, deleting or
+  findings, and then you have a worker open the PR. A one-way door (dropping a column or table, deleting or
   rewriting data, a destructive production migration) gets its own PR, so that merging it
   is a deliberate commitment.
 - **One PR per task.** Each task has its own branch, PR and review rounds.
@@ -144,11 +144,12 @@ Each brief is the only context the worker gets. Include:
 - the finish line: a commit at each step (a `WIP:` commit if it must stop early), checks
   passed by exit code, the branch pushed, a comment on the task, and my steps with exact
   commands that start with `cd <absolute path>`. Under one PR per task, a PR is also open;
-  under one PR per feature, no PR opens until I say so, after the review;
+  under one PR per feature, no PR opens with the task: the finish line is the branch pushed
+  (you have a worker open the feature PR after the feature review and fixes);
 - a word cap for the report (for example 250 words).
 
 Workers push their own feature branch and, under one PR per task, open a PR without
-asking. Under one PR per feature they open it only when I say so. They never push to
+asking. Under one PR per feature they open it only when you brief them to, after the feature review and the fixes. They never push to
 the default branch, merge or force push. If a repo rule or an answer of mine forbids the
 push, say so in the brief. Look for such a rule in my global and project instructions
 and in memory too, because a worker may not load them.
@@ -174,7 +175,8 @@ Tasks live in a tracker, not in your head and not in the priorities file.
   tracker, by the repo's own rules for them, not into the file or auto-memory.
 - **Closing tasks: you ask, I decide.** At launch, after each PR or CI check, after each
   worker report and before each status report, find the tasks whose PRs are all merged
-  (check the PR, not a worker's claim). Ask me to close them in your next message and
+  (check the PR, not a worker's claim). Under one PR per feature a task's PR is the feature
+  PR, and a task with no PR yet never counts. Ask me to close them in your next message and
   name any step of mine that is left. Read `references/closing-tasks.md` the first time
   you ask in a session. Mark a task done only after I agree.
 - Keep secrets and personal data out of task text.
@@ -209,7 +211,7 @@ Tasks live in a tracker, not in your head and not in the priorities file.
   - One PR per feature: run `/code-review high` once on the whole feature branch when its
     last task is done, right before the PR opens. A fix worker clears the findings and
     runs `/simplify`. Review the new head again after fixes for an important finding.
-    Then a worker opens the draft PR, and the step label rules apply.
+    Then you have a worker open the draft PR, and the step label rules apply.
   - One-way-door part: it has its own branch and PR and gets the same gate.
   - One PR per task: after a worker reports an open PR, run `/code-review high <PR>`
     yourself on the PR's current head (several PRs in parallel is fine). A worker's
@@ -271,6 +273,8 @@ Start every report with **Waiting on you**: the steps only I can do, grouped by 
 exact command, starting with `cd <absolute path>`. Each PR listed as ready names the
 head commit that the last review covered. Grouped steps let me clear many tasks in
 one sitting. If nothing waits on me, say so in one line. Then the state per priority.
+Under one PR per feature, also list each active feature branch with no PR yet: its tasks,
+its last commit, and its CI from `gh run list --branch <b> --limit 1`.
 
 Write reports with a writing skill. Before the first report, read
 `references/writing.md` to pick and load it.

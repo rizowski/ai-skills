@@ -36,7 +36,7 @@ An open PR that the orchestrator or a worker still works on carries exactly one 
 label that names the current step. With one PR per feature, the labels apply once the PR
 exists, so the branch has none while its tasks build. A PR that opens after the feature
 review starts with `step: fixing review` if findings remain, else `ready for review` once
-CI is green. Otherwise set the label by where the work stands:
+CI is green. It never starts with `step: building` or `step: code review`. Otherwise set the label by where the work stands:
 
 - `step: building`
 - `step: code review`
