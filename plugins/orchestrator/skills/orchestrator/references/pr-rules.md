@@ -8,12 +8,14 @@ Evidence images and videos are never committed on the PR branch and never appear
 diff. They are only displayed in the PR body.
 
 Under one PR per feature no PR exists while the tasks build. Each UI task captures its
-evidence when it is built and saves it in one absolute folder, `$(git rev-parse --git-common-dir)/orchestrator-evidence/<branch with / replaced by ->/` (shared by all worktrees of the repo, never committed), and reports the paths. The
+evidence when it is built and saves it in one absolute folder, `<main checkout>/.orchestrator-evidence/<branch with / replaced by ->/` (the main checkout is the first `worktree` line of `git worktree list --porcelain`; shared by all worktrees, never committed, and not under `.git`, which a background worker may not write to), and reports the paths. If the repo does not ignore `.orchestrator-evidence/`, the worker adds it to `$(git rev-parse --git-common-dir)/info/exclude`. The
 worker that opens the PR takes the After again from the final head (or confirms each saved
 After still matches it) before it pushes `pr-evidence-<n>`. Then it pushes the files to the
 evidence branch and embeds them in the PR body, before the PR is marked ready.
 Under one PR per task there is no saved folder: the worker pushes `pr-evidence-<n>` and
-embeds the evidence when it opens the PR.
+embeds the evidence when it opens the PR. A worker that runs after the PR is open (a fix for CI,
+a conflict or review comments) takes the After again for any visible change, updates
+`pr-evidence-<n>` and the PR body, and names the PR in its report and tracker comment.
 
 Each PR gets its own orphan branch, `pr-evidence-<pr number>`. One branch per PR, because
 workers cannot share one evidence branch: only one worktree can check out a branch, and a

@@ -19,6 +19,8 @@ Use `general-purpose` or a project specialist when a task needs MCP tools (cloud
 
 A worker is done when its work is committed, the checks pass by exit code, its feature branch is pushed with a pull request open (or with no PR, when the brief says "Open no PR."), the tracker task has a comment, and its report lists the user's steps with exact commands. Workers never push to the default branch, merge a pull request or force push. The orchestrator reviews every worker PR itself with `/code-review high <PR>` (a worker's own `/code-review` forks and returns too late), sends confirmed findings to a fix worker that runs `/simplify`, and reviews again after fixes. It reports a PR as ready to merge only after this, and names the reviewed head commit.
 
+Review gates depend on the PR strategy in the priorities file. Under one PR per task, the orchestrator reviews each PR after its worker reports it. Under one PR per feature, it reviews the whole feature branch once, when the last task is done, before any PR exists. Under both, a worker opens the PR as a draft, and the orchestrator runs `gh pr ready` only when review, evidence and CI are done.
+
 ## Models
 
 The orchestrator runs best on Opus with Fable 5.2 as the advisor. A skill cannot set either, so the launch report says which one is missing:

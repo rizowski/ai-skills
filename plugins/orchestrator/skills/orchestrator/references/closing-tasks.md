@@ -7,7 +7,7 @@ replaced. Check this against the PR, not against a worker's claim.
 
 Under one PR per feature, a task's PRs are the feature PR plus any one-way-door PR it
 owns. The task is ready to close only when all of them are merged (or closed on purpose and
-replaced). Each task comment names the feature branch, and later the PR. A task whose
+replaced). Each task comment names the feature branch. After the feature PR opens, the orchestrator comments its URL on every task of the feature. A task whose
 one-way-door part has no PR yet is not ready to close, and a task with no PR yet never
 counts as "all PRs merged".
 
