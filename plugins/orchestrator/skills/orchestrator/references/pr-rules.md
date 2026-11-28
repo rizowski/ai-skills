@@ -8,7 +8,7 @@ Evidence images and videos are never committed on the PR branch and never appear
 diff. They are only displayed in the PR body.
 
 Under one PR per feature no PR exists while the tasks build. Each UI task captures its
-evidence when it is built and saves it in one absolute folder, `<main checkout>/.orchestrator-evidence/<branch with / replaced by ->/` (the main checkout is the first `worktree` line of `git worktree list --porcelain`; shared by all worktrees, never committed, and not under `.git`, which a background worker may not write to), and reports the paths. If the repo does not ignore `.orchestrator-evidence/`, the worker adds it to `$(git rev-parse --git-common-dir)/info/exclude`. The
+evidence when it is built and saves it in one absolute folder, `<main checkout>/.orchestrator-evidence/<branch with / replaced by ->/` (the main checkout is the first `worktree` line of `git worktree list --porcelain`; shared by all worktrees, never committed, and not under `.git`, which a background worker may not write to), and reports the paths. The orchestrator adds `.orchestrator-evidence/` to `.git/info/exclude` once, at launch, if the repo does not ignore it. Workers never write under `.git`; they only check that the folder is ignored and report if not. The
 worker that opens the PR takes the After again from the final head (or confirms each saved
 After still matches it) before it pushes `pr-evidence-<n>`. Then it pushes the files to the
 evidence branch and embeds them in the PR body, before the PR is marked ready.
@@ -56,7 +56,7 @@ transition (worker start, review start, fix start, done):
 ## Draft rule
 
 Workers open every PR with `gh pr create --draft`, under both strategies. The orchestrator
-runs `gh pr ready <n>` when review, evidence and CI are done, right before the
+runs `gh pr ready <n>` when review, any re-review of new code commits, evidence and CI are done, right before the
 `ready for review` label.
 
 ## Ask for review

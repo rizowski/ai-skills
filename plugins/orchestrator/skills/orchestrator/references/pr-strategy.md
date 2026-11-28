@@ -33,13 +33,14 @@ A part that cannot be undone cleanly once it runs gets its own PR. The feature P
 dropping a column or table, deleting or rewriting data, a destructive production
 migration. Merging that PR is then a deliberate commitment. Keep it out of the feature
 branch, and run the same review gate on it. A task that needs the one-way-door change to
-work is not part of the feature; it goes into the one-way-door PR. That PR targets main and
-is cut from origin/main after the feature PR merges. If its commits were built earlier on a
-branch from the feature branch, make a new branch from origin/main and cherry-pick them;
-never rebase and force push. Until the PR opens, track the part in its task, not as a PR.
-It opens only after the feature PR merges, so it never waits on merge order.
+work is not part of the feature; it goes into the one-way-door PR. That PR targets main. The
+one-way-door work is built only after the feature PR merges, on a branch from origin/main;
+never rebase and force push. Its build workers get "Open no PR."; the orchestrator runs
+`/code-review high` on that branch; then one worker gets "Open the draft PR.". Its evidence
+folder is named by its own branch. Until the PR opens, track the part in its task, not as a
+PR. It opens only after the feature PR merges, so it never waits on merge order.
 
-Under this strategy a task's PRs are the feature PR plus any one-way-door PR it owns, so a
+Under this strategy a task's PRs are the feature PR plus any one-way-door PR it owns (a task moved wholly into the one-way-door PR has that PR alone), so a
 task is ready to close only when all of them are merged, and a one-way-door part with no PR yet is not ready (see `references/closing-tasks.md`).
 
 ## One PR per task

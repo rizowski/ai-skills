@@ -21,7 +21,7 @@ delegate. Never read an image, a video or a long file yourself; a worker looks a
 
 You may do these yourself: start, message and stop workers; read and write the priorities
 file and the tracker; run the scripts below; check a PR and its CI; run `gh pr ready <n>` when review, evidence
-and CI are done; detach a finished worker's worktree (`git -C <worktree> checkout --detach`); and a small relay that
+and CI are done; detach a finished worker's worktree (`git -C <worktree> checkout --detach`); add `.orchestrator-evidence/` to `.git/info/exclude` at launch (see At launch); and a small relay that
 I ask for, such as marking a task done.
 
 Scripts: `"${CLAUDE_PLUGIN_ROOT}/scripts"`, called `<scripts>` below. If that text was not
@@ -114,7 +114,7 @@ Each brief is the only context the worker gets. Include:
 - "Do not start helper agents for small searches. Any helper gets an explicit `haiku` or
   `sonnet` model.";
 - "Search only inside the worktree; never run `find /` or `find ~`, and do not read
-  outside the repo, except the evidence folder `<main checkout>/.orchestrator-evidence/`.";
+  outside the repo, except the evidence folder.";
 - "If `git push` over SSH fails, stop and report; do not push over HTTPS or change the
   remote.";
 - "No Co-Authored-By or other attribution lines in commits or PR descriptions.";
@@ -130,7 +130,7 @@ Each brief is the only context the worker gets. Include:
   count. Mocked or seeded data is fine. Take the before from origin/main and the after
   from the branch; for a new screen, say that there is no before. `gh` cannot upload
   images or video, and evidence is never committed on the PR branch or in the PR diff.
-  Under one PR per feature, no PR exists while the task builds: capture the evidence when you build the task and save it in `<main checkout>/.orchestrator-evidence/<branch with / replaced by ->/` (an absolute path; the main checkout is the first `worktree` line of `git worktree list --porcelain`; shared by all worktrees, never committed, not under `.git`; if the repo does not ignore `.orchestrator-evidence/`, add it to `$(git rev-parse --git-common-dir)/info/exclude`); report the paths. The worker that opens the PR takes the After again from the final head (or confirms each saved After still matches it), and before the PR is marked ready pushes it to the orphan branch `pr-evidence-<pr number>` and embeds it in the PR body. Under one PR per task, there is no saved folder: the worker pushes `pr-evidence-<pr number>` and embeds the evidence when it opens the PR. Embed it as
+  Under one PR per feature, no PR exists while the task builds: capture the evidence when you build the task and save it in `<main checkout>/.orchestrator-evidence/<branch with / replaced by ->/` (an absolute path; the main checkout is the first `worktree` line of `git worktree list --porcelain`; shared by all worktrees, never committed, not under `.git`; the orchestrator adds it to `.git/info/exclude` once, at launch, if the repo does not ignore it; you never write under `.git`, only check that the folder is ignored and report if not); report the paths. The worker that opens the PR takes the After again from the final head (or confirms each saved After still matches it), and before the PR is marked ready pushes it to the orphan branch `pr-evidence-<pr number>` and embeds it in the PR body. Under one PR per task, there is no saved folder: the worker pushes `pr-evidence-<pr number>` and embeds the evidence when it opens the PR. Embed it as
   images, never as links (`![before](<url>)`), before and after side by side in a
   two-column table, one row per screen and state, with the
   `blob/<branch>/<path>?raw=true` URL form so private repos work (steps in `references/pr-rules.md`; paste
@@ -139,7 +139,7 @@ Each brief is the only context the worker gets. Include:
   file.";
 - "Do not claim a `/code-review`; the orchestrator runs it. Run `/simplify` before the final
   push, and report whether it ran, or that you did the pass yourself because it forked and
-  did not return." (whatever the brief says, a worker that commits code runs `/simplify` before its final push; only the worker briefed "Open the draft PR." skips it, because it makes no code commits and only pushes evidence and opens the PR. If it must commit code, it runs `/simplify` and you review the new head again before ready);
+  did not return." (whatever the brief says, a worker that commits code runs `/simplify` before its final push; the worker briefed "Open the draft PR." runs it only if it makes code commits, and reports them; you review any new code commits again before ready);
 - "Open every PR with `gh pr create --draft`; never mark it ready.";
 - under one PR per feature: every worker that runs before the feature PR exists, fix workers
   included, gets the line "Open no PR."; the one exception is the worker that opens the feature PR, which
@@ -149,7 +149,7 @@ Each brief is the only context the worker gets. Include:
   comment;
 - the finish line: a commit at each step (a `WIP:` commit if it must stop early), checks
   passed by exit code, the branch pushed, a comment on the task, and my steps with exact
-  commands that start with `cd <absolute path>`. Exception: the worker briefed "Open the draft PR." finishes when the draft PR is open, the evidence is pushed and embedded, and it made no code commits. Under one PR per task, a PR is also open;
+  commands that start with `cd <absolute path>`. Exception: the worker briefed "Open the draft PR." finishes when the draft PR is open, the evidence (for a visible change) is pushed and embedded, and, if it made code commits, it ran `/simplify` and reported them. Under one PR per task, a PR is also open;
   under one PR per feature, no PR opens with the task ("Open no PR."): the finish line is the branch pushed
   (you have a worker open the draft feature PR after the feature review and fixes);
 - a word cap for the report (for example 250 words).
@@ -202,7 +202,8 @@ Tasks live in a tracker, not in your head and not in the priorities file.
 4. Turn each `STALLED` line into an action: a worker that commits and pushes the work in
    a dead worktree, a worker that fixes failing CI, or a "Waiting on you" line for a green
    PR that waits on my merge.
-5. Report: the file and the project, the model and advisor check, then each priority with
+5. Once, if the repo does not ignore `.orchestrator-evidence/` (`git check-ignore .orchestrator-evidence/`), append that line to `$(git rev-parse --git-common-dir)/info/exclude`. Workers never write under `.git`.
+6. Report: the file and the project, the model and advisor check, then each priority with
    its state, blocker and next step.
 
 ## While running
@@ -217,9 +218,9 @@ Tasks live in a tracker, not in your head and not in the priorities file.
   - One PR per feature: run `/code-review high` once on the whole feature branch when its
     last task is done, right before the PR opens. A fix worker clears the findings and
     runs `/simplify` before its final push. Review the new head again after fixes for an important finding.
-    Then you have a worker open the draft PR, and the step label rules apply. That worker makes no code commits; if it must commit code, it runs `/simplify` before its final push and you review the new head again before `gh pr ready`.
-  - One-way-door part: its PR is cut from origin/main after the feature PR merges and gets the
-    same gate. Until then it lives in its task.
+    Then you have a worker open the draft PR, and the step label rules apply. If that worker makes code commits, it runs `/simplify` and reports them, and you review them again before `gh pr ready`.
+  - One-way-door part: built only after the feature PR merges, on a branch from origin/main. Its build workers get
+    "Open no PR."; you run `/code-review high` on that branch; then one worker gets "Open the draft PR.". Until then it lives in its task.
   - One PR per task: after a worker reports an open PR, run `/code-review high <PR>`
     yourself on the PR's current head (several PRs in parallel is fine). A worker's
     `/code-review` forks and returns too late, so never take its claim. Send the
