@@ -18,3 +18,10 @@ make each read cost more, and they go stale while the tracker moves on.
    it.
 6. Write the new file in the shape that the skill gives, and set "Last updated".
 7. Run the sweep again and check that it no longer warns.
+
+## Header
+
+The header has two lines: `Last updated: <date>. Tracker: <tracker and project>.` and
+`PR strategy: <one PR per feature | one PR per task>`. When a file has no `PR strategy:`
+line, ask once (see "PR strategy" in the skill), add the line, and keep the default, one
+PR per feature, if there is no answer. Keep the migration under 40 lines with it.
