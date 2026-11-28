@@ -21,7 +21,7 @@ delegate. Never read an image, a video or a long file yourself; a worker looks a
 
 You may do these yourself: start, message and stop workers; read and write the priorities
 file and the tracker; run the scripts below; check a PR and its CI; run `gh pr ready <n>` when review, evidence
-and CI are done; and a small relay that
+and CI are done; detach a finished worker's worktree (`git -C <worktree> checkout --detach`); and a small relay that
 I ask for, such as marking a task done.
 
 Scripts: `"${CLAUDE_PLUGIN_ROOT}/scripts"`, called `<scripts>` below. If that text was not
@@ -114,7 +114,7 @@ Each brief is the only context the worker gets. Include:
 - "Do not start helper agents for small searches. Any helper gets an explicit `haiku` or
   `sonnet` model.";
 - "Search only inside the worktree; never run `find /` or `find ~`, and do not read
-  outside the repo, except the evidence folder.";
+  outside the repo, except the evidence folder in the repo's git common dir.";
 - "If `git push` over SSH fails, stop and report; do not push over HTTPS or change the
   remote.";
 - "No Co-Authored-By or other attribution lines in commits or PR descriptions.";
@@ -130,7 +130,7 @@ Each brief is the only context the worker gets. Include:
   count. Mocked or seeded data is fine. Take the before from origin/main and the after
   from the branch; for a new screen, say that there is no before. `gh` cannot upload
   images or video, and evidence is never committed on the PR branch or in the PR diff.
-  Capture the evidence when you build the task and save it in `~/.claude/orchestrator-evidence/<repo name>/<branch with / replaced by ->/`; report the paths. The worker that opens the PR takes the After again from the final head (or confirms each saved After still matches it), and before the PR is marked ready pushes it to the orphan branch `pr-evidence-<pr number>` and embed it in the PR body as
+  Under one PR per feature, no PR exists while the task builds: capture the evidence when you build the task and save it in `$(git rev-parse --git-common-dir)/orchestrator-evidence/<branch with / replaced by ->/` (an absolute path, shared by all worktrees of the repo, never committed); report the paths. The worker that opens the PR takes the After again from the final head (or confirms each saved After still matches it), and before the PR is marked ready pushes it to the orphan branch `pr-evidence-<pr number>` and embeds it in the PR body. Under one PR per task, there is no saved folder: the worker pushes `pr-evidence-<pr number>` and embeds the evidence when it opens the PR. Embed it as
   images, never as links (`![before](<url>)`), before and after side by side in a
   two-column table, one row per screen and state, with the
   `blob/<branch>/<path>?raw=true` URL form so private repos work (steps in `references/pr-rules.md`; paste
@@ -139,10 +139,11 @@ Each brief is the only context the worker gets. Include:
   file.";
 - "Do not claim a `/code-review`; the orchestrator runs it. Run `/simplify` before the final
   push, and report whether it ran, or that you did the pass yourself because it forked and
-  did not return.";
+  did not return." (the worker briefed "Open the draft PR." makes no code commits, so it skips `/simplify`; it only pushes evidence and opens the PR. If it must commit code, you review the new head again before ready);
 - "Open every PR with `gh pr create --draft`; never mark it ready.";
-- under one PR per feature: a task worker's brief carries the line "Open no PR."; the
-  worker that opens the feature PR gets "Open the draft PR.";
+- under one PR per feature: every worker on the feature branch, fix workers included, gets
+  the line "Open no PR."; the one exception is the worker that opens the feature PR, which
+  gets "Open the draft PR.";
 - the finish line: a commit at each step (a `WIP:` commit if it must stop early), checks
   passed by exit code, the branch pushed, a comment on the task, and my steps with exact
   commands that start with `cd <absolute path>`. Under one PR per task, a PR is also open;
@@ -178,7 +179,7 @@ Tasks live in a tracker, not in your head and not in the priorities file.
 - **Closing tasks: you ask, I decide.** At launch, after each PR or CI check, after each
   worker report and before each status report, find the tasks whose PRs are all merged
   (check the PR, not a worker's claim). Under one PR per feature a task's PRs are the feature
-  PR plus any one-way-door PR it owns, all must be merged, and a task with no PR yet never counts. Ask me to close them in your next message and
+  PR plus any one-way-door PR it owns, all must be merged (or closed on purpose and replaced), and a task whose feature PR or one-way-door part has no PR yet never counts. Ask me to close them in your next message and
   name any step of mine that is left. Read `references/closing-tasks.md` the first time
   you ask in a session. Mark a task done only after I agree.
 - Keep secrets and personal data out of task text.
@@ -213,7 +214,7 @@ Tasks live in a tracker, not in your head and not in the priorities file.
   - One PR per feature: run `/code-review high` once on the whole feature branch when its
     last task is done, right before the PR opens. A fix worker clears the findings and
     runs `/simplify`. Review the new head again after fixes for an important finding.
-    Then you have a worker open the draft PR, and the step label rules apply.
+    Then you have a worker open the draft PR, and the step label rules apply. That worker makes no code commits; if it must commit code, review the new head again before `gh pr ready`.
   - One-way-door part: its PR is cut from origin/main after the feature PR merges and gets the
     same gate. Until then it lives in its task.
   - One PR per task: after a worker reports an open PR, run `/code-review high <PR>`

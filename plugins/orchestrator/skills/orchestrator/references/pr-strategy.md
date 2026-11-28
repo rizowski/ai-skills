@@ -37,10 +37,10 @@ work is not part of the feature; it goes into the one-way-door PR. That PR targe
 is cut from origin/main after the feature PR merges. If its commits were built earlier on a
 branch from the feature branch, make a new branch from origin/main and cherry-pick them;
 never rebase and force push. Until the PR opens, track the part in its task, not as a PR.
-When it opens, it carries `step: waiting on merge order` until the feature PR merges.
+It opens only after the feature PR merges, so it never waits on merge order.
 
 Under this strategy a task's PRs are the feature PR plus any one-way-door PR it owns, so a
-task is ready to close only when all of them are merged (see `references/closing-tasks.md`).
+task is ready to close only when all of them are merged, and a one-way-door part with no PR yet is not ready (see `references/closing-tasks.md`).
 
 ## One PR per task
 

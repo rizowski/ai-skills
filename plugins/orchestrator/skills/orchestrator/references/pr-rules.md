@@ -8,11 +8,12 @@ Evidence images and videos are never committed on the PR branch and never appear
 diff. They are only displayed in the PR body.
 
 Under one PR per feature no PR exists while the tasks build. Each UI task captures its
-evidence when it is built and saves it in one absolute folder outside the repo,
-`~/.claude/orchestrator-evidence/<repo name>/<branch with / replaced by ->/`, and reports the paths. The
+evidence when it is built and saves it in one absolute folder, `$(git rev-parse --git-common-dir)/orchestrator-evidence/<branch with / replaced by ->/` (shared by all worktrees of the repo, never committed), and reports the paths. The
 worker that opens the PR takes the After again from the final head (or confirms each saved
 After still matches it) before it pushes `pr-evidence-<n>`. Then it pushes the files to the
 evidence branch and embeds them in the PR body, before the PR is marked ready.
+Under one PR per task there is no saved folder: the worker pushes `pr-evidence-<n>` and
+embeds the evidence when it opens the PR.
 
 Each PR gets its own orphan branch, `pr-evidence-<pr number>`. One branch per PR, because
 workers cannot share one evidence branch: only one worktree can check out a branch, and a
@@ -38,14 +39,13 @@ An open PR that the orchestrator or a worker still works on carries exactly one 
 label that names the current step. With one PR per feature, the labels apply once the PR
 exists, so the branch has none while its tasks build. The feature PR opens as a draft with `step: building` while the evidence is pushed and CI
 runs. When evidence and green CI are in place, the orchestrator runs `gh pr ready <n>` and
-swaps the label for `ready for review`. A one-way-door PR carries `step: waiting on merge
-order` until the feature PR merges. Otherwise set the label by where the work stands:
+swaps the label for `ready for review`. Set the label by where the work stands:
 
 - `step: building`
 - `step: code review`
 - `step: fixing review`
 - `step: design pass`
-- `step: waiting on merge order`
+- `step: waiting on merge order` (the general label for any PR that must wait for another PR)
 
 Create a missing label with `gh label create "<name>" --force`. Change the label at each
 transition (worker start, review start, fix start, done):
