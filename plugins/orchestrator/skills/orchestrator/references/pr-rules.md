@@ -8,9 +8,11 @@ Evidence images and videos are never committed on the PR branch and never appear
 diff. They are only displayed in the PR body.
 
 Under one PR per feature no PR exists while the tasks build. Each UI task captures its
-evidence when it is built and keeps the files outside the repo, in a scratch folder named
-by the feature branch. When the PR opens, and before it is marked ready, push the files to
-the evidence branch and embed them in the PR body.
+evidence when it is built and saves it in one absolute folder outside the repo,
+`~/.claude/orchestrator-evidence/<repo name>/<branch with / replaced by ->/`, and reports the paths. The
+worker that opens the PR takes the After again from the final head (or confirms each saved
+After still matches it) before it pushes `pr-evidence-<n>`. Then it pushes the files to the
+evidence branch and embeds them in the PR body, before the PR is marked ready.
 
 Each PR gets its own orphan branch, `pr-evidence-<pr number>`. One branch per PR, because
 workers cannot share one evidence branch: only one worktree can check out a branch, and a
@@ -34,9 +36,10 @@ Check: `gh pr diff <n> --name-only` lists no image or video file.
 
 An open PR that the orchestrator or a worker still works on carries exactly one `step:`
 label that names the current step. With one PR per feature, the labels apply once the PR
-exists, so the branch has none while its tasks build. A PR that opens after the feature
-review starts with `step: fixing review` if findings remain, else `ready for review` once
-CI is green. It never starts with `step: building` or `step: code review`. Otherwise set the label by where the work stands:
+exists, so the branch has none while its tasks build. The feature PR opens as a draft with `step: building` while the evidence is pushed and CI
+runs. When evidence and green CI are in place, the orchestrator runs `gh pr ready <n>` and
+swaps the label for `ready for review`. A one-way-door PR carries `step: waiting on merge
+order` until the feature PR merges. Otherwise set the label by where the work stands:
 
 - `step: building`
 - `step: code review`
@@ -50,8 +53,9 @@ transition (worker start, review start, fix start, done):
 
 ## Draft rule
 
-Workers open PRs as drafts. The orchestrator runs `gh pr ready <n>` only after review,
-evidence and CI are done.
+Workers open every PR with `gh pr create --draft`, under both strategies. The orchestrator
+runs `gh pr ready <n>` when review, evidence and CI are done, right before the
+`ready for review` label.
 
 ## Ask for review
 

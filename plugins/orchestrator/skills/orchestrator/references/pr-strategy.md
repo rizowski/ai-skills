@@ -16,7 +16,7 @@ Write the answer as the `PR strategy:` header line. With no answer, write `PR st
 
 1. Pick one feature branch from origin/main. Name it in every brief.
 2. Workers build the tasks one after another on that branch. Each commits, pushes the
-   branch, comments on its task and opens no PR. Only one worker edits the branch at a time.
+   branch, comments on its task and opens no PR (its brief says "Open no PR."). Only one worker edits the branch at a time.
    Each worker has its own worktree, and a worktree cannot check out a branch that another
    worktree holds. So the orchestrator detaches the finished worker's worktree
    (`git -C <worktree> checkout --detach`) before the next worker or a fix worker starts.
@@ -24,19 +24,23 @@ Write the answer as the `PR strategy:` header line. With no answer, write `PR st
 3. When the last task is done, run `/code-review high` on the whole branch.
 4. A fix worker clears the confirmed findings and runs `/simplify`. Review the new head
    again after a fix for an important finding.
-5. The orchestrator has a worker open the draft PR, after the feature review and the fixes. The draft rule, the evidence rules and the step labels
+5. The orchestrator has a worker open the draft PR (its brief says "Open the draft PR."; `gh pr create --draft`), after the feature review and the fixes. The draft rule, the evidence rules and the step labels
    (`references/pr-rules.md`) apply from here.
 
 ## One-way doors
 
-A part that cannot be undone cleanly once it runs gets its own branch and PR. Its branch starts from the feature branch, or from origin/main once the feature PR has merged. It merges after the feature PR, and it carries `step: waiting on merge order` until then. Examples:
+A part that cannot be undone cleanly once it runs gets its own PR. The feature PR merges first. Examples:
 dropping a column or table, deleting or rewriting data, a destructive production
 migration. Merging that PR is then a deliberate commitment. Keep it out of the feature
-branch, and run the same review gate on it. A task that depends on a one-way-door change
-waits until that PR merges, or builds on its branch and merges after it.
+branch, and run the same review gate on it. A task that needs the one-way-door change to
+work is not part of the feature; it goes into the one-way-door PR. That PR targets main and
+is cut from origin/main after the feature PR merges. If its commits were built earlier on a
+branch from the feature branch, make a new branch from origin/main and cherry-pick them;
+never rebase and force push. Until the PR opens, track the part in its task, not as a PR.
+When it opens, it carries `step: waiting on merge order` until the feature PR merges.
 
-Under this strategy a task's PR is the feature PR, so a task is ready to close only when
-the feature PR is merged (see `references/closing-tasks.md`).
+Under this strategy a task's PRs are the feature PR plus any one-way-door PR it owns, so a
+task is ready to close only when all of them are merged (see `references/closing-tasks.md`).
 
 ## One PR per task
 
