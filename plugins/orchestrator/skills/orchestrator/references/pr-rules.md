@@ -7,6 +7,11 @@ When you brief a worker on a visible change, or when a PR changes step, read thi
 Evidence images and videos are never committed on the PR branch and never appear in the PR
 diff. They are only displayed in the PR body.
 
+Under one PR per feature no PR exists while the tasks build. Each UI task captures its
+evidence when it is built and keeps the files outside the repo, in a scratch folder named
+by the feature branch. When the PR opens, and before it is marked ready, push the files to
+the evidence branch and embed them in the PR body.
+
 Each PR gets its own orphan branch, `pr-evidence-<pr number>`. One branch per PR, because
 workers cannot share one evidence branch: only one worktree can check out a branch, and a
 push guard can allow only `git push origin <branch>`.
@@ -29,8 +34,9 @@ Check: `gh pr diff <n> --name-only` lists no image or video file.
 
 An open PR that the orchestrator or a worker still works on carries exactly one `step:`
 label that names the current step. With one PR per feature, the labels apply once the PR
-exists, so the branch has none while its tasks build. Set `step: building` or
-`step: code review` when the PR opens, by where the work stands:
+exists, so the branch has none while its tasks build. A PR that opens after the feature
+review starts with `step: fixing review` if findings remain, else `ready for review` once
+CI is green. Otherwise set the label by where the work stands:
 
 - `step: building`
 - `step: code review`
@@ -41,6 +47,11 @@ exists, so the branch has none while its tasks build. Set `step: building` or
 Create a missing label with `gh label create "<name>" --force`. Change the label at each
 transition (worker start, review start, fix start, done):
 `gh pr edit <n> --remove-label "<old>" --add-label "<new>"`.
+
+## Draft rule
+
+Workers open PRs as drafts. The orchestrator runs `gh pr ready <n>` only after review,
+evidence and CI are done.
 
 ## Ask for review
 

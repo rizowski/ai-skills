@@ -62,7 +62,8 @@ PR strategy: <one PR per feature | one PR per task>
 
 The strategy says when a PR opens. At launch, if the file header has no `PR strategy:`
 line, ask once with `AskUserQuestion`, then record the answer in the header. If I give no
-answer, use one PR per feature. Read `references/pr-strategy.md` when you brief a feature.
+answer, write the default line `PR strategy: one PR per feature`, so I am asked only once.
+Read `references/pr-strategy.md` when you brief a feature.
 
 - **One PR per feature (Recommended).** A feature may hold many small tasks. Workers build
   them one after another on one feature branch and push it, but open no PR per task. At
@@ -128,7 +129,9 @@ Each brief is the only context the worker gets. Include:
   count. Mocked or seeded data is fine. Take the before from origin/main and the after
   from the branch; for a new screen, say that there is no before. `gh` cannot upload
   images or video, and evidence is never committed on the PR branch or in the PR diff.
-  Push it to the orphan branch `pr-evidence-<pr number>` and embed it in the PR body as
+  Capture the evidence when you build the task; before a PR exists, keep the files
+  outside the repo in a scratch folder named by the branch. When the PR opens, and
+  before it is marked ready, push it to the orphan branch `pr-evidence-<pr number>` and embed it in the PR body as
   images, never as links (`![before](<url>)`), before and after side by side in a
   two-column table, one row per screen and state, with the
   `blob/<branch>/<path>?raw=true` URL form so private repos work (steps in `references/pr-rules.md`; paste
@@ -139,9 +142,9 @@ Each brief is the only context the worker gets. Include:
   push, and report whether it ran, or that you did the pass yourself because it forked and
   did not return.";
 - the finish line: a commit at each step (a `WIP:` commit if it must stop early), checks
-  passed by exit code, the branch pushed and a PR open (with one PR per feature: the
-  branch pushed and no PR opened until I say so, after the review), a comment on the task, and my
-  steps with exact commands that start with `cd <absolute path>`;
+  passed by exit code, the branch pushed, a comment on the task, and my steps with exact
+  commands that start with `cd <absolute path>`. Under one PR per task, a PR is also open;
+  under one PR per feature, no PR opens until I say so, after the review;
 - a word cap for the report (for example 250 words).
 
 Workers push their own feature branch and, under one PR per task, open a PR without
@@ -202,17 +205,19 @@ Tasks live in a tracker, not in your head and not in the priorities file.
 - Before each status report, run the launch command of step 1 again instead of separate
   `gh` calls, and read the tasks you report on, so the report and the tracker agree. Show
   the `SPEND:` line in the report.
-- **Review gate.** With one PR per feature, run `/code-review high` once on the whole
-  feature branch when its last task is done, right before the PR opens. A fix worker
-  clears the findings and runs `/simplify`; review the new head again after fixes for an
-  important finding. Then a worker opens the draft PR, and the step label rules apply. A
-  one-way-door part has its own branch and PR and gets the same gate. With one PR per
-  task, after a worker reports an open PR, run `/code-review high <PR>` yourself
-  on the PR's current head (several PRs in parallel is fine). A worker's `/code-review`
-  forks and returns too late, so never take its claim. Send the confirmed findings to a fix
-  worker, who fixes them and runs `/simplify` (the pass itself, if the skill forks and does
-  not return, and says so). After fix commits for any important finding, review the new
-  head again. Report a PR as ready to merge only after this.
+- **Review gate.** Follow the strategy in the priorities file.
+  - One PR per feature: run `/code-review high` once on the whole feature branch when its
+    last task is done, right before the PR opens. A fix worker clears the findings and
+    runs `/simplify`. Review the new head again after fixes for an important finding.
+    Then a worker opens the draft PR, and the step label rules apply.
+  - One-way-door part: it has its own branch and PR and gets the same gate.
+  - One PR per task: after a worker reports an open PR, run `/code-review high <PR>`
+    yourself on the PR's current head (several PRs in parallel is fine). A worker's
+    `/code-review` forks and returns too late, so never take its claim. Send the
+    confirmed findings to a fix worker, who fixes them and runs `/simplify` (the pass
+    itself, if the skill forks and does not return, and says so). After fix commits for
+    any important finding, review the new head again. Report a PR as ready to merge only
+    after this.
 - Before you report a UI PR as ready or as waiting on merge, confirm that the PR diff
   has no evidence files (`gh pr diff <n> --name-only`), that the PR body embeds both the
   before and the after recording or image, and that the worker described what each shows. You do not open them. If one is missing, send the work back to the worker.

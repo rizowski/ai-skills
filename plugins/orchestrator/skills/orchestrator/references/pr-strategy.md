@@ -28,7 +28,8 @@ Write the answer as the `PR strategy:` header line. With no answer, use one PR p
 A part that cannot be undone cleanly once it runs gets its own branch and PR. Examples:
 dropping a column or table, deleting or rewriting data, a destructive production
 migration. Merging that PR is then a deliberate commitment. Keep it out of the feature
-branch, and run the same review gate on it.
+branch, and run the same review gate on it. A task that depends on a one-way-door change
+waits until that PR merges, or builds on its branch and merges after it.
 
 ## One PR per task
 
