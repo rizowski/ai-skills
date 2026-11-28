@@ -43,6 +43,7 @@ project. It holds the order of the work, not its state.
 ```markdown
 # Priorities: <project>
 Last updated: <date>. Tracker: <tracker and project>.
+PR strategy: <one PR per feature | one PR per task>
 
 1. **LABEL**: one-line goal. Tasks: <ids>
 
@@ -56,6 +57,20 @@ Last updated: <date>. Tracker: <tracker and project>.
   and I find them. A short file keeps every launch cheap.
 - If the sweep says the file is over the limit, read `references/priorities-file.md` and
   migrate the file once, at that launch.
+
+## PR strategy
+
+The strategy says when a PR opens. At launch, if the file header has no `PR strategy:`
+line, ask once with `AskUserQuestion`, then record the answer in the header. If I give no
+answer, use one PR per feature. Read `references/pr-strategy.md` when you brief a feature.
+
+- **One PR per feature (Recommended).** A feature may hold many small tasks. Workers build
+  them one after another on one feature branch and push it, but open no PR per task. At
+  the end you run one `/code-review high` on the whole branch, a fix worker clears the
+  findings, and then the PR opens. A one-way door (dropping a column or table, deleting or
+  rewriting data, a destructive production migration) gets its own PR, so that merging it
+  is a deliberate commitment.
+- **One PR per task.** Each task has its own branch, PR and review rounds.
 
 ## Models and cost
 
@@ -79,7 +94,8 @@ Last updated: <date>. Tracker: <tracker and project>.
 - **Slice large tasks.** A worker's context grows with every tool call, and every call
   re-reads it, so one long run costs far more than several short ones. A brief that needs
   more than about 60 tool calls is two briefs. Each step ends in a commit, and the next
-  worker starts fresh from the branch and the task comment.
+  worker starts fresh from the branch and the task comment. With one PR per feature, the
+  slices are commits on the same feature branch.
 - **Resume a worker only while its cache is warm** (about 5 minutes) or when you truly
   need its context. Otherwise start a fresh worker that points at the PR or files.
 - **Give each worker its own worktree** (`isolation: "worktree"`).
@@ -123,11 +139,13 @@ Each brief is the only context the worker gets. Include:
   push, and report whether it ran, or that you did the pass yourself because it forked and
   did not return.";
 - the finish line: a commit at each step (a `WIP:` commit if it must stop early), checks
-  passed by exit code, the branch pushed and a PR open, a comment on the task, and my
+  passed by exit code, the branch pushed and a PR open (with one PR per feature: the
+  branch pushed and no PR opened until I say so, after the review), a comment on the task, and my
   steps with exact commands that start with `cd <absolute path>`;
 - a word cap for the report (for example 250 words).
 
-Workers push their own feature branch and open a PR without asking, but never push to
+Workers push their own feature branch and, under one PR per task, open a PR without
+asking. Under one PR per feature they open it only when I say so. They never push to
 the default branch, merge or force push. If a repo rule or an answer of mine forbids the
 push, say so in the brief. Look for such a rule in my global and project instructions
 and in memory too, because a worker may not load them.
@@ -184,7 +202,12 @@ Tasks live in a tracker, not in your head and not in the priorities file.
 - Before each status report, run the launch command of step 1 again instead of separate
   `gh` calls, and read the tasks you report on, so the report and the tracker agree. Show
   the `SPEND:` line in the report.
-- **Review gate.** After a worker reports an open PR, run `/code-review high <PR>` yourself
+- **Review gate.** With one PR per feature, run `/code-review high` once on the whole
+  feature branch when its last task is done, right before the PR opens. A fix worker
+  clears the findings and runs `/simplify`; review the new head again after fixes for an
+  important finding. Then a worker opens the draft PR, and the step label rules apply. A
+  one-way-door part has its own branch and PR and gets the same gate. With one PR per
+  task, after a worker reports an open PR, run `/code-review high <PR>` yourself
   on the PR's current head (several PRs in parallel is fine). A worker's `/code-review`
   forks and returns too late, so never take its claim. Send the confirmed findings to a fix
   worker, who fixes them and runs `/simplify` (the pass itself, if the skill forks and does

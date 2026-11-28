@@ -28,7 +28,9 @@ Check: `gh pr diff <n> --name-only` lists no image or video file.
 ## Step labels
 
 An open PR that the orchestrator or a worker still works on carries exactly one `step:`
-label that names the current step:
+label that names the current step. With one PR per feature, the labels apply once the PR
+exists, so the branch has none while its tasks build. Set `step: building` or
+`step: code review` when the PR opens, by where the work stands:
 
 - `step: building`
 - `step: code review`
