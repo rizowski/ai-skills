@@ -40,7 +40,7 @@ Check: `gh pr diff <n> --name-only` lists no image or video file.
 An open PR that the orchestrator or a worker still works on carries exactly one `step:`
 label that names the current step. With one PR per feature, the labels apply once the PR
 exists, so the branch has none while its tasks build. The feature PR opens as a draft with `step: building` while the evidence is pushed and CI
-runs. When evidence and green CI are in place, the orchestrator runs `gh pr ready <n>` and
+runs. When the evidence and green CI are in place, and any code commits made after the review were reviewed again, the orchestrator runs `gh pr ready <n>` and
 swaps the label for `ready for review`. Set the label by where the work stands:
 
 - `step: building`

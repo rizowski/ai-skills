@@ -130,7 +130,7 @@ Each brief is the only context the worker gets. Include:
   count. Mocked or seeded data is fine. Take the before from origin/main and the after
   from the branch; for a new screen, say that there is no before. `gh` cannot upload
   images or video, and evidence is never committed on the PR branch or in the PR diff.
-  Under one PR per feature, no PR exists while the task builds: capture the evidence when you build the task and save it in `<main checkout>/.orchestrator-evidence/<branch with / replaced by ->/` (an absolute path; the main checkout is the first `worktree` line of `git worktree list --porcelain`; shared by all worktrees, never committed, not under `.git`; the orchestrator adds it to `.git/info/exclude` once, at launch, if the repo does not ignore it; you never write under `.git`, only check that the folder is ignored and report if not); report the paths. The worker that opens the PR takes the After again from the final head (or confirms each saved After still matches it), and before the PR is marked ready pushes it to the orphan branch `pr-evidence-<pr number>` and embeds it in the PR body. Under one PR per task, there is no saved folder: the worker pushes `pr-evidence-<pr number>` and embeds the evidence when it opens the PR. Embed it as
+  Under one PR per feature, no PR exists while the task builds: capture the evidence when you build the task and save it in `<main checkout>/.orchestrator-evidence/<branch with / replaced by ->/` (an absolute path; the main checkout is the first `worktree` line of `git worktree list --porcelain`; shared by all worktrees, never committed, not under `.git`; the orchestrator adds it to `.git/info/exclude` once, at launch, if the repo does not ignore it; you never write under `.git`, only check that the folder is ignored and report if not; you may write to that folder, not only read it; if the sandbox refuses the write, save inside your worktree under an ignored path and report that path, so the worker that opens the draft PR collects it); report the paths. The worker that opens the PR takes the After again from the final head (or confirms each saved After still matches it), and before the PR is marked ready pushes it to the orphan branch `pr-evidence-<pr number>` and embeds it in the PR body. Under one PR per task, there is no saved folder: the worker pushes `pr-evidence-<pr number>` and embeds the evidence when it opens the PR. Embed it as
   images, never as links (`![before](<url>)`), before and after side by side in a
   two-column table, one row per screen and state, with the
   `blob/<branch>/<path>?raw=true` URL form so private repos work (steps in `references/pr-rules.md`; paste
@@ -141,9 +141,9 @@ Each brief is the only context the worker gets. Include:
   push, and report whether it ran, or that you did the pass yourself because it forked and
   did not return." (whatever the brief says, a worker that commits code runs `/simplify` before its final push; the worker briefed "Open the draft PR." runs it only if it makes code commits, and reports them; you review any new code commits again before ready);
 - "Open every PR with `gh pr create --draft`; never mark it ready.";
-- under one PR per feature: every worker that runs before the feature PR exists, fix workers
-  included, gets the line "Open no PR."; the one exception is the worker that opens the feature PR, which
-  gets "Open the draft PR.". A worker that runs after the PR is open (a fix for CI, a conflict
+- under one PR per feature: every worker that runs before the PR for its branch exists, fix workers
+  included, gets the line "Open no PR." (this covers the feature branch, and the build workers of a one-way-door branch before its PR); the one exception is the worker that opens that PR, which
+  gets "Open the draft PR.". A worker that runs after the PR for its branch is open (a fix for CI, a conflict
   or review comments) does not get "Open no PR.": its brief names the PR, and it updates
   `pr-evidence-<n>` and the PR body for any visible change and puts the PR in its tracker
   comment;
@@ -184,7 +184,7 @@ Tasks live in a tracker, not in your head and not in the priorities file.
   (check the PR, not a worker's claim). Under one PR per feature a task's PRs are the feature
   PR plus any one-way-door PR it owns, all must be merged (or closed on purpose and replaced), and a task whose feature PR or one-way-door part has no PR yet never counts. Ask me to close them in your next message and
   name any step of mine that is left. Read `references/closing-tasks.md` the first time
-  you ask in a session. Mark a task done only after I agree.
+  you ask in a session. A task that was moved wholly into a one-way-door PR, with no part left in the feature PR, closes on that PR alone. Mark a task done only after I agree.
 - Keep secrets and personal data out of task text.
 
 ## At launch
@@ -202,7 +202,7 @@ Tasks live in a tracker, not in your head and not in the priorities file.
 4. Turn each `STALLED` line into an action: a worker that commits and pushes the work in
    a dead worktree, a worker that fixes failing CI, or a "Waiting on you" line for a green
    PR that waits on my merge.
-5. Once, if the repo does not ignore `.orchestrator-evidence/` (`git check-ignore .orchestrator-evidence/`), append that line to `$(git rev-parse --git-common-dir)/info/exclude`. Workers never write under `.git`.
+5. Once, if the repo does not ignore `.orchestrator-evidence/` (`git check-ignore .orchestrator-evidence/`), append that line to `$(git rev-parse --git-common-dir)/info/exclude`. Run this check again before you brief the first evidence worker in each repo, not only at launch. Workers never write under `.git`.
 6. Report: the file and the project, the model and advisor check, then each priority with
    its state, blocker and next step.
 
@@ -218,7 +218,7 @@ Tasks live in a tracker, not in your head and not in the priorities file.
   - One PR per feature: run `/code-review high` once on the whole feature branch when its
     last task is done, right before the PR opens. A fix worker clears the findings and
     runs `/simplify` before its final push. Review the new head again after fixes for an important finding.
-    Then you have a worker open the draft PR, and the step label rules apply. If that worker makes code commits, it runs `/simplify` and reports them, and you review them again before `gh pr ready`.
+    Then you have a worker open the draft PR, and the step label rules apply. After the draft PR opens, you comment its URL on every task of the feature. If that worker makes code commits, it runs `/simplify` and reports them, and you review them again before `gh pr ready`.
   - One-way-door part: built only after the feature PR merges, on a branch from origin/main. Its build workers get
     "Open no PR."; you run `/code-review high` on that branch; then one worker gets "Open the draft PR.". Until then it lives in its task.
   - One PR per task: after a worker reports an open PR, run `/code-review high <PR>`
@@ -282,10 +282,10 @@ exact command, starting with `cd <absolute path>`. Each PR listed as ready names
 head commit that the last review covered. Grouped steps let me clear many tasks in
 one sitting. If nothing waits on me, say so in one line. Then the state per priority.
 Under one PR per feature, also list each active feature branch with no PR yet: its tasks,
-its last commit, and its CI. For this, one `gh run list --branch <b> --commit <sha> --json workflowName,status,conclusion`
+its last commit, and its CI. For this, one `gh run list --branch <b> --commit <sha> --json workflowName,status,conclusion,createdAt`
 call per such branch (with <sha> the branch head) is allowed, as an exception to "instead of separate `gh` calls". A repo
 whose CI runs only on pull_request has no CI for such a branch; then say "no CI until the PR
-opens", not green. The list shows one run per workflow for the head sha. Report green only when every workflow on the head completed with success; a run that is still in progress is "running".
+opens", not green. Take the newest run per workflowName (by createdAt). The head sha comes from the last worker report, or from the origin ref that the sweep fetched. Report green only when every workflow on the head completed with success; a run that is still in progress is "running".
 
 Write reports with a writing skill. Before the first report, read
 `references/writing.md` to pick and load it.
