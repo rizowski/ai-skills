@@ -21,9 +21,9 @@ disallowed-tools: Edit Write NotebookEdit
 
 This skill writes a bug report. It does not fix the bug, and it does not change code.
 
-`../feature-planning/issue-filing.md` has the shared rules: the repository facts, the group choice, related issues, the bug template and the approval step. Read it before step 1.
+Plugin folder: `"${CLAUDE_PLUGIN_ROOT}"`, called `<plugin>` below. If that text was not replaced with a path, use `"${CLAUDE_SKILL_DIR}/../.."`, or the newest version under `~/.claude/plugins/cache/rizo-ai-skills/issue-planning/`.
 
-Plugin folder: `"${CLAUDE_PLUGIN_ROOT}"`, called `<plugin>` below. If that text was not replaced with a path, use `"${CLAUDE_SKILL_DIR}/../.."`.
+`<plugin>/skills/feature-planning/issue-filing.md` has the shared rules: the repository facts, the group choice, related issues, the bug template and the approval step. Read it before step 1.
 
 ## Tools
 

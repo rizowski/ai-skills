@@ -17,7 +17,7 @@ const ARGS =
         try {
           return JSON.parse(args);
         } catch {
-          return args;
+          throw new Error("issue-intake: args is not valid JSON");
         }
       })()
     : args;
@@ -31,9 +31,17 @@ for (const key of ["repo", "title", "summary"]) {
     throw new Error(`issue-intake requires args.${key} as a string`);
   }
 }
+if (!/^[^/\s]+\/[^/\s]+$/.test(ARGS.repo)) {
+  throw new Error("issue-intake: args.repo must be owner/name (it has no \"/\")");
+}
+// A string or a list of strings. Anything else gives an empty list.
+const toList = (v) =>
+  (Array.isArray(v) ? v : typeof v === "string" ? [v] : []).filter(
+    (x) => typeof x === "string" && x.trim(),
+  );
 const group = typeof ARGS.group === "string" && ARGS.group ? ARGS.group : null;
-const paths = Array.isArray(ARGS.paths) ? ARGS.paths : [];
-const keywords = Array.isArray(ARGS.keywords) ? ARGS.keywords : [];
+const paths = toList(ARGS.paths);
+const keywords = toList(ARGS.keywords);
 
 const request = [
   `Kind: ${kind}`,
@@ -109,19 +117,34 @@ const codeTask =
     : "Find the code that most likely runs on the path of this fault: the screen or route, the endpoint, the data access. Note any obvious cause, but do not claim it is confirmed.";
 
 phase("Scout");
+// A failed scout gives null, so it cannot reject `parallel` and lose the other result.
+const orNull = async (run, name) => {
+  try {
+    return await run();
+  } catch (e) {
+    log(`${name} failed: ${e && e.message ? e.message : e}`);
+    return null;
+  }
+};
 const [board, code] = await parallel([
   () =>
-    agent(`Find GitHub issues that duplicate or relate to this ${kind}.\n\n${request}`, {
-      label: "scout:issues",
-      phase: "Scout",
-      // A plugin agent has a namespaced type.
-      agentType: "issue-planning:issue-scout",
-      schema: BOARD_SCHEMA,
-    }),
+    orNull(() =>
+      agent(`Find GitHub issues that duplicate or relate to this ${kind}.\n\n${request}`, {
+        label: "scout:issues",
+        phase: "Scout",
+        // A plugin agent has a namespaced type.
+        agentType: "issue-planning:issue-scout",
+        schema: BOARD_SCHEMA,
+      }),
+      "issue scout",
+    ),
   () =>
-    agent(
-      `Read-only. Search this repository, starting from the given paths, and from the keywords if no path fits. ${codeTask} Give repository-relative paths. Do not edit anything.\n\n${request}`,
-      { label: "scout:code", phase: "Scout", agentType: "Explore", schema: CODE_SCHEMA },
+    orNull(() =>
+      agent(
+        `Read-only. Search this repository, starting from the given paths, and from the keywords if no path fits. ${codeTask} Give repository-relative paths. Do not edit anything.\n\n${request}`,
+        { label: "scout:code", phase: "Scout", agentType: "Explore", schema: CODE_SCHEMA },
+      ),
+      "code scout",
     ),
 ]);
 

@@ -8,8 +8,6 @@ allowed-tools:
   - Read
   - Workflow
   - Artifact
-  - Skill
-  - Write
   - Bash(gh issue list:*)
   - Bash(gh issue view:*)
   - Bash(gh project list:*)
@@ -27,7 +25,7 @@ This skill plans a feature. It does not build it. The result is one GitHub issue
 
 `issue-filing.md` in this folder has the shared rules: the repository facts, the group choice, related issues, the design artifact, the issue template and the approval step. Read it before step 1.
 
-Plugin folder: `"${CLAUDE_PLUGIN_ROOT}"`, called `<plugin>` below. If that text was not replaced with a path, use `"${CLAUDE_SKILL_DIR}/../.."`.
+Plugin folder: `"${CLAUDE_PLUGIN_ROOT}"`, called `<plugin>` below. If that text was not replaced with a path, use `"${CLAUDE_SKILL_DIR}/../.."`, or the newest version under `~/.claude/plugins/cache/rizo-ai-skills/issue-planning/`.
 
 ## Tools
 
@@ -38,8 +36,8 @@ Use only these tools while this skill runs:
 - AskUserQuestion, for every question to the user
 - Read, to read files in this repository
 - Workflow, only for the `issue-intake` workflow
-- Artifact and Skill (`artifact-design`), only for a design artifact
-- Write, only for the design page, and only in the scratchpad directory
+- Artifact, only for a design artifact
+- Skill (`artifact-design`) and Write, only for the design page, and only in the scratchpad directory. Each use asks for permission.
 
 Do not edit repository files, run other shell commands, start other agents or use other MCP servers. If the plan needs something that these tools cannot give, say so and ask the user.
 
