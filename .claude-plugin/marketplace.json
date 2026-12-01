@@ -9,6 +9,11 @@
       "name": "orchestrator",
       "source": "./plugins/orchestrator",
       "description": "Runs a Claude Code session as an orchestrator: it manages worker subagents against a priorities file, does no task work itself, and shows the project's tracker tasks in a pane."
+    },
+    {
+      "name": "issue-planning",
+      "source": "./plugins/issue-planning",
+      "description": "Plan a feature or write a bug report, ask about every unclear point, and file it as a GitHub issue with links to related issues. It reads the repo's own tracking doc."
     }
   ]
 }
