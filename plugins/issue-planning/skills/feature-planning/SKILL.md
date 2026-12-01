@@ -9,6 +9,7 @@ allowed-tools:
   - Workflow
   - Artifact
   - Skill
+  - Write
   - Bash(gh issue list:*)
   - Bash(gh issue view:*)
   - Bash(gh project list:*)
@@ -72,7 +73,7 @@ If the repository has no groups, leave out `group`. `paths` are the folders that
 
 Also search Hindsight, as "Project memory" in `issue-filing.md` says. A past decision or an open initiative can settle a question before you ask it. It can also show that the idea was tried and dropped.
 
-The workflow returns `duplicates`, `related`, `code` (what exists today, with file paths) and `questions`. Tell the user about any duplicate at once, and ask whether to continue. If the workflow cannot run, search by hand with the read commands from the tracking doc, and ask the questions yourself.
+The workflow returns `issueSearch`, `duplicates`, `related`, `code` (what exists today, with file paths) and `questions`. If `issueSearch` is `"failed"`, or `duplicates` or `related` is null, the issue search did not run. That does not mean there are no duplicates. Search by hand with `gh issue list --search` (with `--state all`) before you continue. If `questions` is null, write the questions yourself from the checklist. Tell the user about any duplicate at once, and ask whether to continue. If the workflow cannot run, search by hand with the read commands from the tracking doc, and ask the questions yourself.
 
 ### 3. Resolve the open points
 

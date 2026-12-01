@@ -45,7 +45,7 @@ Hindsight holds a project memory: past decisions and their reasons, conventions,
 If the tracking doc names no groups, skip this part. Pass no group to the workflow, and add no group label.
 
 1. Find the group that the request touches in the groups table of the tracking doc. Read the `CLAUDE.md` of that group for the project ids. If the request touches two groups, ask which one owns it. If the group is not clear, ask with AskUserQuestion. Never guess.
-2. Look up the Project number with the `gh project list` command from the tracking doc. Keep it for filing. An empty result means the Project does not exist. Stop and tell the user. Do not create a Project or a label.
+2. Look up the Project number with the `gh project list` command from the tracking doc. Keep it for filing. A scope error ("missing required scopes") is not an empty result: stop and tell the user to run `gh auth refresh -s read:project,project`. An empty result means the Project does not exist. Stop and tell the user. Do not create a Project or a label.
 3. A new group needs its label and its Project before the first issue. Tell the user. Do not make them yourself.
 
 ## Find related issues
@@ -167,4 +167,4 @@ Leave out a section that has nothing in it. Steps to reproduce, Expected and Act
 3. Only after "File it": create the issue. Add it to its Project and set its Status. Use the commands from the tracking doc. Pass the body on stdin with `--body-file -`. Then comment on each related issue with the new id.
 4. Report the new issue id and URL, and the ids that got a comment.
 
-To add to an existing issue instead, use `gh issue edit --body-file -` for the body and `gh issue comment` for the note. Ask for the same approval first.
+To add to an existing issue instead, add the new details as a `gh issue comment`. Prefer the comment. `gh issue edit --body-file -` replaces the whole body, so use it only if the body itself must change. Then read the current body first with `gh issue view <number> --json body`, append the new text to it, and pass the combined text. Ask for the same approval first.

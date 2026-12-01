@@ -154,9 +154,11 @@ return {
   kind,
   repo: ARGS.repo,
   group,
+  // "failed" means the issue scout returned nothing. Null lists then do NOT mean "no duplicates".
+  issueSearch: board ? "ok" : "failed",
   duplicates: board?.duplicates ?? null,
   related: board?.related ?? null,
   code: code?.findings ?? null,
   codeNotes: code?.notes ?? null,
-  questions: critic?.questions ?? [],
+  questions: critic?.questions ?? null,
 };

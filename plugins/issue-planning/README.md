@@ -28,6 +28,16 @@ The plugin holds no fact about one repository. At run time the skills read these
 
 If a repository has no tracking doc, the skill asks the user once for the owner, the Projects and the labels. It then offers to write a tracking doc in this format. The skills never create a Project or a label.
 
+## Token scopes
+
+`gh project list` and any Project read or write need the `read:project` scope (and `project` to write). If `gh` reports "missing required scopes", run:
+
+```text
+gh auth refresh -s read:project,project
+```
+
+The issue scout does not read Projects, so the issue search works without these scopes.
+
 ## Hindsight (optional)
 
 The Hindsight steps need the `mcp__hindsight__*` tools. They search the project memory before they ask questions, and they record a filed feature as an initiative. If the tools are missing, the skills skip these steps without an error.
@@ -53,4 +63,4 @@ To enable it for every collaborator of a repository, add `"issue-planning@rizo-a
 
 ## Limits
 
-The skills only read until you approve. They allow the read `gh` commands without a prompt. A `gh` write (create, edit, comment, project item) asks for permission. They never edit repository files, and they never close an issue.
+The skills only read until you approve. They allow the read `gh` commands without a prompt. A `gh` write (create, edit, comment, project item) asks for permission. `bug-report` blocks `Write` and `Edit`. `feature-planning` blocks `Edit` and limits `Write` by its rules to the design page in the scratchpad directory. Neither skill edits repository files, and neither closes an issue.

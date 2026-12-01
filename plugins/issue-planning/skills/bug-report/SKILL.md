@@ -67,7 +67,7 @@ If the repository has no groups, leave out `group`.
 
 Also search Hindsight, as "Project memory" in `issue-filing.md` says. The intended behavior can already be decided, and so can the status code or value that the code must give. A fault that contradicts a recorded decision is a bug. Behavior that matches one is a change request. Say so, and offer `/feature-planning`.
 
-The workflow returns `duplicates`, `related`, `code` (the code that likely runs on this path) and `questions`. Tell the user about a duplicate at once. Ask: add the new details to it, or file a new bug. If the workflow cannot run, search by hand with the read commands from the tracking doc.
+The workflow returns `issueSearch`, `duplicates`, `related`, `code` (the code that likely runs on this path) and `questions`. If `issueSearch` is `"failed"`, or `duplicates` or `related` is null, the issue search did not run. That does not mean there are no duplicates. Search by hand with `gh issue list --search` (with `--state all`) before you continue. If `questions` is null, write the questions yourself from the checklist. Tell the user about a duplicate at once. Ask: add the new details to it, or file a new bug. If the workflow cannot run, search by hand with the read commands from the tracking doc.
 
 ### 3. Fill the gaps
 
