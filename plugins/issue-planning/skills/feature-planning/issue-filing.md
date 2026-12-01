@@ -10,7 +10,7 @@ An issue id looks like `#12`.
 
 ## Read the repository facts
 
-Do this before you ask the user anything. The facts come from the repository you work in, never from this plugin.
+Do this before you ask the user anything. Read the files in one parallel step once you know their names. The facts come from the repository you work in, never from this plugin.
 
 1. Read the work-tracking section of the `CLAUDE.md` at the repository root. It names the tracking doc. In many repositories this is `docs/tracking.md`. When `CLAUDE.md` names none and `AGENTS.md` exists, read `AGENTS.md`.
 2. Read the tracking doc. Look for these facts:
@@ -56,7 +56,7 @@ The `issue-scout` agent defines a duplicate and a related issue. Use the same ru
 
 Links go in two places:
 
-- In the new issue, a `## Related` section with one line per issue: `- #7: blocks this` or `- #9: same sales screen`. GitHub links each `#7` both ways on its own.
+- In the new issue, a `## Related` section with one line per issue: `- #7: blocks this` or `- #9: same settings screen`. GitHub links each `#7` both ways on its own.
 - On each related issue, one comment that says how: `Related: #14 (<title>). <one sentence on how>.`
 
 ## Design artifact
@@ -75,7 +75,7 @@ If the user wants to file the issue before the design exists, write `Design: not
 
 ## Write the issue
 
-- **Title:** short and concrete. For a feature, use the imperative ("Show coil size on the restock list"). For a bug, state the fault ("Restock list shows the wrong coil size").
+- **Title:** short and concrete. For a feature, use the imperative ("Show the order total on the cart page"). For a bug, state the fault ("Cart page shows the wrong order total").
 - **Labels:** use only labels that the tracking doc lists. A feature gets the feature label. A bug gets the bug label. When the repository has groups, add the group label. When it has severity labels, a bug also gets one. Use no other label.
 - **Project and Status:** the group's Project, and the Status for a new issue from the tracking doc (often `Todo`). When the repository has no Project, skip this.
 - **Body:** Markdown. Use the repository template. If the repository has none, use the template below for the kind of request.
