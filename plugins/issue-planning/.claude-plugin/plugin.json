@@ -1,0 +1,8 @@
+{
+  "name": "issue-planning",
+  "version": "0.1.0",
+  "description": "Plan a feature or write a bug report, ask about every unclear point, and file it as a GitHub issue with links to related issues. It reads the repo's own tracking doc for owner, labels, Projects and Status values.",
+  "author": {
+    "name": "rizowski"
+  }
+}

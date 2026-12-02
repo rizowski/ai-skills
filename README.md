@@ -5,6 +5,7 @@ My skills for AI coding agents, packaged as a Claude Code plugin marketplace.
 | Plugin | What it does |
 |---|---|
 | [orchestrator](plugins/orchestrator/skills/orchestrator/SKILL.md) | Runs a Claude Code session as an orchestrator: it manages worker subagents against a priorities file, does no task work itself, and shows the project's tracker tasks in a pane. |
+| [issue-planning](plugins/issue-planning/README.md) | `/feature-planning` and `/bug-report`: plan a feature or write a bug report, ask about every unclear point, and file it as a GitHub issue. It reads the repo's own tracking doc. |
 
 ## Agents
 
