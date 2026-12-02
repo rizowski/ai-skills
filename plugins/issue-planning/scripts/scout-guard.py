@@ -9,7 +9,7 @@ import json
 import re
 import sys
 
-SCOUT = "issue-planning:issue-scout"
+SCOUT = "issue-scout"
 ALLOWED = re.compile(r"^gh issue (list|view)( |$)")
 # Anything that can chain, redirect or substitute another command.
 OPERATORS = re.compile(r"[;&|<>`$()\\\n\r]")
@@ -19,7 +19,11 @@ try:
 except ValueError:
     sys.exit(0)
 
-if data.get("agent_type") != SCOUT:
+agent_type = data.get("agent_type")
+# Docs: a plugin agent reports `plugin:agent`. Accept the bare name too.
+if not isinstance(agent_type, str) or not (
+    agent_type == SCOUT or agent_type.endswith(":" + SCOUT)
+):
     sys.exit(0)
 
 command = ((data.get("tool_input") or {}).get("command") or "").strip()
