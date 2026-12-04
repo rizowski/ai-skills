@@ -191,7 +191,10 @@ else
     [ "$n" -le "$MAX_ROWS" ] && printf '  #%s %s %s %sh %s  %.50s\n' "$num" "$ci" "$draft" "$hours" "$branch" "$title"
     case "$ci" in
       FAILURE | ERROR) stall "PR #$num CI $ci: $branch" ;;
-      SUCCESS) [ "$draft" = "ready" ] && [ "$hours" -gt 24 ] && stall "PR #$num green, unmerged ${hours}h: $branch" ;;
+      SUCCESS)
+        [ "$draft" = "ready" ] && [ "$hours" -gt 24 ] && stall "PR #$num green, unmerged ${hours}h: $branch"
+        [ "$draft" != "ready" ] && [ "$hours" -gt 12 ] && stall "PR #$num green draft, not marked ready (${hours}h since last commit): $branch"
+        ;;
     esac
   done <<EOF
 $PR_DATA

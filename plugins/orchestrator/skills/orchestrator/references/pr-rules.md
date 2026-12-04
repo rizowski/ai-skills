@@ -7,6 +7,16 @@ When you brief a worker on a visible change, or when a PR changes step, read thi
 Evidence images and videos are never committed on the PR branch and never appear in the PR
 diff. They are only displayed in the PR body.
 
+Under one PR per feature no PR exists while the tasks build. Each UI task captures its
+evidence when it is built and saves it in one absolute folder, `<main checkout>/.orchestrator-evidence/<branch with / replaced by ->/` (the main checkout is the first `worktree` line of `git worktree list --porcelain`; shared by all worktrees, never committed, and not under `.git`, which a background worker may not write to), and reports the paths. The orchestrator adds `.orchestrator-evidence/` to `.git/info/exclude` once, at launch, if the repo does not ignore it. Workers never write under `.git`; they only check that the folder is ignored and report if not. The
+worker that opens the PR takes the After again from the final head (or confirms each saved
+After still matches it) before it pushes `pr-evidence-<n>`. Then it pushes the files to the
+evidence branch and embeds them in the PR body, before the PR is marked ready.
+Under one PR per task there is no saved folder: the worker pushes `pr-evidence-<n>` and
+embeds the evidence when it opens the PR. A worker that runs after the PR is open (a fix for CI,
+a conflict or review comments) takes the After again for any visible change, updates
+`pr-evidence-<n>` and the PR body, and names the PR in its report and tracker comment.
+
 Each PR gets its own orphan branch, `pr-evidence-<pr number>`. One branch per PR, because
 workers cannot share one evidence branch: only one worktree can check out a branch, and a
 push guard can allow only `git push origin <branch>`.
@@ -29,18 +39,25 @@ Check: `gh pr diff <n> --name-only` lists no image or video file.
 
 An open PR that the orchestrator or a worker still works on carries exactly one `step:`
 label that names the current step. With one PR per feature, the labels apply once the PR
-exists, so the branch has none while its tasks build. Set `step: building` or
-`step: code review` when the PR opens, by where the work stands:
+exists, so the branch has none while its tasks build. The feature PR opens as a draft with `step: building` while the evidence is pushed and CI
+runs. When the evidence and green CI are in place, and any code commits made after the review were reviewed again, the orchestrator runs `gh pr ready <n>` and
+swaps the label for `ready for review`. Set the label by where the work stands:
 
 - `step: building`
 - `step: code review`
 - `step: fixing review`
 - `step: design pass`
-- `step: waiting on merge order`
+- `step: waiting on merge order` (the general label for any PR that must wait for another PR)
 
 Create a missing label with `gh label create "<name>" --force`. Change the label at each
 transition (worker start, review start, fix start, done):
 `gh pr edit <n> --remove-label "<old>" --add-label "<new>"`.
+
+## Draft rule
+
+Workers open every PR with `gh pr create --draft`, under both strategies. The orchestrator
+runs `gh pr ready <n>` when review, any re-review of new code commits, evidence and CI are done, right before the
+`ready for review` label.
 
 ## Ask for review
 
