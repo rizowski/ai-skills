@@ -14,7 +14,7 @@ make each read cost more, and they go stale while the tracker moves on.
    on its task. Drop a note that the tracker already holds, or that is no longer true.
 4. Move each step that waits on me into "Waiting on you", one line per step, with its
    kind (phone check, merge, deploy, migration, console, decision, close, review) and task id.
-   The line names the exact action and where to do it in plain words.
+   The line is the action, then what happens if it is not done.
 5. A note that belongs to no task: create a task for it, or ask me once whether to drop
    it.
 6. Write the new file in the shape that the skill gives, and set "Last updated".

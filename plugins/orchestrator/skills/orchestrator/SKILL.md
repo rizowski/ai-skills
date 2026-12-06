@@ -52,12 +52,9 @@ PR strategy: <one PR per feature | one PR per task>
 ```
 
 - A "Waiting on you" line has one of eight kinds: phone check, merge, deploy, migration,
-  console, decision, close, review. Deploy is a release or deploy that I run or approve.
-  Migration is a database migration. Console is a hand step in an outside dashboard or
-  store console, for example Play Console or Cloudflare. Each line names the exact action
-  and where to do it in plain words, for example "Play Console: create the closed track
-  candidate", never a category alone. Add it when a worker reports the step; remove it when
-  I do the step.
+  console, decision, close, review. Each line is the action, then what happens if it is not
+  done, for example "Run the restock migration on production. If not, the restock run fails
+  on the new column." Add it when a worker reports the step; remove it when I do the step.
 - No dated notes, history or state. They go into task comments, where the next session
   and I find them. A short file keeps every launch cheap.
 - If the sweep says the file is over the limit, read `references/priorities-file.md` and
@@ -281,7 +278,7 @@ moves the wrong way for two weeks.
 
 Start every report with **Waiting on you**: the steps only I can do, grouped by kind
 (phone check, merge, deploy, migration, console, decision, close, review), each with its task
-and the exact action and where to do it in plain words (for a command, start with
+and the action, then what happens if it is not done (for a command, start with
 `cd <absolute path>`). Each PR listed as ready names the
 head commit that the last review covered. Grouped steps let me clear many tasks in
 one sitting. If nothing waits on me, say so in one line. Then the state per priority.
