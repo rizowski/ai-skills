@@ -210,6 +210,16 @@ If the file has a mistake, the pane shows the mistake and reads no source. It do
 
 Version 2.0.0 removed the pane because it read only the Work MCP server. Version 2.7.0 brought it back with sources per project. Version 3.0.0 removes the `work` source and adds `markdown` and `mcp`. A configuration file that still names `work` is an error.
 
+### Questions
+
+The lower part of the pane lists the questions that you asked in this session, with Claude's answers.
+
+- After each prompt that you type, the small fast model labels it `question` or `task`. A polite request such as "can we add X?" counts as a task. The label runs while the turn runs, so it never delays the prompt. It costs one small model call per prompt.
+- When a turn that answered a question ends, the question appears under the tasks, collapsed, with the newest first. The pane opens if it is closed.
+- Press a question to show or hide the answer. Press `Dismiss` to remove it.
+- Slash commands, `!` shell lines, prompts typed while a turn runs, and prompts from peers, plugins, schedules or notifications are not tracked. An interrupted turn is not tracked.
+- The pane keeps the 10 newest questions for the session. An answer over 6,000 characters is cut, and the full answer stays in the transcript.
+
 ## Updates
 
 Each plugin sets a `version` in its `plugin.json`. An install stays on its copy until that version changes, so bump it with every release.

@@ -651,3 +651,121 @@ test('a gh write right after a read does not read again, and a write after 30 se
   await clock.settle()
   expect(calls).toHaveLength(6)
 })
+
+/** Answers the small model's label for each prompt, and records what it was asked. */
+const labels = (on: Parameters<TestBody>[1], label: string) => {
+  const asked: string[] = []
+  on('model.classify', (_, e) => {
+    asked.push(e.text)
+
+    return { value: label }
+  })
+
+  return asked
+}
+
+const TYPED = { kind: 'composer' } as const
+
+/** Raises one turn of the main loop: the prompt as the person typed it, then the turn's end with `answer`. */
+const turn = async ($: Parameters<TestBody>[0], on: Parameters<TestBody>[1], prompt: string, answer: string, turnId: string) => {
+  await $.prompt.submit({ text: prompt, wait: false, origin: TYPED })
+  await $.turn.complete({ answer, durationMs: 1000, isAborted: false, turnId, reason: 'answer' })
+}
+
+const answerTurns = (on: Parameters<TestBody>[1]) => {
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+  on('turn.complete', (_, e) => ({ text: e.answer }))
+}
+
+test('a question and its answer show under the tasks, collapsed, and expand and dismiss on press', async ($, on) => {
+  const asked = labels(on, 'question')
+  answerTurns(on)
+  const clock = await start($, on, undefined, { '/repo/TASKS.md': '## Doing\n- [ ] One task' })
+  await turn($, on, 'What does ban_time do in pgcat?\nIt keeps failing.', 'It bans a **server** for 60 seconds.', 't1')
+  await clock.settle()
+
+  expect(asked).toHaveLength(1)
+  expect(asked[0]).toContain('A polite request phrased as a question is a task')
+  expect(asked[0]).toContain('What does ban_time do in pgcat?')
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect((await ui.find({ type: 'Text', text: /One task/ }))?.text).toBe('--   One task')
+    expect((await ui.find({ type: 'Text', text: /Questions/ }))?.text).toMatch(/^── Questions \(1\) ─+$/)
+    expect(await ui.find({ type: 'Button', key: 'toggle-t1' })).toEqual(
+      expect.objectContaining({ text: '▸ What does ban_time do in pgcat?' }),
+    )
+    expect(await ui.find({ type: 'Button', key: 'dismiss-t1' })).toBeUndefined()
+
+    await ui.press({ key: 'toggle-t1' })
+    expect(await ui.find({ type: 'Button', key: 'toggle-t1' })).toEqual(
+      expect.objectContaining({ text: '▾ What does ban_time do in pgcat?' }),
+    )
+    expect(await ui.find({ type: 'Markdown', key: 'answer-t1' })).toEqual(
+      expect.objectContaining({ text: 'It bans a **server** for 60 seconds.' }),
+    )
+    await ui.press({ key: 'toggle-t1' })
+    expect(await ui.find({ type: 'Markdown', key: 'answer-t1' })).toBeUndefined()
+    await ui.unmount()
+  }
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'toggle-t1' })
+  await ui.press({ key: 'dismiss-t1' })
+  expect(await ui.find({ type: 'Text', text: /Questions/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Button', key: 'toggle-t1' })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('a task, a polite request the model labels task, is not tracked', async ($, on) => {
+  labels(on, 'task')
+  answerTurns(on)
+  const clock = await start($, on)
+  await turn($, on, 'Can we remove the Work source?', 'Done. I removed it.', 't1')
+  await clock.settle()
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /Questions/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('slash commands, shell lines, notifications, subagent turns, aborted turns and a failed label are not tracked', async ($, on) => {
+  let isFailing = false
+  const asked: string[] = []
+  on('model.classify', (_, e) => {
+    asked.push(e.text)
+
+    return isFailing ? { deny: 'model unavailable' } : { value: 'question' }
+  })
+  answerTurns(on)
+  const clock = await start($, on)
+
+  await turn($, on, '/orch-tasks', 'Opened.', 't1')
+  await turn($, on, '! ls', 'a b', 't2')
+  await $.prompt.submit({ text: 'What finished?', wait: false, origin: { kind: 'task-notification' } })
+  await $.turn.complete({ answer: 'The build.', durationMs: 1, isAborted: false, turnId: 't2b', reason: 'answer' })
+  await $.prompt.submit({ text: 'Why is the sky blue?', wait: false, origin: TYPED })
+  await $.turn.complete({ answer: 'Rayleigh scattering.', durationMs: 1, isAborted: false, turnId: 'a1', reason: 'answer', agentId: 'agent-1' })
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: true, turnId: 't3', reason: 'aborted' })
+  isFailing = true
+  await turn($, on, 'What is a PDB?', 'A PodDisruptionBudget.', 't4')
+  await clock.settle()
+
+  expect(asked).toHaveLength(2)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /Questions/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('the newest question is drawn first, and at most ten are kept', async ($, on) => {
+  labels(on, 'question')
+  answerTurns(on)
+  const clock = await start($, on)
+  for (let i = 1; i <= 12; i += 1) await turn($, on, `Question ${i}?`, `Answer ${i}.`, `t${i}`)
+  await clock.settle()
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /Questions/ }))?.text).toMatch(/^── Questions \(10\)/)
+  expect(await ui.find({ type: 'Button', key: 'toggle-t1' })).toBeUndefined()
+  expect(await ui.find({ type: 'Button', key: 'toggle-t12' })).toEqual(expect.objectContaining({ text: '▸ Question 12?' }))
+  await ui.unmount()
+})

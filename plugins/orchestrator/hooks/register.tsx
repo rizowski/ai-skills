@@ -8,6 +8,8 @@ import { GITHUB_LABEL, loadGithub } from './github'
 import type { GithubCache } from './github'
 import { isRecord } from './json'
 import { loadMarkdown } from './markdown'
+import type { TrackedQuestion } from '../types'
+import { firstLine, MAX_QUESTIONS, notePrompt, takePending, toEntry } from './questions'
 import { clockTime, loadMcp, truncate } from './tasks'
 
 const PANE = 'orchestrator-tasks'
@@ -22,6 +24,14 @@ const GH_WRITE = /\bgh\s+(?:project\s+item-(?:add|edit|delete|archive)|issue\s+(
 
 const EMPTY: OrchView = { loaded: null, refreshedAt: null, error: null }
 const view = atom({ plugin: 'orchestrator', key: 'view' } as const, EMPTY, { shape: 'view-2' })
+const NO_QUESTIONS: TrackedQuestion[] = []
+/** The questions the person asked and their answers, newest last, until dismissed. */
+const questions = atom({ plugin: 'orchestrator', key: 'questions' } as const, NO_QUESTIONS, { shape: 'questions-1' })
+
+const toggle = ($: EngineInterface, id: string) =>
+  update($, questions, list => list.map(q => (q.id === id ? { ...q, isOpen: !q.isOpen } : q)))
+
+const dismiss = ($: EngineInterface, id: string) => update($, questions, list => list.filter(q => q.id !== id))
 
 type Failure = { source: string; error: string; shape: Record<string, unknown> | null }
 
@@ -263,9 +273,35 @@ export const register: Register = on => {
     return result
   }).catch(($, e, next) => next(e))
 
+  on('prompt.submit', async ($, e, next) => {
+    try {
+      notePrompt($, e)
+    } catch {
+      // Tracking questions is best effort and never holds a prompt back.
+    }
+
+    return next(e)
+  })
+
+  on('turn.complete', async ($, e, next) => {
+    // Taken before any await, so the next prompt cannot replace it.
+    const taken = e.agentId === undefined ? takePending() : undefined
+    const result = await next(e)
+    if (taken === undefined) return result
+    void (async () => {
+      const entry = await toEntry(taken, e.answer, e.reason === 'answer', e.turnId, await $.clock.now())
+      if (entry === undefined) return
+      await update($, questions, list => [...list.filter(q => q.id !== entry.id), entry].slice(-MAX_QUESTIONS))
+      await $.ui.open({ id: PANE, title: TITLE })
+    })().catch(() => undefined)
+
+    return result
+  })
+
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const { Box, Text } = $.ui.resolve(e)
+    const { Box, Button, Markdown, Text } = $.ui.resolve(e)
     const { loaded, refreshedAt, error } = await read($, view)
+    const asked = [...(await read($, questions))].reverse()
     const width = Math.max(12, e.props.bodyColumns ?? 40)
     const groups = loaded?.groups ?? []
     const count = groups.reduce((sum, g) => sum + g.tasks.length, 0)
@@ -291,6 +327,26 @@ export const register: Register = on => {
             ))}
           </Box>
         ))}
+        {asked.length > 0 && (
+          <Box flexDirection="column" marginTop={1}>
+            <Text dimColor>{`── Questions (${asked.length}) ${'─'.repeat(width)}`.slice(0, width)}</Text>
+            {asked.map(q => (
+              <Box key={`q-${q.id}`} flexDirection="column">
+                <Button key={`toggle-${q.id}`} plain onPress={() => toggle($, q.id)}>
+                  {`${q.isOpen ? '▾' : '▸'} ${truncate(firstLine(q.question), width - 2)}`}
+                </Button>
+                {q.isOpen && (
+                  <Box flexDirection="column" paddingLeft={2}>
+                    <Markdown key={`answer-${q.id}`} text={q.answer} />
+                    <Button key={`dismiss-${q.id}`} onPress={() => dismiss($, q.id)}>
+                      Dismiss
+                    </Button>
+                  </Box>
+                )}
+              </Box>
+            ))}
+          </Box>
+        )}
       </Box>
     )
   })

@@ -30,8 +30,21 @@ export type OrchView = {
   error: string | null
 }
 
+/** A question the person asked and the answer to it, kept until they dismiss it. */
+export type TrackedQuestion = {
+  id: string
+  /** The prompt as typed. */
+  question: string
+  /** The final text of the turn that answered it. */
+  answer: string
+  /** When the answer arrived, in ms since the epoch. */
+  answeredAt: number
+  /** Whether the pane shows the answer under the question. */
+  isOpen: boolean
+}
+
 declare module 'claude-code' {
   interface PluginState {
-    orchestrator: { view: Shaped<OrchView> }
+    orchestrator: { view: Shaped<OrchView>; questions: Shaped<TrackedQuestion[]> }
   }
 }
