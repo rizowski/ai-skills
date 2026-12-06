@@ -70,7 +70,7 @@ const toRawTask = (value: unknown): RawTask | null => {
 
 /** A line holding no task: an empty line, a note in brackets, or a "no tasks" answer. */
 const NOT_A_TASK = /^(?:$|\(|no (?:open )?tasks?\b)/i
-/** `id [status] title`, each of id and status optional; the id has a `#number` part, as in `home#12`. */
+/** `id [status] title`, with an id, a status or both; the id has a `#number` part, as in `home#12`. */
 const TASK_LINE = /^(?:[-*]\s+)?(?:(\S*#\d+)\s+)?(?:\[([^\]]+)\]\s+)?(.+)$/
 /** What a text line carries after its title: `{labels}` and `(3 comments)`. */
 const LINE_TAIL = /\s*(?:\{[^}]*\}|\([^)]*\))\s*$/
@@ -83,8 +83,8 @@ const stripTail = (title: string): string => {
 
 /**
  * Reads tasks out of plain text, one per line, in the form `id [status] title`
- * (Kanzo's form: `home#12 [doing] Fix the probe {k3s} (2 comments)`). The id and
- * the status are optional, so a plain list of titles reads too.
+ * (Kanzo's form: `home#12 [doing] Fix the probe {k3s} (2 comments)`). A line needs
+ * an id or a status, so a message such as "Project not found" is not a task.
  */
 export const parseTaskLines = (text: string): RawTask[] =>
   text
@@ -93,12 +93,13 @@ export const parseTaskLines = (text: string): RawTask[] =>
     .filter(line => !NOT_A_TASK.test(line))
     .flatMap((line, i) => {
       const found = TASK_LINE.exec(line)
-      const title = stripTail(found?.[3] ?? line).trim()
-      const status = found?.[2]?.trim() ?? ''
+      if (found?.[3] === undefined || (found[1] === undefined && found[2] === undefined)) return []
+      const title = stripTail(found[3]).trim()
+      const status = found[2]?.trim() ?? ''
 
       return title === ''
         ? []
-        : [{ id: found?.[1] ?? `line-${i + 1}`, title, priority: null, done: isDoneStatus(status), isBlocked: false, status }]
+        : [{ id: found[1] ?? `line-${i + 1}`, title, priority: null, done: isDoneStatus(status), isBlocked: false, status }]
     })
 
 const SAVED_TO = /saved to:?\s+(\/[^\s"']+?)(?=[.,;)]?(?:\s|$))/
@@ -199,7 +200,7 @@ export const parseTasks = async (result: McpToolResult, readFile?: ReadFile): Pr
   if (found) return toRawTasks(found)
 
   const savedPath = texts.map(t => SAVED_TO.exec(t)?.[1]).find(p => p !== undefined)
-  if (savedPath === undefined) return parseTaskLines(texts.join(''))
+  if (savedPath === undefined) return fromLines(texts.join(''), summary, shape)
   if (readFile === undefined) throw new TaskParseError(`result saved to a file; ${summary}`, { ...shape, savedPath })
 
   let fileText: string
@@ -216,7 +217,19 @@ export const parseTasks = async (result: McpToolResult, readFile?: ReadFile): Pr
 
   const fromFile = findInText(fileText, 0)
 
-  return fromFile ? toRawTasks(fromFile) : parseTaskLines(fileText)
+  return fromFile ? toRawTasks(fromFile) : fromLines(fileText, summary, { ...shape, savedPath })
+}
+
+/**
+ * Reads task lines, and throws a TaskParseError when text that is not a
+ * "no tasks" answer yields none: an error message is not an empty list.
+ */
+const fromLines = (text: string, summary: string, shape: Record<string, unknown>) => {
+  const tasks = parseTaskLines(text)
+  const hasText = text.split('\n').some(line => !NOT_A_TASK.test(line.trim()))
+  if (tasks.length === 0 && hasText) throw new TaskParseError(`no task list; ${summary}`, shape)
+
+  return tasks
 }
 
 const byPriority = (a: RawTask, b: RawTask) =>
@@ -248,7 +261,9 @@ export const toRow = (task: RawTask): TaskRow => ({
  */
 export const groupByStatus = (tasks: RawTask[], statuses: string[] | undefined): TaskGroup[] => {
   const open = tasks.filter(t => !t.done)
-  const names = statuses ?? open.map(t => t.status).filter((s, i, all) => all.indexOf(s) === i)
+  const names = (statuses ?? open.map(t => t.status)).filter(
+    (s, i, all) => all.findIndex(other => other.toLowerCase() === s.toLowerCase()) === i,
+  )
 
   return names
     .map(name => ({

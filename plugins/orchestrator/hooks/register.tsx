@@ -314,6 +314,7 @@ export const register: Register = on => {
       <Box flexDirection="column">
         <Text dimColor>{truncate(header, width)}</Text>
         {error !== null && <Text color="warning">{error}</Text>}
+        <Box flexDirection="column" overflowY="scroll">
         {loaded && groups.length === 0 && <Text dimColor>{truncate(loaded.emptyText, width)}</Text>}
         {groups.map(group => (
           <Box flexDirection="column">
@@ -332,21 +333,23 @@ export const register: Register = on => {
             <Text dimColor>{`── Questions (${asked.length}) ${'─'.repeat(width)}`.slice(0, width)}</Text>
             {asked.map(q => (
               <Box key={`q-${q.id}`} flexDirection="column">
-                <Button key={`toggle-${q.id}`} plain onPress={() => toggle($, q.id)}>
-                  {`${q.isOpen ? '▾' : '▸'} ${truncate(firstLine(q.question), width - 2)}`}
-                </Button>
+                <Box flexDirection="row">
+                  <Button key={`toggle-${q.id}`} plain onPress={() => toggle($, q.id)}>
+                    {`${q.isOpen ? '▾' : '▸'} ${truncate(firstLine(q.question), width - 8)}`}
+                  </Button>
+                  <Text> </Text>
+                  <Button key={`dismiss-${q.id}`} label="✕" role="dismiss" onPress={() => dismiss($, q.id)} />
+                </Box>
                 {q.isOpen && (
                   <Box flexDirection="column" paddingLeft={2}>
                     <Markdown key={`answer-${q.id}`} text={q.answer} />
-                    <Button key={`dismiss-${q.id}`} onPress={() => dismiss($, q.id)}>
-                      Dismiss
-                    </Button>
                   </Box>
                 )}
               </Box>
             ))}
           </Box>
         )}
+        </Box>
       </Box>
     )
   })

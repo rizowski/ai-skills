@@ -162,7 +162,10 @@ Start the skill with `/orchestrator`, or `/orchestrator:orchestrator` if another
 The plugin adds a pane called **Orchestrator tasks**. It shows the tasks that the orchestrator tracks for the project of the session.
 
 - It opens when a session starts. Run `/orch-tasks` to open it and refresh it at any time.
-- It checks every 2 minutes. It also checks right after Claude writes to the tracker: a call to a tool of the `mcp` source's server, an edit of the checklist file, or a `gh` command that changes an issue or a Project item.
+- It checks every 2 minutes. It also checks right after Claude writes to the tracker with one of these:
+  - a tool of the `mcp` source's server
+  - an edit of the checklist file
+  - a `gh` command that changes an issue or a Project item.
 - The `github` source shares one read between all sessions. The result is kept for 10 minutes in `~/.claude/dev-mods/orchestrator-tasks-cache/`, and a lock makes one session read while the others wait. A check after a `gh` write reads again only when the shared result is older than 30 seconds.
 - After the first full scan, the pane reads only the Projects that held items of this repository. It scans every Project again after 24 hours, and after a `gh` write or `/orch-tasks`.
 - After a failed read, no session reads GitHub for 5 minutes, then 10, 20, 40 and at most 60. After a rate limit error, none reads for 30 minutes. When fewer than 300 GraphQL points are left (the `gh api rate_limit` call costs none), none reads until the limit resets. The pane shows the time of the next read.
@@ -176,11 +179,11 @@ A source is a tracker that the pane reads and the orchestrator writes to. The pa
 |---|---|---|
 | `markdown` | The open `- [ ]` items of a checklist file, grouped by the heading above them. `## Done` is left out. | Nothing. A missing file is an empty list, not an error. |
 | `github` | The issues and pull requests of this repository on the owner's GitHub Projects, grouped by the `Status` field. | The `gh` CLI, signed in with the `project` scope. |
-| `mcp` | The open tasks that a tool of an MCP server lists, grouped by status. The tool can answer JSON (objects with `id` and `title`) or text lines in the form `id [status] title`, as Kanzo does. | The server, connected in the session. |
+| `mcp` | The open tasks that a tool of an MCP server lists, grouped by status. The tool can answer JSON (objects with `id` and `title`) or text lines in the form `id [status] title`, as Kanzo does. A line needs an id with a `#number` part, a `[status]`, or both. Text with no such line is an error. | The server, connected in the session. |
 
 A project with no configuration file gets one source: `markdown` with `TASKS.md` at the repository root.
 
-The checklist format is in [`references/tracker.md`](plugins/orchestrator/skills/orchestrator/references/tracker.md): a heading is a status, a task is a `- [ ]` item with no indent, and `[Urgent]`, `[High]`, `[Medium]`, `[Low]` or `[blocked]` at the start of a task are tags.
+The checklist format is in [`references/tracker.md`](plugins/orchestrator/skills/orchestrator/references/tracker.md). A heading is a status. A task is a `- [ ]` item with no indent. `[Urgent]`, `[High]`, `[Medium]`, `[Low]` and `[blocked]` at the start of a task are tags.
 
 ### Configuration per project
 
@@ -201,7 +204,7 @@ To choose the sources of a project, add `.claude/orchestrator-tasks.json` at the
 - `owner` (`github`): the user or organization that owns the Projects. The default is the owner of the `origin` remote. Outside a git repository there is no remote, so set it.
 - `projects` (`github`): the titles of the Projects to read. The default is every open Project of the owner. A title that does not exist is an error.
 - `server` (`mcp`): the server's name as `/mcp` lists it.
-- `tool` and `args` (`mcp`): the tool that lists the tasks and its arguments. The tool name must start with `list`, `get`, `search`, `read`, `query` or `find`. The pane calls it every 2 minutes with no permission prompt, so a tool that writes or sends is refused.
+- `tool` and `args` (`mcp`): the tool that lists the tasks and its arguments. The tool name must start with `list`, `get`, `search`, `read` or `find`. The pane calls it every 2 minutes with no permission prompt, so a tool that writes or sends is refused.
 - `statuses`: the statuses to show, in the order drawn. For `github` the default is `Doing` and `Review`. For `markdown` and `mcp` the default is every status except a done one (`done`, `closed`, `completed`, `resolved`, `cancelled`).
 
 The `github` source shows only items from the repository of the session. It skips draft items.
@@ -215,8 +218,8 @@ Version 2.0.0 removed the pane because it read only the Work MCP server. Version
 The lower part of the pane lists the questions that you asked in this session, with Claude's answers.
 
 - After each prompt that you type, the small fast model labels it `question` or `task`. A polite request such as "can we add X?" counts as a task. The label runs while the turn runs, so it never delays the prompt. It costs one small model call per prompt.
-- When a turn that answered a question ends, the question appears under the tasks, collapsed, with the newest first. The pane opens if it is closed.
-- Press a question to show or hide the answer. Press `Dismiss` to remove it.
+- When a turn that answered a question ends, the question appears under the tasks, collapsed, with the newest first. If the pane is closed, it opens.
+- Press a question to show or hide the answer. Press `✕` on its row to remove it. The pane body scrolls, so a long answer does not hide the other rows.
 - Slash commands, `!` shell lines, prompts typed while a turn runs, and prompts from peers, plugins, schedules or notifications are not tracked. An interrupted turn is not tracked.
 - The pane keeps the 10 newest questions for the session. An answer over 6,000 characters is cut, and the full answer stays in the transcript.
 

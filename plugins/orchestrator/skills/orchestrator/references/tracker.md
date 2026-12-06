@@ -19,7 +19,11 @@ the pane and you always use the same tracker.
 
 - `sources` is an ordered list. You write tasks to the first source. The pane shows the
   first source that answers.
-- With no file, the tracker is the checklist file `TASKS.md` at the repository root.
+- With no file, the tracker is the checklist file `TASKS.md` at the repository root. But
+  first look for a tracker that the project names somewhere else: the `Tracker:` line of
+  the priorities file, the repository's `CLAUDE.md`, or a Kanzo project linked to the
+  repository (`list_projects`). If you find one, ask me once whether to use it, and write
+  the answer into the file. Then the pane shows the same tracker.
 - If the first source does not answer, tell me. Do not write the task to the next source,
   because then the tasks split between two trackers.
 - A `markdown` source always answers. If its file is missing, the list is empty. So the
@@ -35,9 +39,8 @@ the pane and you always use the same tracker.
 | `github` | `owner`, `projects`, `statuses` (default `Doing`, `Review`) | `gh issue create`, then `gh project item-add` and `gh project item-edit` for the Status. |
 | `mcp` | `server`, `tool`, `args`, `statuses` (optional) | The server's own create and update tools, for example `mcp__kanzo__create_task`. |
 
-The `tool` of an `mcp` source must start with `list`, `get`, `search`, `read`, `query` or
-`find`. The pane calls it every 2 minutes with no permission prompt, so a write tool is
-refused.
+The `tool` of an `mcp` source must start with `list`, `get`, `search`, `read` or `find`.
+The pane calls it every 2 minutes with no permission prompt, so a write tool is refused.
 
 ## The checklist format
 

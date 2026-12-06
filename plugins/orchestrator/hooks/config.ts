@@ -47,9 +47,10 @@ export const DEFAULT_SOURCES: Source[] = [{ type: 'markdown', path: DEFAULT_MARK
  * The pane calls the list tool every 2 minutes with no permission prompt, and a
  * repository file names it. So only a tool whose name starts with a read verb
  * may be named: `list_tasks`, `getTasks` and `search-issues` pass, and
- * `create_task` or `send_message` fail.
+ * `create_task` or `send_message` fail. `query` is left out on purpose: a
+ * database `query` tool runs whatever its arguments say.
  */
-export const READ_VERB = /^(?:list|get|search|read|query|find)(?:$|[_\-.]|[A-Z])/i
+export const READ_VERB = /^(?:list|get|search|read|find)(?:$|[_\-.]|[A-Z])/i
 
 const isNames = (value: unknown): value is string[] =>
   Array.isArray(value) && value.length > 0 && value.every(v => typeof v === 'string' && v !== '')
@@ -91,7 +92,7 @@ const toMcp = (value: Record<string, unknown>, at: string): McpSource => {
   if (!isName(value.server)) throw new Error(`${at}.server must be the name of an MCP server`)
   if (!isName(value.tool)) throw new Error(`${at}.tool must be the name of the tool that lists the tasks`)
   if (!READ_VERB.test(value.tool)) {
-    throw new Error(`${at}.tool must start with list, get, search, read, query or find`)
+    throw new Error(`${at}.tool must start with list, get, search, read or find`)
   }
   if (value.args !== undefined && (!isRecord(value.args) || Array.isArray(value.args))) {
     throw new Error(`${at}.args must be an object`)

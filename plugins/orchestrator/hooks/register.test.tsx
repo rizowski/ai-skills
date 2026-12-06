@@ -419,8 +419,9 @@ const configError = (name: string, sources: unknown[], reason: string) =>
   })
 
 configError('the old work type', [{ type: 'work' }], 'sources[0].type must be "markdown", "github" or "mcp"')
-configError('a tool that writes', [{ ...MCP, tool: 'create_task' }], 'sources[0].tool must start with list, get, search, read, query or find')
-configError('a tool that sends', [{ ...MCP, tool: 'send_message' }], 'sources[0].tool must start with list, get, search, read, query or find')
+configError('a tool that writes', [{ ...MCP, tool: 'create_task' }], 'sources[0].tool must start with list, get, search, read or find')
+configError('a tool that sends', [{ ...MCP, tool: 'send_message' }], 'sources[0].tool must start with list, get, search, read or find')
+configError('a database query tool', [{ ...MCP, tool: 'query' }], 'sources[0].tool must start with list, get, search, read or find')
 configError('a path outside the repository', [{ type: 'markdown', path: '../other/TASKS.md' }], 'sources[0].path must be relative to the repository, with no ".."')
 configError('an absolute path', [{ type: 'markdown', path: '/etc/hosts' }], 'sources[0].path must be relative to the repository, with no ".."')
 configError('args that are not an object', [{ ...MCP, args: ['shop'] }], 'sources[0].args must be an object')
@@ -694,7 +695,8 @@ test('a question and its answer show under the tasks, collapsed, and expand and 
     expect(await ui.find({ type: 'Button', key: 'toggle-t1' })).toEqual(
       expect.objectContaining({ text: '▸ What does ban_time do in pgcat?' }),
     )
-    expect(await ui.find({ type: 'Button', key: 'dismiss-t1' })).toBeUndefined()
+    expect(await ui.find({ type: 'Button', key: 'dismiss-t1' })).toEqual(expect.objectContaining({ text: '✕' }))
+    expect(await ui.find({ type: 'Markdown', key: 'answer-t1' })).toBeUndefined()
 
     await ui.press({ key: 'toggle-t1' })
     expect(await ui.find({ type: 'Button', key: 'toggle-t1' })).toEqual(
@@ -709,7 +711,6 @@ test('a question and its answer show under the tasks, collapsed, and expand and 
   }
 
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  await ui.press({ key: 'toggle-t1' })
   await ui.press({ key: 'dismiss-t1' })
   expect(await ui.find({ type: 'Text', text: /Questions/ })).toBeUndefined()
   expect(await ui.find({ type: 'Button', key: 'toggle-t1' })).toBeUndefined()
@@ -767,5 +768,62 @@ test('the newest question is drawn first, and at most ten are kept', async ($, o
   expect((await ui.find({ type: 'Text', text: /Questions/ }))?.text).toMatch(/^── Questions \(10\)/)
   expect(await ui.find({ type: 'Button', key: 'toggle-t1' })).toBeUndefined()
   expect(await ui.find({ type: 'Button', key: 'toggle-t12' })).toEqual(expect.objectContaining({ text: '▸ Question 12?' }))
+  await ui.unmount()
+})
+
+test('outside a git repository with no config file, the pane reads TASKS.md in the folder and shows no error', async ($, on) => {
+  let mcpCalls = 0
+  on('mcp.call', () => {
+    mcpCalls += 1
+
+    return answer(TASKS)
+  })
+  const calls = gh(on)
+  on('fs.exists', (_, e) => ({ value: e.path === '/home/someone/notes/TASKS.md' }))
+  on('fs.read', (_, e) => ({ value: e.path === '/home/someone/notes/TASKS.md' ? '- [ ] [High] Call the ISP' : '' }))
+  on('command.register', () => ({ value: { command: 'orch-tasks' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.repo', () => ({ value: null }))
+  on('session.cwd', () => ({ value: '/home/someone/notes' }))
+  const clock = mock.clock(on, { now: Date.UTC(2026, 10, 16, 12, 0) })
+  await $.session.start({ cwd: '/home/someone/notes', surface: 'terminal', isInteractive: true })
+  await clock.settle()
+
+  expect(mcpCalls).toBe(0)
+  expect(calls).toEqual([])
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /Could not read/ })).toBeUndefined()
+  expect((await ui.find({ type: 'Text', text: /open/ }))?.text).toMatch(/^1 open · TASKS\.md/)
+  expect((await ui.find({ type: 'Text', text: /Call the ISP/ }))?.text).toBe('HIGH Call the ISP')
+  await ui.unmount()
+})
+
+test('text with no task line is an error, not an empty list', async ($, on) => {
+  on('mcp.call', () => ({ value: { content: [{ type: 'text', text: 'Project not found: shop' }], isError: false } }))
+  await start($, on, MCP_CONFIG)
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /Could not read/ }))?.text).toMatch(/^Could not read tasks \(kanzo: no task list; /)
+  expect((await ui.find({ type: 'Text', text: /Loading/ }))?.text).toBe('Loading…')
+  await ui.unmount()
+})
+
+test('a "no tasks" answer is an empty list, and statuses that differ only in case are one group', async ($, on) => {
+  let reply = 'No tasks.'
+  on('mcp.call', () => ({ value: { content: [{ type: 'text', text: reply }], isError: false } }))
+  const clock = await start($, on, MCP_CONFIG)
+
+  let ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /Could not read/ })).toBeUndefined()
+  expect((await ui.find({ type: 'Text', text: /open/ }))?.text).toMatch(/^0 open · kanzo/)
+  await ui.unmount()
+
+  reply = 'shop#1 [Doing] One\nshop#2 [doing] Two\nshop#3 [review] Three'
+  await clock.advance(2 * 60 * 1000)
+  ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /open/ }))?.text).toMatch(/^3 open · kanzo/)
+  expect((await ui.find({ type: 'Text', text: /^Doing$/ }))?.text).toBe('Doing')
+  expect(await ui.find({ type: 'Text', text: /^doing$/ })).toBeUndefined()
   await ui.unmount()
 })

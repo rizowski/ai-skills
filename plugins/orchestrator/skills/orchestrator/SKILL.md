@@ -159,9 +159,9 @@ Tasks live in a tracker, not in your head and not in the priorities file.
 
 - **Use the tracker that `.claude/orchestrator-tasks.json` names.** Write to its first
   source. With no file, the tracker is `TASKS.md` at the repository root. Read
-  `references/tracker.md` at launch: it holds the source types, the checklist format and
-  what to do when the first source does not answer. To change the tracker, change that
-  file. The tasks pane reads the same file.
+  `references/tracker.md` at launch. It holds the source types and the checklist format.
+  It also says what you do about a first source that fails. To change the tracker,
+  change that file. The tasks pane reads the same file.
 - **One task per piece of work.** Search before you create one. A priority with several
   parts gets a parent task and one task per part.
 - **Keep the state current** without being asked: doing when a worker starts, a comment
