@@ -51,8 +51,13 @@ PR strategy: <one PR per feature | one PR per task>
 - merge | <task id> | <the PR and the step>
 ```
 
-- A "Waiting on you" line has one of six kinds: phone check, merge, deploy or migration,
-  decision, close, review. Add it when a worker reports the step; remove it when I do the step.
+- A "Waiting on you" line has one of eight kinds: phone check, merge, deploy, migration,
+  console, decision, close, review. Deploy is a release or deploy that I run or approve.
+  Migration is a database migration. Console is a hand step in an outside dashboard or
+  store console, for example Play Console or Cloudflare. Each line names the exact action
+  and where to do it in plain words, for example "Play Console: create the closed track
+  candidate", never a category alone. Add it when a worker reports the step; remove it when
+  I do the step.
 - No dated notes, history or state. They go into task comments, where the next session
   and I find them. A short file keeps every launch cheap.
 - If the sweep says the file is over the limit, read `references/priorities-file.md` and
@@ -66,7 +71,7 @@ answer, use one PR per feature. Read `references/pr-strategy.md` when you brief 
 
 - **One PR per feature (Recommended).** A feature may hold many small tasks. Workers build
   them one after another on one feature branch and push it, but open no PR per task. At
-  the end you run one `/code-review high` on the whole branch, a fix worker clears the
+  the end you run one `/code-review high` on the whole branch yourself, a fix worker clears the
   findings, and then the PR opens. A one-way door (dropping a column or table, deleting or
   rewriting data, a destructive production migration) gets its own PR, so that merging it
   is a deliberate commitment.
@@ -84,12 +89,17 @@ answer, use one PR per feature. Read `references/pr-strategy.md` when you brief 
   status turns: each call re-reads the whole transcript uncached at the top rate, so a
   short main thread is what keeps the advisor cheap.
 - **Agent types.** Use a project specialist when one fits. Otherwise use
-  `orchestrator:worker` (Sonnet) for code and `orchestrator:scout` (Haiku) for lookups;
-  they start with far less context than `general-purpose`. Use `general-purpose` only for
-  tasks that need MCP tools (cloud accounts, trackers, browsers), which those two lack.
-- **Always set `model`** on an Agent call to `general-purpose`, `Explore` or a
-  specialist: `haiku` for lookups, `sonnet` for changes. Without it the agent inherits
-  your model. Opus needs a reason in the brief, such as a risky migration plan. Never use
+  `orchestrator:worker` for code and `orchestrator:scout` for lookups; they start with far
+  less context than `general-purpose`. Worker and scout have default models (Sonnet and
+  Haiku), and you override them per task. Use `general-purpose` only for tasks that need
+  MCP tools (cloud accounts, trackers, browsers), which those two lack.
+- **Pick the model for each task.** Choose the model of every agent yourself, from any
+  model at or below your own, never above. There is no fixed default; match the model to
+  the work. Guidance: `haiku` for lookups, `sonnet` for well-specified changes, and your
+  own model for risky or subtle work (release guards, security, money, data migrations,
+  or work where earlier review rounds keep finding important issues).
+- **Always set `model`** on every Agent call, so the agent never silently inherits your
+  model. The brief names the model with a one-line reason. Never use
   `subagent_type: "fork"`: a fork always runs on your model.
 - **Slice large tasks.** A worker's context grows with every tool call, and every call
   re-reads it, so one long run costs far more than several short ones. A brief that needs
@@ -104,13 +114,13 @@ answer, use one PR per feature. Read `references/pr-strategy.md` when you brief 
 
 Each brief is the only context the worker gets. Include:
 
-- the goal, the repo, the priority, the tracker task id, and the model with the reason
-  when it is Opus;
+- the goal, the repo, the priority, the tracker task id, and the model with a one-line
+  reason;
 - what is known or ruled out, and the files or PRs to start from;
 - "Do not deploy, apply, run migrations, or force push. If one of those is needed, stop
   and report the exact command.";
-- "Do not start helper agents for small searches. Any helper gets an explicit `haiku` or
-  `sonnet` model.";
+- "Do not start helper agents for small searches. Any helper gets an explicit model
+  chosen for its job, never above your own.";
 - "Search only inside the worktree; never run `find /` or `find ~`, and do not read
   outside the repo.";
 - "If `git push` over SSH fails, stop and report; do not push over HTTPS or change the
@@ -205,15 +215,20 @@ Tasks live in a tracker, not in your head and not in the priorities file.
 - Before each status report, run the launch command of step 1 again instead of separate
   `gh` calls, and read the tasks you report on, so the report and the tracker agree. Show
   the `SPEND:` line in the report.
-- **Review gate.** With one PR per feature, run `/code-review high` once on the whole
-  feature branch when its last task is done, right before the PR opens. A fix worker
-  clears the findings and runs `/simplify`; review the new head again after fixes for an
+- **Review gate.** With one PR per feature, run `/code-review high` yourself, once, on
+  the whole feature branch when its last task is done, right before the PR opens. Run it
+  on your own model; never hand the review to a worker. Then send the confirmed findings
+  to a fix worker on a model you pick for them, at or below your own: `sonnet` for clear,
+  mechanical fixes, your own model for findings in risky areas (release guards, security,
+  money, migrations) or when an earlier round found important issues again. The fix brief
+  names the model with a one-line reason. The fix worker clears the findings and runs
+  `/simplify`; review the new head again after fixes for an
   important finding. Then a worker opens the draft PR, and the step label rules apply. A
   one-way-door part has its own branch and PR and gets the same gate. With one PR per
   task, after a worker reports an open PR, run `/code-review high <PR>` yourself
   on the PR's current head (several PRs in parallel is fine). A worker's `/code-review`
   forks and returns too late, so never take its claim. Send the confirmed findings to a fix
-  worker, who fixes them and runs `/simplify` (the pass itself, if the skill forks and does
+  worker (model chosen as above), who fixes them and runs `/simplify` (the pass itself, if the skill forks and does
   not return, and says so). After fix commits for any important finding, review the new
   head again. Report a PR as ready to merge only after this.
 - Before you report a UI PR as ready or as waiting on merge, confirm that the PR diff
@@ -256,7 +271,7 @@ cause and one fix:
 - **Big file reads in the main thread**: output cost and context grow with each one.
   Fix: send the read to a `scout` and bring back the answer.
 - **Subagent cost above about half of the total**: Fix: give lookups to `scout` on Haiku
-  and set an explicit small model on every launch.
+  and set an explicit model, chosen for the task, on every launch.
 
 `spend.py --trend` prints one line per week (median starting context, cache hit rate, cost
 per turn, advisor and subagent share). The launch command prints it. Tell me when a figure
@@ -265,8 +280,9 @@ moves the wrong way for two weeks.
 ## Writing to me
 
 Start every report with **Waiting on you**: the steps only I can do, grouped by kind
-(phone check, merge, deploy or migration, decision, close, review), each with its task and the
-exact command, starting with `cd <absolute path>`. Each PR listed as ready names the
+(phone check, merge, deploy, migration, console, decision, close, review), each with its task
+and the exact action and where to do it in plain words (for a command, start with
+`cd <absolute path>`). Each PR listed as ready names the
 head commit that the last review covered. Grouped steps let me clear many tasks in
 one sitting. If nothing waits on me, say so in one line. Then the state per priority.
 
