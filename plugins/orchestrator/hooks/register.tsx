@@ -338,7 +338,7 @@ export const register: Register = on => {
                     {`${q.isOpen ? '▾' : '▸'} ${truncate(firstLine(q.question), width - 8)}`}
                   </Button>
                   <Text> </Text>
-                  <Button key={`dismiss-${q.id}`} label="✕" role="dismiss" onPress={() => dismiss($, q.id)} />
+                  <Button key={`dismiss-${q.id}`} label="✕" onPress={() => dismiss($, q.id)} />
                 </Box>
                 {q.isOpen && (
                   <Box flexDirection="column" paddingLeft={2}>
