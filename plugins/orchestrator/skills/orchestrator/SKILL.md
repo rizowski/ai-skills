@@ -42,7 +42,7 @@ project. It holds the order of the work, not its state.
 
 ```markdown
 # Priorities: <project>
-Last updated: <date>. Tracker: <tracker and project>.
+Last updated: <date>. Tracker: <first source in .claude/orchestrator-tasks.json>.
 PR strategy: <one PR per feature | one PR per task>
 
 1. **LABEL**: one-line goal. Tasks: <ids>
@@ -157,9 +157,11 @@ few specific facts (ids, times, file and line), what it did not verify, and the 
 
 Tasks live in a tracker, not in your head and not in the priorities file.
 
-- **Use the tracker the repo names** in its `CLAUDE.md` (and the group's, in a
-  monorepo). If it names none, use Kanzo when the repo is linked to a Kanzo project
-  (`list_projects`); otherwise ask me once and record the answer in the file header.
+- **Use the tracker that `.claude/orchestrator-tasks.json` names.** Write to its first
+  source. With no file, the tracker is `TASKS.md` at the repository root. Read
+  `references/tracker.md` at launch: it holds the source types, the checklist format and
+  what to do when the first source does not answer. To change the tracker, change that
+  file. The tasks pane reads the same file.
 - **One task per piece of work.** Search before you create one. A priority with several
   parts gets a parent task and one task per part.
 - **Keep the state current** without being asked: doing when a worker starts, a comment
@@ -180,7 +182,8 @@ Tasks live in a tracker, not in your head and not in the priorities file.
 
 1. In one Bash call, run the sweep and the spend check:
    `bash "<scripts>/sweep.sh"; python3 -I "<scripts>/spend.py" --current; python3 -I "<scripts>/spend.py" --trend`.
-   No scout for the launch scan. For a Kanzo repo, also read the tasks with its tools.
+   No scout for the launch scan. Also read the open tasks from the tracker (see
+   `references/tracker.md`).
 2. Read the priorities file. If it is missing or empty, take the priorities from the
    launch notes below or ask me, and write the file. Migrate it if the sweep says so. A
    priority with no task gets one now.

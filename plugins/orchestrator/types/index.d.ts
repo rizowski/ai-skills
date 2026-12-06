@@ -9,7 +9,7 @@ export type TaskGroup = { id: string; title: string; tasks: TaskRow[] }
 
 /** What one source read: its groups and the words the pane uses for them. */
 export type Loaded = {
-  /** The source's name in the header, for example `Work` or `GitHub`. */
+  /** The source's name in the header, for example `TASKS.md`, `GitHub` or `kanzo`. */
   label: string
   groups: TaskGroup[]
   /** The words after the count in the header, for example `open`. */

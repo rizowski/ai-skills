@@ -7,12 +7,16 @@ import type { Source } from './config'
 import { GITHUB_LABEL, loadGithub } from './github'
 import type { GithubCache } from './github'
 import { isRecord } from './json'
-import { clockTime, loadWork, truncate, WORK_LABEL } from './tasks'
+import { loadMarkdown } from './markdown'
+import { clockTime, loadMcp, truncate } from './tasks'
 
 const PANE = 'orchestrator-tasks'
 const TITLE = 'Orchestrator tasks'
 const REFRESH_MS = 2 * 60 * 1000
-const WORK_WRITE_TOOLS = ['mcp__Work__create_task', 'mcp__Work__update_task', 'mcp__Work__delete_task'] as const
+/** Every MCP tool: a hook below keeps the calls to a configured tracker's server. */
+const MCP_TOOL = /^mcp__/
+/** The tools that write a file: a write to the checklist file refreshes the pane. */
+const FILE_WRITE_TOOLS = ['Write', 'Edit', 'NotebookEdit'] as const
 /** A `gh` command that changes an issue or its place on a Project. */
 const GH_WRITE = /\bgh\s+(?:project\s+item-(?:add|edit|delete|archive)|issue\s+(?:create|edit|close|reopen))\b/
 
@@ -48,7 +52,29 @@ const recordFailures = async ($: EngineInterface, at: number, failures: Failure[
   }
 }
 
-const labelOf = (source: Source) => (source.type === 'work' ? WORK_LABEL : GITHUB_LABEL)
+const labelOf = (source: Source) =>
+  source.type === 'github' ? GITHUB_LABEL : source.type === 'markdown' ? source.path : source.server
+
+/** A server's name as it appears in its tools' names: `claude.ai Gmail` is `claude_ai_Gmail`. */
+const toolPrefixOf = (server: string) => `mcp__${server.replace(/[^A-Za-z0-9_-]/g, '_')}__`
+
+/** The sources of the last read, so a write hook can tell a tracker write from any other. */
+let lastSources: { sources: Source[]; root: string } | undefined
+
+/** Whether an MCP tool call goes to a configured tracker, other than its list tool. */
+const isTrackerWrite = (tool: string) =>
+  (lastSources?.sources ?? []).some(
+    s => s.type === 'mcp' && tool.startsWith(toolPrefixOf(s.server)) && tool !== `${toolPrefixOf(s.server)}${s.tool}`,
+  )
+
+const normalize = (path: string) => path.replace(/\/+/g, '/').replace(/\/\.\//g, '/')
+
+/** Whether a file path is a configured checklist file. */
+const isChecklist = (path: string) =>
+  lastSources !== undefined &&
+  lastSources.sources.some(
+    s => s.type === 'markdown' && normalize(path) === normalize(`${lastSources?.root ?? ''}/${s.path}`),
+  )
 
 /**
  * Reads the project's sources and its origin remote. The sources come from
@@ -61,9 +87,9 @@ const readProject = async ($: EngineInterface) => {
   const root = repo?.root ?? (await $.session.cwd())
   const path = `${root.replace(/\/+$/, '')}/${CONFIG_FILE}`
   const remote = repo?.remote ?? null
-  if (!(await $.fs.exists(path))) return { sources: DEFAULT_SOURCES, remote }
+  if (!(await $.fs.exists(path))) return { sources: DEFAULT_SOURCES, remote, root }
   try {
-    return { sources: parseConfig(await $.fs.read(path)), remote }
+    return { sources: parseConfig(await $.fs.read(path)), remote, root }
   } catch (err) {
     throw new Error(`Could not read ${CONFIG_FILE} (${err instanceof Error ? err.message : 'unknown error'}).`)
   }
@@ -85,24 +111,31 @@ const githubCache = async ($: EngineInterface, now: number): Promise<GithubCache
   }
 }
 
-const loadSource = async ($: EngineInterface, source: Source, remote: string | null, now: number): Promise<Loaded> =>
-  source.type === 'github'
-    ? loadGithub(source, remote, argv => $.process.run(argv), await githubCache($, now))
-    : loadWork(
-        (server, tool, args) => $.mcp.call(server, tool, args),
-        path => $.fs.read(path),
-      )
+type Project = { remote: string | null; root: string }
+
+const loadSource = async ($: EngineInterface, source: Source, project: Project, now: number): Promise<Loaded> => {
+  if (source.type === 'github') return loadGithub(source, project.remote, argv => $.process.run(argv), await githubCache($, now))
+  if (source.type === 'markdown') {
+    return loadMarkdown(source, project.root, async path => ((await $.fs.exists(path)) ? $.fs.read(path) : undefined))
+  }
+
+  return loadMcp(
+    source,
+    (server, tool, args) => $.mcp.call(server, tool, args),
+    path => $.fs.read(path),
+  )
+}
 
 /**
  * Tries the sources in order and resolves the first that reads, with the
  * failures of the ones before it. `loaded` is undefined when every source failed.
  */
-const loadFirst = async ($: EngineInterface, sources: Source[], remote: string | null, now: number) => {
+const loadFirst = async ($: EngineInterface, sources: Source[], project: Project, now: number) => {
   const failures: Failure[] = []
   for (const source of sources) {
     try {
       // The order is the fallback order, so each source waits for the one before it.
-      return { loaded: await loadSource($, source, remote, now), failures }
+      return { loaded: await loadSource($, source, project, now), failures }
     } catch (err) {
       failures.push({
         source: labelOf(source),
@@ -122,8 +155,9 @@ const loadFirst = async ($: EngineInterface, sources: Source[], remote: string |
  */
 const readTasks = async ($: EngineInterface, now: number): Promise<{ loaded?: Loaded; error: string | null }> => {
   try {
-    const { sources, remote } = await readProject($)
-    const { loaded, failures } = await loadFirst($, sources, remote, now)
+    const { sources, remote, root } = await readProject($)
+    lastSources = { sources, root }
+    const { loaded, failures } = await loadFirst($, sources, { remote, root }, now)
     if (!loaded || failures.some(f => f.shape !== null)) await recordFailures($, now, failures)
     if (loaded) return { loaded, error: null }
 
@@ -207,9 +241,17 @@ export const register: Register = on => {
     return { text: 'Orchestrator tasks pane opened and refreshed.' }
   })
 
-  on('tool.call', { tool: WORK_WRITE_TOOLS }, async ($, e, next) => {
+  on('tool.call', { tool: MCP_TOOL }, async ($, e, next) => {
     const result = await next(e)
-    void refresh($, true)
+    if (isTrackerWrite(e.tool)) void refresh($, true)
+
+    return result
+  }).catch(($, e, next) => next(e))
+
+  on('tool.call', { tool: FILE_WRITE_TOOLS }, async ($, e, next) => {
+    const result = await next(e)
+    const path = 'file_path' in e ? e.file_path : 'notebook_path' in e ? e.notebook_path : undefined
+    if (typeof path === 'string' && isChecklist(path)) void refresh($, true)
 
     return result
   }).catch(($, e, next) => next(e))
