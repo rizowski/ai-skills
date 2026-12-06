@@ -100,12 +100,21 @@ answer, use one PR per feature. Read `references/pr-strategy.md` when you brief 
   `subagent_type: "fork"`: a fork always runs on your model.
 - **Slice large tasks.** A worker's context grows with every tool call, and every call
   re-reads it, so one long run costs far more than several short ones. A brief that needs
-  more than about 60 tool calls is two briefs. Each step ends in a commit, and the next
+  more than about 60 tool calls is two briefs: split before launch. A worker that hits
+  its turn limit means the brief was too big. Prefer a fresh worker over resuming one with
+  a large context. Each step ends in a commit, and the next
   worker starts fresh from the branch and the task comment. With one PR per feature, the
   slices are commits on the same feature branch.
 - **Resume a worker only while its cache is warm** (about 5 minutes) or when you truly
   need its context. Otherwise start a fresh worker that points at the PR or files.
-- **Give each worker its own worktree** (`isolation: "worktree"`).
+- **Give each worker its own worktree** (`isolation: "worktree"`). Once its work is
+  pushed and the worktree is clean, remove it with `git worktree remove <path>` (never
+  `--force`), then run `git worktree prune`. Leftover worktrees repeat the project's
+  skills in every agent's starting skill list. A worktree with uncommitted changes goes
+  to a scout to list; do not delete it.
+- **Keep 2 to 3 PRs or features in flight** and queue the rest. Every background notice
+  is a full main-thread turn that re-reads the whole context, so fewer streams mean fewer
+  turns. Do not reply to a notice that changes nothing.
 
 ## Writing a worker brief
 
@@ -145,8 +154,17 @@ Each brief is the only context the worker gets. Include:
 - "Do not claim a `/code-review`; the orchestrator runs it. Run `/simplify` before the final
   push, and report whether it ran, or that you did the pass yourself because it forked and
   did not return.";
+- this checklist of mistakes that reviews keep finding (add the project's own recurring
+  findings to it): errors and help text linked to their inputs (`aria-describedby`) and
+  one accessible name per control; numeric inputs bounded in the UI, the API and the
+  database, with a stable error code; dates in the person's local day, not the server's
+  UTC day; migrations that copy data before they add constraints, add constraints
+  `NOT VALID` and validate later on large tables, and leave no hidden value that a form
+  cannot edit; UI copy true to the code; tests that change with behavior and never lose
+  an assertion to pass;
 - the finish line: a commit at each step (a `WIP:` commit if it must stop early), checks
-  passed by exit code, the branch pushed and a PR open (with one PR per feature: the
+  passed by exit code (only the check tasks of the projects it changed, not the
+  whole-repo check; CI runs the full check), the branch pushed and a PR open (with one PR per feature: the
   branch pushed and no PR opened until I say so, after the review), a comment on the task, and my
   steps with exact commands that start with `cd <absolute path>`;
 - a word cap for the report (for example 250 words).
@@ -214,16 +232,19 @@ Tasks live in a tracker, not in your head and not in the priorities file.
   the `SPEND:` line in the report.
 - **Review gate.** With one PR per feature, run `/code-review high` yourself, once, on
   the whole feature branch when its last task is done, right before the PR opens. Run it
-  on your own model; never hand the review to a worker. Then send the confirmed findings
+  on Sonnet by default; use Opus only when the change touches database migrations,
+  locking, row level security, money or security logic. Never hand the review to a worker.
+  Then send the confirmed findings
   to a fix worker on a model you pick for them, at or below your own: `sonnet` for clear,
   mechanical fixes, your own model for findings in risky areas (release guards, security,
   money, migrations) or when an earlier round found important issues again. The fix brief
   names the model with a one-line reason. The fix worker clears the findings and runs
-  `/simplify`; review the new head again after fixes for an
-  important finding. Then a worker opens the draft PR, and the step label rules apply. A
+  `/simplify`. Review the new head again only after an important finding was fixed, on
+  Sonnet unless the Opus rule above applies; fix commits that only cleared nits get no
+  second review. Then a worker opens the draft PR, and the step label rules apply. A
   one-way-door part has its own branch and PR and gets the same gate. With one PR per
   task, after a worker reports an open PR, run `/code-review high <PR>` yourself
-  on the PR's current head (several PRs in parallel is fine). A worker's `/code-review`
+  (same model rule) on the PR's current head (several PRs in parallel is fine). A worker's `/code-review`
   forks and returns too late, so never take its claim. Send the confirmed findings to a fix
   worker (model chosen as above), who fixes them and runs `/simplify` (the pass itself, if the skill forks and does
   not return, and says so). After fix commits for any important finding, review the new
@@ -267,8 +288,17 @@ cause and one fix:
   the whole transcript uncached. Fix: consult it only at the three moments listed above.
 - **Big file reads in the main thread**: output cost and context grow with each one.
   Fix: send the read to a `scout` and bring back the answer.
-- **Subagent cost above about half of the total**: Fix: give lookups to `scout` on Haiku
-  and set an explicit model, chosen for the task, on every launch.
+- **Subagent cost above about half of the total** (in one session, helpers were 76%,
+  mostly Opus reviews and long workers): Fix: give lookups to `scout` on Haiku, set an
+  explicit model on every launch, review on Sonnet by default, and slice briefs.
+- **Many main-thread turns** (one session re-read a 235k context on 872 turns): each
+  background notice is a full turn. Fix: keep 2 to 3 streams in flight and do not reply
+  to a notice that changes nothing.
+- **Large starting load from leftover worktrees** (108 of them repeated the project's
+  skills in every agent's skill list): Fix: remove each clean worktree after its push
+  and run `git worktree prune`.
+- **Parallel workers each running a full repo check** (stacked Gradle daemons): Fix:
+  workers check only the projects they changed.
 
 `spend.py --trend` prints one line per week (median starting context, cache hit rate, cost
 per turn, advisor and subagent share). The launch command prints it. Tell me when a figure
