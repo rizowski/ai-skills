@@ -162,6 +162,7 @@ Start the skill with `/orchestrator`, or `/orchestrator:orchestrator` if another
 The plugin adds a pane called **Orchestrator tasks**. It shows the tasks that the orchestrator tracks for the project of the session.
 
 - It opens when a session starts. Run `/orchestrator-tasks` to open it and refresh it at any time.
+- The command was `/orch-tasks` before 3.1.0. It was renamed to `/orchestrator-tasks`, and the old name no longer works.
 - It checks every 2 minutes. It also checks right after Claude writes to the tracker with one of these:
   - a tool of the `mcp` source's server
   - an edit of the checklist file
