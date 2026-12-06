@@ -13,6 +13,7 @@ import { firstLine, MAX_QUESTIONS, notePrompt, takePending, toEntry } from './qu
 import { clockTime, loadMcp, truncate } from './tasks'
 
 const PANE = 'orchestrator-tasks'
+const COMMAND = 'orchestrator-tasks'
 const TITLE = 'Orchestrator tasks'
 const REFRESH_MS = 2 * 60 * 1000
 /** Every MCP tool: a hook below keeps the calls to a configured tracker's server. */
@@ -229,7 +230,7 @@ let tick: Timer | undefined
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
-      name: 'orch-tasks',
+      name: COMMAND,
       description: "Show the orchestrator's tasks from the project's tracker in a pane",
     })
     tick?.cancel()
@@ -244,7 +245,7 @@ export const register: Register = on => {
     return next(e)
   })
 
-  on('command.run', { command: 'orch-tasks' }, async $ => {
+  on('command.run', { command: COMMAND }, async $ => {
     await $.ui.open({ id: PANE, title: TITLE })
     await refresh($, true)
 

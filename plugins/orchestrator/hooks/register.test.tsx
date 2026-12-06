@@ -90,7 +90,11 @@ const start = async (
 
     return { value: text }
   })
-  on('command.register', () => ({ value: { command: 'orch-tasks' } }))
+  on('command.register', (_, e) => {
+    expect(e.name).toBe('orchestrator-tasks')
+
+    return { value: { command: e.name } }
+  })
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.repo', () => ({ value: { root: '/repo', remote: 'git@github.com:acme/shop.git', internal: false, name: 'acme/shop' } }))
@@ -740,7 +744,7 @@ test('slash commands, shell lines, notifications, subagent turns, aborted turns 
   answerTurns(on)
   const clock = await start($, on)
 
-  await turn($, on, '/orch-tasks', 'Opened.', 't1')
+  await turn($, on, '/orchestrator-tasks', 'Opened.', 't1')
   await turn($, on, '! ls', 'a b', 't2')
   await $.prompt.submit({ text: 'What finished?', wait: false, origin: { kind: 'task-notification' } })
   await $.turn.complete({ answer: 'The build.', durationMs: 1, isAborted: false, turnId: 't2b', reason: 'answer' })
@@ -781,7 +785,11 @@ test('outside a git repository with no config file, the pane reads TASKS.md in t
   const calls = gh(on)
   on('fs.exists', (_, e) => ({ value: e.path === '/home/someone/notes/TASKS.md' }))
   on('fs.read', (_, e) => ({ value: e.path === '/home/someone/notes/TASKS.md' ? '- [ ] [High] Call the ISP' : '' }))
-  on('command.register', () => ({ value: { command: 'orch-tasks' } }))
+  on('command.register', (_, e) => {
+    expect(e.name).toBe('orchestrator-tasks')
+
+    return { value: { command: e.name } }
+  })
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.repo', () => ({ value: null }))
