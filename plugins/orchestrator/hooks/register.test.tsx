@@ -16,34 +16,23 @@ const PANE = {
   },
 } as const
 
-const PARENT = 'parent-task'
-
-const task = (over: Record<string, unknown>) => ({
-  id: String(over.title),
-  priority: null,
-  done: false,
-  isBlocked: false,
-  parentTaskId: PARENT,
-  createdAt: '2026-11-01T00:00:00Z',
-  description: 'long description that must never be drawn',
-  ...over,
-})
-
 const TASKS = [
-  { id: PARENT, title: 'Claude orchestrator: example', priority: null, done: false, isBlocked: false, parentTaskId: null, createdAt: '2026-10-01T00:00:00Z' },
-  task({ title: 'Low one', priority: 'Low' }),
-  task({ title: 'High newer', priority: 'High', createdAt: '2026-11-05T00:00:00Z' }),
-  task({ title: 'High older', priority: 'High', createdAt: '2026-11-02T00:00:00Z' }),
-  task({ title: 'Urgent blocked', priority: 'Urgent', isBlocked: true }),
-  task({ title: 'No priority' }),
-  task({ title: 'Done urgent', priority: 'Urgent', done: true }),
-  task({ title: 'Unrelated child', priority: 'Urgent', parentTaskId: 'some-other-parent' }),
-  { id: 'x', title: 'Unrelated top level', priority: 'High', done: false, isBlocked: false, parentTaskId: null, createdAt: '2026-11-01T00:00:00Z' },
+  { id: 'shop#1', title: 'Low one', priority: 'low', status: 'doing' },
+  { id: 'shop#2', title: 'High first', priority: 'High', status: 'doing' },
+  { id: 'shop#3', title: 'Urgent blocked', priority: 'Urgent', isBlocked: true, status: 'review' },
+  { id: 'shop#4', title: 'No priority', status: 'doing' },
+  { id: 'shop#5', title: 'Done urgent', priority: 'Urgent', status: 'done' },
+  { id: 'shop#6', title: 'Finished', done: true, status: 'doing', description: 'long description that must never be drawn' },
 ]
 
 const answer = (tasks: unknown[]) => ({
   value: { content: [{ type: 'text', text: JSON.stringify({ tasks }) }], isError: false },
 })
+
+const CONFIG_PATH = '/repo/.claude/orchestrator-tasks.json'
+const MCP = { type: 'mcp', server: 'kanzo', tool: 'list_tasks', args: { project: 'shop' } }
+const MCP_CONFIG = JSON.stringify({ sources: [MCP] })
+const GITHUB_CONFIG = JSON.stringify({ sources: [{ type: 'github' }] })
 
 const GH_PROJECTS = {
   projects: [
@@ -81,10 +70,26 @@ const gh = (on: Parameters<TestBody>[1]) => {
 /**
  * Starts a session with the pane loaded. `config` is the text of the
  * project's config file; the project has no such file when it is undefined.
+ * `files` holds the other files, by absolute path; the test may change them
+ * later. Reading a path in `denied` fails with EACCES.
  */
-const start = async ($: Parameters<TestBody>[0], on: Parameters<TestBody>[1], config?: string) => {
-  on('fs.exists', (_, e) => ({ value: config !== undefined && e.path === '/repo/.claude/orchestrator-tasks.json' }))
-  if (config !== undefined) on('fs.read', () => ({ value: config }))
+const start = async (
+  $: Parameters<TestBody>[0],
+  on: Parameters<TestBody>[1],
+  config?: string,
+  files: Record<string, string> = {},
+  denied: string[] = [],
+) => {
+  const all = files
+  if (config !== undefined) all[CONFIG_PATH] = config
+  on('fs.exists', (_, e) => ({ value: e.path in all }))
+  on('fs.read', (_, e) => {
+    if (denied.includes(e.path)) return { deny: 'EACCES: permission denied' }
+    const text = all[e.path]
+    if (text === undefined) throw new Error(`ENOENT: ${e.path}`)
+
+    return { value: text }
+  })
   on('command.register', () => ({ value: { command: 'orch-tasks' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
@@ -99,53 +104,151 @@ const start = async ($: Parameters<TestBody>[0], on: Parameters<TestBody>[1], co
 const rowTexts = async (ui: { find: (q: { type: 'Text'; text: RegExp }) => Promise<{ text?: string } | undefined> }, titles: string[]) =>
   Promise.all(titles.map(async t => (await ui.find({ type: 'Text', text: new RegExp(t) }))?.text))
 
-test('lists open children of the orchestrator parent, sorted by priority then age', async ($, on) => {
-  on('mcp.call', () => answer(TASKS))
+test('with no config file and no TASKS.md, the pane reads nothing else and shows no error', async ($, on) => {
+  let mcpCalls = 0
+  on('mcp.call', () => {
+    mcpCalls += 1
+
+    return answer(TASKS)
+  })
+  const calls = gh(on)
   await start($, on)
+
+  expect(mcpCalls).toBe(0)
+  expect(calls).toEqual([])
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /Could not read/ })).toBeUndefined()
+  expect((await ui.find({ type: 'Text', text: /open/ }))?.text).toMatch(/^0 open · TASKS\.md · refreshed \d\d:\d\d$/)
+  expect((await ui.find({ type: 'Text', text: /TASKS\.md yet/ }))?.text).toBe('No TASKS.md yet.')
+  await ui.unmount()
+})
+
+const CHECKLIST = [
+  '# Tasks',
+  '',
+  '- [ ] [Low] No heading yet',
+  '## Doing',
+  '- [ ] [High] Fix the probe',
+  '  - [ ] an indented line is a note, not a task',
+  '- [ ] [blocked] [Urgent] Wait for the switch',
+  '- [x] Checked off',
+  '- a plain item is not a task',
+  '## Review',
+  '* [ ] Read the PR',
+  '## Done',
+  '- [ ] Left open under Done',
+].join('\n')
+
+test('reads TASKS.md: headings are statuses, tags set priority and blocked, Done and notes are left out', async ($, on) => {
+  await start($, on, undefined, { '/repo/TASKS.md': CHECKLIST })
 
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface })
-    const header = await ui.find({ type: 'Text', text: /open/ })
-    expect(header?.text).toMatch(/^5 open · Work · refreshed \d\d:\d\d$/)
-
-    const rows = await rowTexts(ui, ['Urgent blocked', 'High older', 'High newer', 'Low one', 'No priority'])
-    expect(rows).toEqual([
-      'URG  ⊘ Urgent blocked',
-      'HIGH High older',
-      'HIGH High newer',
-      'LOW  Low one',
-      '--   No priority',
+    expect((await ui.find({ type: 'Text', text: /open/ }))?.text).toMatch(/^4 open · TASKS\.md/)
+    expect(await rowTexts(ui, ['No heading yet', 'Fix the probe', 'Wait for the switch', 'Read the PR'])).toEqual([
+      'LOW  No heading yet',
+      'HIGH Fix the probe',
+      'URG  ⊘ Wait for the switch',
+      '--   Read the PR',
     ])
-    expect(await ui.find({ type: 'Text', text: /Done urgent|Unrelated|long description/ })).toBeUndefined()
+    expect((await ui.find({ type: 'Text', text: /^Doing$/ }))?.text).toBe('Doing')
+    expect(await ui.find({ type: 'Text', text: /indented|Checked off|plain item|Left open/ })).toBeUndefined()
     await ui.unmount()
   }
 })
 
-test('says so in one line when no orchestrator parent exists', async ($, on) => {
-  on('mcp.call', () => answer([TASKS[8]]))
-  await start($, on)
+test('a markdown source names its own path and statuses', async ($, on) => {
+  await start($, on, JSON.stringify({ sources: [{ type: 'markdown', path: 'docs/todo.md', statuses: ['Review', 'Doing'] }] }), {
+    '/repo/docs/todo.md': CHECKLIST,
+  })
 
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect((await ui.find({ type: 'Text', text: /orchestrator/ }))?.text).toBe('No "Claude orchestrator:" task in Work.')
-  expect((await ui.find({ type: 'Text', text: /open/ }))?.text).toMatch(/^0 open/)
+  expect((await ui.find({ type: 'Text', text: /docs/ }))?.text).toMatch(/^3 in Review or Doing · docs\/todo\.md/)
+  expect(await ui.find({ type: 'Text', text: /No heading yet/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('an edit of the checklist file refreshes the pane, and an edit of another file does not', async ($, on) => {
+  const files: Record<string, string> = { '/repo/TASKS.md': '- [ ] One' }
+  on('tool.call', () => ({ result: { ok: true } }))
+  const clock = await start($, on, undefined, files)
+  files['/repo/TASKS.md'] = '- [ ] One\n- [ ] Two'
+
+  await $.tool.call({ tool: 'Edit', file_path: '/repo/README.md', old_string: 'a', new_string: 'b' })
+  await clock.settle()
+  let ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /open/ }))?.text).toMatch(/^1 open/)
+  await ui.unmount()
+
+  await $.tool.call({ tool: 'Edit', file_path: '/repo/./TASKS.md', old_string: 'a', new_string: 'b' })
+  await clock.settle()
+  ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /open/ }))?.text).toMatch(/^2 open/)
+  await ui.unmount()
+})
+
+test('an mcp source lists open tasks grouped by status, sorted by priority, done ones left out', async ($, on) => {
+  const seen: unknown[] = []
+  on('mcp.call', (_, e) => {
+    seen.push(e)
+
+    return answer(TASKS)
+  })
+  await start($, on, MCP_CONFIG)
+
+  expect(seen).toEqual([{ server: 'kanzo', tool: 'list_tasks', args: { project: 'shop' } }])
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect((await ui.find({ type: 'Text', text: /open/ }))?.text).toMatch(/^4 open · kanzo · refreshed \d\d:\d\d$/)
+    expect(await rowTexts(ui, ['High first', 'Low one', 'No priority', 'Urgent blocked'])).toEqual([
+      'HIGH High first',
+      'LOW  Low one',
+      '#4 No priority',
+      'URG  ⊘ Urgent blocked',
+    ])
+    expect(await ui.find({ type: 'Text', text: /Done urgent|Finished|long description/ })).toBeUndefined()
+    await ui.unmount()
+  }
+})
+
+test('an mcp tool that answers in text lines is read line by line (the Kanzo form)', async ($, on) => {
+  on('mcp.call', () => ({
+    value: {
+      content: [
+        {
+          type: 'text',
+          text: 'shop#103 [todo] Close the gaps {board, follow-up} (3 comments)\nshop#87 [review] Design roles {board} (8 comments)\n(1 human task not shown: for the user, not for agents)',
+        },
+      ],
+      isError: false,
+    },
+  }))
+  await start($, on, JSON.stringify({ sources: [{ ...MCP, statuses: ['review', 'todo'] }] }))
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /kanzo/ }))?.text).toMatch(/^2 in review or todo · kanzo/)
+  expect(await rowTexts(ui, ['Design roles', 'Close the gaps'])).toEqual(['#87 Design roles', '#103 Close the gaps'])
+  expect(await ui.find({ type: 'Text', text: /human task|comments|follow-up/ })).toBeUndefined()
   await ui.unmount()
 })
 
 test('a failed refresh keeps the last good list and shows an error line', async ($, on) => {
   let isFailing = false
   on('mcp.call', () => {
-    if (isFailing) throw new Error('server not connected')
+    if (isFailing) return { deny: 'server not connected' }
 
     return answer(TASKS)
   })
-  const clock = await start($, on)
+  const clock = await start($, on, MCP_CONFIG)
 
   isFailing = true
   await clock.advance(2 * 60 * 1000)
 
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect((await ui.find({ type: 'Text', text: /Could not read tasks/ }))?.text).toBeDefined()
-  expect((await ui.find({ type: 'Text', text: /High older/ }))?.text).toBe('HIGH High older')
+  expect((await ui.find({ type: 'Text', text: /Could not read tasks/ }))?.text).toBe(
+    'Could not read tasks (kanzo: orchestrator: $.mcp.call: server not connected). Retrying in 2 min.',
+  )
+  expect((await ui.find({ type: 'Text', text: /High first/ }))?.text).toBe('HIGH High first')
   await ui.unmount()
 
   isFailing = false
@@ -155,7 +258,7 @@ test('a failed refresh keeps the last good list and shows an error line', async 
   await after.unmount()
 })
 
-test('a result that does not parse is an error with a shape summary, and the full shape is written', async ($, on) => {
+test('a tool error is an error with a shape summary, and the full shape is written', async ($, on) => {
   const writes: { path: string; text: string }[] = []
   on('fs.write', (_, e) => {
     writes.push({ path: e.path, text: e.text })
@@ -163,24 +266,21 @@ test('a result that does not parse is an error with a shape summary, and the ful
     return { value: undefined }
   })
   on('env.get', () => ({ value: '/home/someone' }))
-  on('process.run', () => ({
-    value: { exitCode: 1, stdout: '', stderr: 'gh: not signed in\nmore', isStdoutTruncated: false, isStderrTruncated: false },
-  }))
-  on('mcp.call', () => ({ value: { content: [{ type: 'text', text: 'not json at all' }], isError: false } }))
-  await start($, on)
+  on('mcp.call', () => ({ value: { content: [{ type: 'text', text: 'unknown project' }], isError: true } }))
+  await start($, on, MCP_CONFIG)
 
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect((await ui.find({ type: 'Text', text: /Could not read/ }))?.text).toBe(
-    'Could not read tasks (Work: no task list; blocks: text(15) | structured: no | starts: "not json at all"; GitHub: gh project list failed: gh: not signed in). Retrying in 2 min.',
+    'Could not read tasks (kanzo: the tool returned an error; blocks: text(15) | structured: no | starts: "unknown project"). Retrying in 2 min.',
   )
   expect(writes).toHaveLength(1)
   expect(writes[0]?.path).toBe('/home/someone/.claude/dev-mods/orchestrator-tasks-diagnostics/last-parse-failure.json')
-  expect(JSON.parse(writes[0]?.text ?? '{}').failures[0].shape.blocks[0]).toEqual({ type: 'text', length: 15, head: 'not json at all' })
+  expect(JSON.parse(writes[0]?.text ?? '{}').failures[0].shape.blocks[0]).toEqual({ type: 'text', length: 15, head: 'unknown project' })
   expect((await ui.find({ type: 'Text', text: /Loading/ }))?.text).toBe('Loading…')
   await ui.unmount()
 })
 
-test('a Work task write refreshes the pane and passes the result through', async ($, on) => {
+test("a write to the tracker's server refreshes the pane and passes the result through; other servers do not", async ($, on) => {
   let calls = 0
   on('mcp.call', () => {
     calls += 1
@@ -188,26 +288,30 @@ test('a Work task write refreshes the pane and passes the result through', async
     return answer(TASKS)
   })
   on('tool.call', () => ({ result: { ok: true } }))
-  const clock = await start($, on)
+  const clock = await start($, on, MCP_CONFIG)
   const before = calls
 
-  const ran = await $.tool.call({ tool: 'mcp__Work__update_task', id: 'x', done: true })
+  // MCP tool names are typed from the servers connected where the types were made, so cast.
+  const ran = await $.tool.call({ tool: 'mcp__kanzo__update_task', id: 'x', status: 'done' } as never)
   await clock.settle()
-
   expect(ran).toEqual(expect.objectContaining({ result: { ok: true } }))
+  expect(calls).toBe(before + 1)
+
+  await $.tool.call({ tool: 'mcp__kanzo__list_tasks', project: 'shop' } as never)
+  await $.tool.call({ tool: 'mcp__unifi__list_hosts' } as never)
+  await clock.settle()
   expect(calls).toBe(before + 1)
 })
 
-const loadsWith = (name: string, value: () => McpToolResult, extra?: (on: Parameters<TestBody>[1]) => void) =>
+const loadsWith = (name: string, value: () => McpToolResult, files: Record<string, string> = {}) =>
   test(`reads the task list from ${name}`, async ($, on) => {
     on('mcp.call', () => ({ value: value() }))
-    extra?.(on)
-    await start($, on)
+    await start($, on, MCP_CONFIG, files)
 
     const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
     expect(await ui.find({ type: 'Text', text: /Could not read/ })).toBeUndefined()
-    expect((await ui.find({ type: 'Text', text: /open/ }))?.text).toMatch(/^5 open/)
-    expect((await ui.find({ type: 'Text', text: /High older/ }))?.text).toBe('HIGH High older')
+    expect((await ui.find({ type: 'Text', text: /open/ }))?.text).toMatch(/^4 open/)
+    expect((await ui.find({ type: 'Text', text: /High first/ }))?.text).toBe('HIGH High first')
     await ui.unmount()
   })
 
@@ -234,20 +338,14 @@ loadsWith(
     ],
     isError: false,
   }),
-  on =>
-    on('fs.read', (_, e) => {
-      if (e.path !== '/tmp/out/tasks.txt') throw new Error('ENOENT')
-
-      return { value: JSON.stringify([text(JSON_TEXT)]) }
-    }),
+  { '/tmp/out/tasks.txt': JSON.stringify([text(JSON_TEXT)]) },
 )
 
 test('a saved-to-file notice the mod cannot read says so', async ($, on) => {
   on('mcp.call', () => ({
     value: { content: [text('Output has been saved to /secret/tasks.txt')], isError: false },
   }))
-  on('fs.read', () => ({ deny: 'EACCES: permission denied' }))
-  await start($, on)
+  await start($, on, MCP_CONFIG, {}, ['/secret/tasks.txt'])
 
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect((await ui.find({ type: 'Text', text: /Could not read/ }))?.text).toMatch(
@@ -256,14 +354,12 @@ test('a saved-to-file notice the mod cannot read says so', async ($, on) => {
   await ui.unmount()
 })
 
-const NOT_CONNECTED = () => {
-  throw new Error('no connected MCP tool "list_my_tasks" on a server named "Work"')
-}
-
-test('falls back to GitHub Projects when Work does not answer', async ($, on) => {
-  on('mcp.call', NOT_CONNECTED)
+test('falls back to GitHub Projects when the mcp source does not answer', async ($, on) => {
+  on('mcp.call', () => {
+    throw new Error('no connected MCP tool "list_tasks" on a server named "kanzo"')
+  })
   const calls = gh(on)
-  await start($, on)
+  await start($, on, JSON.stringify({ sources: [MCP, { type: 'github' }] }))
 
   expect(calls).toEqual([
     'gh project list --owner acme --format json --limit 100',
@@ -283,17 +379,17 @@ test('falls back to GitHub Projects when Work does not answer', async ($, on) =>
   }
 })
 
-test('the project config file picks the sources, the owner, the projects and the statuses', async ($, on) => {
-  let workCalls = 0
+test('the project config file picks the owner, the projects and the statuses', async ($, on) => {
+  let mcpCalls = 0
   on('mcp.call', () => {
-    workCalls += 1
+    mcpCalls += 1
 
     return answer(TASKS)
   })
   const calls = gh(on)
   await start($, on, JSON.stringify({ sources: [{ type: 'github', owner: 'other-org', projects: ['Shop'], statuses: ['Review'] }] }))
 
-  expect(workCalls).toBe(0)
+  expect(mcpCalls).toBe(0)
   expect(calls).toEqual([
     'gh project list --owner other-org --format json --limit 100',
     'gh project item-list 2 --owner other-org --format json --limit 500',
@@ -304,22 +400,31 @@ test('the project config file picks the sources, the owner, the projects and the
   await ui.unmount()
 })
 
-test('a config file with a mistake is an error line, and no source is read', async ($, on) => {
-  let workCalls = 0
-  on('mcp.call', () => {
-    workCalls += 1
+const configError = (name: string, sources: unknown[], reason: string) =>
+  test(`a config file with a mistake is an error line, and no source is read: ${name}`, async ($, on) => {
+    let mcpCalls = 0
+    on('mcp.call', () => {
+      mcpCalls += 1
 
-    return answer(TASKS)
+      return answer(TASKS)
+    })
+    await start($, on, JSON.stringify({ sources }))
+
+    expect(mcpCalls).toBe(0)
+    const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+    expect((await ui.find({ type: 'Text', text: /Could not read/ }))?.text).toBe(
+      `Could not read .claude/orchestrator-tasks.json (${reason}). Retrying in 2 min.`,
+    )
+    await ui.unmount()
   })
-  await start($, on, JSON.stringify({ sources: [{ type: 'kanzo' }] }))
 
-  expect(workCalls).toBe(0)
-  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect((await ui.find({ type: 'Text', text: /Could not read/ }))?.text).toBe(
-    'Could not read .claude/orchestrator-tasks.json (sources[0].type must be "work" or "github"). Retrying in 2 min.',
-  )
-  await ui.unmount()
-})
+configError('the old work type', [{ type: 'work' }], 'sources[0].type must be "markdown", "github" or "mcp"')
+configError('a tool that writes', [{ ...MCP, tool: 'create_task' }], 'sources[0].tool must start with list, get, search, read or find')
+configError('a tool that sends', [{ ...MCP, tool: 'send_message' }], 'sources[0].tool must start with list, get, search, read or find')
+configError('a database query tool', [{ ...MCP, tool: 'query' }], 'sources[0].tool must start with list, get, search, read or find')
+configError('a path outside the repository', [{ type: 'markdown', path: '../other/TASKS.md' }], 'sources[0].path must be relative to the repository, with no ".."')
+configError('an absolute path', [{ type: 'markdown', path: '/etc/hosts' }], 'sources[0].path must be relative to the repository, with no ".."')
+configError('args that are not an object', [{ ...MCP, args: ['shop'] }], 'sources[0].args must be an object')
 
 test('a configured Project title that does not exist is an error', async ($, on) => {
   gh(on)
@@ -333,10 +438,9 @@ test('a configured Project title that does not exist is an error', async ($, on)
 })
 
 test('a gh command that moves an issue refreshes the pane, and another command does not', async ($, on) => {
-  on('mcp.call', NOT_CONNECTED)
   const calls = gh(on)
   on('tool.call', () => ({ result: { ok: true } }))
-  const clock = await start($, on)
+  const clock = await start($, on, GITHUB_CONFIG)
   const before = calls.length
 
   await $.tool.call({ tool: 'Bash', command: 'ls' })
@@ -413,10 +517,9 @@ const FULL_SCAN = [
 ]
 
 test('one GitHub read serves every tick for ten minutes, then reads only the Projects that held this repository', async ($, on) => {
-  on('mcp.call', NOT_CONNECTED)
   const files = new Map<string, string>()
   const calls = sharedGh(on, files, { remaining: 4000, isFailing: false })
-  const clock = await start($, on)
+  const clock = await start($, on, GITHUB_CONFIG)
   expect(calls).toEqual(FULL_SCAN)
 
   await clock.advance(8 * MINUTE)
@@ -432,11 +535,10 @@ test('one GitHub read serves every tick for ten minutes, then reads only the Pro
 })
 
 test('a Project that is new since the last read makes the next read a full scan', async ($, on) => {
-  on('mcp.call', NOT_CONNECTED)
   const files = new Map<string, string>()
   const state = { remaining: 4000, isFailing: false, projects: GH_PROJECTS }
   const calls = sharedGh(on, files, state)
-  const clock = await start($, on)
+  const clock = await start($, on, GITHUB_CONFIG)
   expect(calls).toEqual(FULL_SCAN)
 
   state.projects = { projects: [...GH_PROJECTS.projects, { number: 4, title: 'Fresh', closed: false }] }
@@ -454,7 +556,6 @@ test('a Project that is new since the last read makes the next read a full scan'
 })
 
 test('a session that finds a fresh shared cache reads nothing from GitHub', async ($, on) => {
-  on('mcp.call', NOT_CONNECTED)
   const loaded = {
     label: 'GitHub',
     noun: 'in Doing or Review',
@@ -465,7 +566,7 @@ test('a session that finds a fresh shared cache reads nothing from GitHub', asyn
   const entry = { fetchedAt: Date.UTC(2026, 10, 16, 12, 0) - MINUTE, loaded, relevant: [1, 2], scannedAt: Date.UTC(2026, 10, 16, 12, 0) - MINUTE }
   const files = new Map<string, string>([[CACHE_FILE, JSON.stringify(entry)]])
   const calls = sharedGh(on, files, { remaining: 4000, isFailing: false })
-  await start($, on)
+  await start($, on, GITHUB_CONFIG)
 
   expect(calls).toEqual([])
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
@@ -474,11 +575,10 @@ test('a session that finds a fresh shared cache reads nothing from GitHub', asyn
 })
 
 test('a rate limit error stops every read until the back-off ends, and never retries at once', async ($, on) => {
-  on('mcp.call', NOT_CONNECTED)
   const files = new Map<string, string>()
   const state = { remaining: 4000, isFailing: true }
   const calls = sharedGh(on, files, state)
-  const clock = await start($, on)
+  const clock = await start($, on, GITHUB_CONFIG)
   expect(calls).toEqual(['gh project list --owner acme --format json --limit 100'])
 
   await clock.advance(20 * MINUTE)
@@ -493,11 +593,10 @@ test('a rate limit error stops every read until the back-off ends, and never ret
 })
 
 test('few GraphQL points left means no read before the reset', async ($, on) => {
-  on('mcp.call', NOT_CONNECTED)
   const files = new Map<string, string>()
   const state = { remaining: 120, isFailing: false }
   const calls = sharedGh(on, files, state)
-  const clock = await start($, on)
+  const clock = await start($, on, GITHUB_CONFIG)
   expect(calls).toEqual([])
 
   await clock.advance(30 * MINUTE)
@@ -508,10 +607,9 @@ test('few GraphQL points left means no read before the reset', async ($, on) => 
 })
 
 test('a session waits for the lock that another session holds and reads nothing', async ($, on) => {
-  on('mcp.call', NOT_CONNECTED)
   const files = new Map<string, string>([[`${CACHE_FILE}.lock`, String(Date.UTC(2026, 10, 16, 12, 0))]])
   const calls = sharedGh(on, files, { remaining: 4000, isFailing: false })
-  await start($, on)
+  await start($, on, GITHUB_CONFIG)
 
   expect(calls).toEqual([])
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
@@ -520,31 +618,28 @@ test('a session waits for the lock that another session holds and reads nothing'
 })
 
 test('a lock file that is still empty is not stale, so the session does not take it', async ($, on) => {
-  on('mcp.call', NOT_CONNECTED)
   const files = new Map<string, string>([[`${CACHE_FILE}.lock`, '']])
   const calls = sharedGh(on, files, { remaining: 4000, isFailing: false })
-  await start($, on)
+  await start($, on, GITHUB_CONFIG)
 
   expect(calls).toEqual([])
   expect(files.get(`${CACHE_FILE}.lock`)).toBe('')
 })
 
 test('a lock file that stays empty past the stale time is broken, and the session reads', async ($, on) => {
-  on('mcp.call', NOT_CONNECTED)
   const files = new Map<string, string>([[`${CACHE_FILE}.lock`, '']])
   const calls = sharedGh(on, files, { remaining: 4000, isFailing: false, lockMtime: Date.UTC(2026, 10, 16, 12, 0) - 5 * MINUTE })
-  await start($, on)
+  await start($, on, GITHUB_CONFIG)
 
   expect(calls).toEqual(FULL_SCAN)
   expect(files.has(`${CACHE_FILE}.lock`)).toBe(false)
 })
 
 test('a gh write right after a read does not read again, and a write after 30 seconds does', async ($, on) => {
-  on('mcp.call', NOT_CONNECTED)
   on('tool.call', () => ({ result: { ok: true } }))
   const files = new Map<string, string>()
   const calls = sharedGh(on, files, { remaining: 4000, isFailing: false })
-  const clock = await start($, on)
+  const clock = await start($, on, GITHUB_CONFIG)
   expect(calls).toHaveLength(3)
 
   const edit = 'gh project item-edit 2 --owner acme --url u --field Status --value Doing'
@@ -556,4 +651,179 @@ test('a gh write right after a read does not read again, and a write after 30 se
   await $.tool.call({ tool: 'Bash', command: edit })
   await clock.settle()
   expect(calls).toHaveLength(6)
+})
+
+/** Answers the small model's label for each prompt, and records what it was asked. */
+const labels = (on: Parameters<TestBody>[1], label: string) => {
+  const asked: string[] = []
+  on('model.classify', (_, e) => {
+    asked.push(e.text)
+
+    return { value: label }
+  })
+
+  return asked
+}
+
+const TYPED = { kind: 'composer' } as const
+
+/** Raises one turn of the main loop: the prompt as the person typed it, then the turn's end with `answer`. */
+const turn = async ($: Parameters<TestBody>[0], on: Parameters<TestBody>[1], prompt: string, answer: string, turnId: string) => {
+  await $.prompt.submit({ text: prompt, wait: false, origin: TYPED })
+  await $.turn.complete({ answer, durationMs: 1000, isAborted: false, turnId, reason: 'answer' })
+}
+
+const answerTurns = (on: Parameters<TestBody>[1]) => {
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+  on('turn.complete', (_, e) => ({ text: e.answer }))
+}
+
+test('a question and its answer show under the tasks, collapsed, and expand and dismiss on press', async ($, on) => {
+  const asked = labels(on, 'question')
+  answerTurns(on)
+  const clock = await start($, on, undefined, { '/repo/TASKS.md': '## Doing\n- [ ] One task' })
+  await turn($, on, 'What does ban_time do in pgcat?\nIt keeps failing.', 'It bans a **server** for 60 seconds.', 't1')
+  await clock.settle()
+
+  expect(asked).toHaveLength(1)
+  expect(asked[0]).toContain('A polite request phrased as a question is a task')
+  expect(asked[0]).toContain('What does ban_time do in pgcat?')
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect((await ui.find({ type: 'Text', text: /One task/ }))?.text).toBe('--   One task')
+    expect((await ui.find({ type: 'Text', text: /Questions/ }))?.text).toMatch(/^── Questions \(1\) ─+$/)
+    expect(await ui.find({ type: 'Button', key: 'toggle-t1' })).toEqual(
+      expect.objectContaining({ text: '▸ What does ban_time do in pgcat?' }),
+    )
+    expect(await ui.find({ type: 'Button', key: 'dismiss-t1' })).toEqual(expect.objectContaining({ text: '✕' }))
+    expect(await ui.find({ type: 'Markdown', key: 'answer-t1' })).toBeUndefined()
+
+    await ui.press({ key: 'toggle-t1' })
+    expect(await ui.find({ type: 'Button', key: 'toggle-t1' })).toEqual(
+      expect.objectContaining({ text: '▾ What does ban_time do in pgcat?' }),
+    )
+    expect(await ui.find({ type: 'Markdown', key: 'answer-t1' })).toEqual(
+      expect.objectContaining({ text: 'It bans a **server** for 60 seconds.' }),
+    )
+    await ui.press({ key: 'toggle-t1' })
+    expect(await ui.find({ type: 'Markdown', key: 'answer-t1' })).toBeUndefined()
+    await ui.unmount()
+  }
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'dismiss-t1' })
+  expect(await ui.find({ type: 'Text', text: /Questions/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Button', key: 'toggle-t1' })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('a task, a polite request the model labels task, is not tracked', async ($, on) => {
+  labels(on, 'task')
+  answerTurns(on)
+  const clock = await start($, on)
+  await turn($, on, 'Can we remove the Work source?', 'Done. I removed it.', 't1')
+  await clock.settle()
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /Questions/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('slash commands, shell lines, notifications, subagent turns, aborted turns and a failed label are not tracked', async ($, on) => {
+  let isFailing = false
+  const asked: string[] = []
+  on('model.classify', (_, e) => {
+    asked.push(e.text)
+
+    return isFailing ? { deny: 'model unavailable' } : { value: 'question' }
+  })
+  answerTurns(on)
+  const clock = await start($, on)
+
+  await turn($, on, '/orch-tasks', 'Opened.', 't1')
+  await turn($, on, '! ls', 'a b', 't2')
+  await $.prompt.submit({ text: 'What finished?', wait: false, origin: { kind: 'task-notification' } })
+  await $.turn.complete({ answer: 'The build.', durationMs: 1, isAborted: false, turnId: 't2b', reason: 'answer' })
+  await $.prompt.submit({ text: 'Why is the sky blue?', wait: false, origin: TYPED })
+  await $.turn.complete({ answer: 'Rayleigh scattering.', durationMs: 1, isAborted: false, turnId: 'a1', reason: 'answer', agentId: 'agent-1' })
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: true, turnId: 't3', reason: 'aborted' })
+  isFailing = true
+  await turn($, on, 'What is a PDB?', 'A PodDisruptionBudget.', 't4')
+  await clock.settle()
+
+  expect(asked).toHaveLength(2)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /Questions/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('the newest question is drawn first, and at most ten are kept', async ($, on) => {
+  labels(on, 'question')
+  answerTurns(on)
+  const clock = await start($, on)
+  for (let i = 1; i <= 12; i += 1) await turn($, on, `Question ${i}?`, `Answer ${i}.`, `t${i}`)
+  await clock.settle()
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /Questions/ }))?.text).toMatch(/^── Questions \(10\)/)
+  expect(await ui.find({ type: 'Button', key: 'toggle-t1' })).toBeUndefined()
+  expect(await ui.find({ type: 'Button', key: 'toggle-t12' })).toEqual(expect.objectContaining({ text: '▸ Question 12?' }))
+  await ui.unmount()
+})
+
+test('outside a git repository with no config file, the pane reads TASKS.md in the folder and shows no error', async ($, on) => {
+  let mcpCalls = 0
+  on('mcp.call', () => {
+    mcpCalls += 1
+
+    return answer(TASKS)
+  })
+  const calls = gh(on)
+  on('fs.exists', (_, e) => ({ value: e.path === '/home/someone/notes/TASKS.md' }))
+  on('fs.read', (_, e) => ({ value: e.path === '/home/someone/notes/TASKS.md' ? '- [ ] [High] Call the ISP' : '' }))
+  on('command.register', () => ({ value: { command: 'orch-tasks' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.repo', () => ({ value: null }))
+  on('session.cwd', () => ({ value: '/home/someone/notes' }))
+  const clock = mock.clock(on, { now: Date.UTC(2026, 10, 16, 12, 0) })
+  await $.session.start({ cwd: '/home/someone/notes', surface: 'terminal', isInteractive: true })
+  await clock.settle()
+
+  expect(mcpCalls).toBe(0)
+  expect(calls).toEqual([])
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /Could not read/ })).toBeUndefined()
+  expect((await ui.find({ type: 'Text', text: /open/ }))?.text).toMatch(/^1 open · TASKS\.md/)
+  expect((await ui.find({ type: 'Text', text: /Call the ISP/ }))?.text).toBe('HIGH Call the ISP')
+  await ui.unmount()
+})
+
+test('text with no task line is an error, not an empty list', async ($, on) => {
+  on('mcp.call', () => ({ value: { content: [{ type: 'text', text: 'Project not found: shop' }], isError: false } }))
+  await start($, on, MCP_CONFIG)
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /Could not read/ }))?.text).toMatch(/^Could not read tasks \(kanzo: no task list; /)
+  expect((await ui.find({ type: 'Text', text: /Loading/ }))?.text).toBe('Loading…')
+  await ui.unmount()
+})
+
+test('a "no tasks" answer is an empty list, and statuses that differ only in case are one group', async ($, on) => {
+  let reply = 'No tasks.'
+  on('mcp.call', () => ({ value: { content: [{ type: 'text', text: reply }], isError: false } }))
+  const clock = await start($, on, MCP_CONFIG)
+
+  let ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /Could not read/ })).toBeUndefined()
+  expect((await ui.find({ type: 'Text', text: /open/ }))?.text).toMatch(/^0 open · kanzo/)
+  await ui.unmount()
+
+  reply = 'shop#1 [Doing] One\nshop#2 [doing] Two\nshop#3 [review] Three'
+  await clock.advance(2 * 60 * 1000)
+  ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /open/ }))?.text).toMatch(/^3 open · kanzo/)
+  expect((await ui.find({ type: 'Text', text: /^Doing$/ }))?.text).toBe('Doing')
+  expect(await ui.find({ type: 'Text', text: /^doing$/ })).toBeUndefined()
+  await ui.unmount()
 })
