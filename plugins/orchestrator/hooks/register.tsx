@@ -229,7 +229,7 @@ let tick: Timer | undefined
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
-      name: 'orch-tasks',
+      name: 'orchestrator-tasks',
       description: "Show the orchestrator's tasks from the project's tracker in a pane",
     })
     tick?.cancel()
@@ -244,7 +244,7 @@ export const register: Register = on => {
     return next(e)
   })
 
-  on('command.run', { command: 'orch-tasks' }, async $ => {
+  on('command.run', { command: 'orchestrator-tasks' }, async $ => {
     await $.ui.open({ id: PANE, title: TITLE })
     await refresh($, true)
 
