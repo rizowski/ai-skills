@@ -22,7 +22,9 @@ make each read cost more, and they go stale while the tracker moves on.
 
 ## Header
 
-The header has two lines: `Last updated: <date>. Tracker: <tracker and project>.` and
+The header has two lines: `Last updated: <date>. Tracker: <first source in .claude/orchestrator-tasks.json>.` and
 `PR strategy: <one PR per feature | one PR per task>`. When a file has no `PR strategy:`
 line, ask once (see "PR strategy" in the skill), add the line, and keep the default, one
 PR per feature, if there is no answer. Keep the migration under 40 lines with it.
+The `Tracker:` part only repeats the tracker file. If the two differ, the file is right:
+correct the header.
