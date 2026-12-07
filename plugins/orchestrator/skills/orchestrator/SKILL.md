@@ -68,7 +68,7 @@ answer, use one PR per feature. Read `references/pr-strategy.md` when you brief 
 
 - **One PR per feature (Recommended).** A feature may hold many small tasks. Workers build
   them one after another on one feature branch and push it, but open no PR per task. At
-  the end you run one `/code-review high` on the whole branch yourself, a fix worker clears the
+  the end a Sonnet runner runs `/code-review high` on the branch commits, a fix worker clears the
   findings, and then the PR opens. A one-way door (dropping a column or table, deleting or
   rewriting data, a destructive production migration) gets its own PR, so that merging it
   is a deliberate commitment.
@@ -90,13 +90,15 @@ answer, use one PR per feature. Read `references/pr-strategy.md` when you brief 
   less context than `general-purpose`. Worker and scout have default models (Sonnet and
   Haiku), and you override them per task. Use `general-purpose` only for tasks that need
   MCP tools (cloud accounts, trackers, browsers), which those two lack.
-- **Pick the model for each task.** Choose the model of every agent yourself, from any
-  model at or below your own, never above. There is no fixed default; match the model to
-  the work. Guidance: `haiku` for lookups, `sonnet` for well-specified changes, and your
-  own model for risky or subtle work (release guards, security, money, data migrations,
-  or work where earlier review rounds keep finding important issues).
-- **Always set `model`** on every Agent call, so the agent never silently inherits your
-  model. The brief names the model with a one-line reason. Never use
+- **Sonnet first.** Every worker and every review starts on `sonnet`. Lookups use `haiku`.
+  Move a task to `opus` only on a failure signal: CI fails twice on the same problem after
+  a fix; a review finds an important bug in the fix for the same finding; the worker says
+  it is stuck, or its claims do not match the PR or CI. One-way doors (production data
+  deletes or rewrites, destructive migrations, production deploys) start on `opus`. The
+  Opus agent starts from the pushed branch plus a short failure summary, not the earlier
+  transcript. Never go above your own model.
+- **Always set `model`** on every Agent call, `general-purpose` included, so the agent never
+  silently inherits your model. The brief names the model with a one-line reason. Never use
   `subagent_type: "fork"`: a fork always runs on your model.
 - **Slice large tasks.** A worker's context grows with every tool call, and every call
   re-reads it, so one long run costs far more than several short ones. A brief that needs
@@ -151,7 +153,7 @@ Each brief is the only context the worker gets. Include:
   them into the brief). Name the method in the PR. In your report, give the file path and describe
   what the recording shows: motion, timing, flicker and the end state. I review the
   file.";
-- "Do not claim a `/code-review`; the orchestrator runs it. Run `/simplify` before the final
+- "Do not claim a `/code-review`; the orchestrator has a Sonnet runner do it. Run `/simplify` before the final
   push, and report whether it ran, or that you did the pass yourself because it forked and
   did not return.";
 - this checklist of mistakes that reviews keep finding (add the project's own recurring
@@ -162,6 +164,10 @@ Each brief is the only context the worker gets. Include:
   `NOT VALID` and validate later on large tables, and leave no hidden value that a form
   cannot edit; UI copy true to the code; tests that change with behavior and never lose
   an assertion to pass;
+- reuse and size: before writing a helper, component or query, search the repo for an
+  existing one and reuse or extend it; never copy and paste a block; extract shared logic
+  in the same change; delete code the change makes dead; add no dependency or abstraction
+  the task does not need;
 - the finish line: a commit at each step (a `WIP:` commit if it must stop early), checks
   passed by exit code (only the check tasks of the projects it changed, not the
   whole-repo check; CI runs the full check), the branch pushed and a PR open (with one PR per feature: the
@@ -230,25 +236,33 @@ Tasks live in a tracker, not in your head and not in the priorities file.
 - Before each status report, run the launch command of step 1 again instead of separate
   `gh` calls, and read the tasks you report on, so the report and the tracker agree. Show
   the `SPEND:` line in the report.
-- **Review gate.** With one PR per feature, run `/code-review high` yourself, once, on
-  the whole feature branch when its last task is done, right before the PR opens. Run it
-  on Sonnet by default; use Opus only when the change touches database migrations,
-  locking, row level security, money or security logic. Never hand the review to a worker.
-  Then send the confirmed findings
-  to a fix worker on a model you pick for them, at or below your own: `sonnet` for clear,
-  mechanical fixes, your own model for findings in risky areas (release guards, security,
-  money, migrations) or when an earlier round found important issues again. The fix brief
-  names the model with a one-line reason. The fix worker clears the findings and runs
-  `/simplify`. Review the new head again only after an important finding was fixed, on
-  Sonnet unless the Opus rule above applies; fix commits that only cleared nits get no
-  second review. Then a worker opens the draft PR, and the step label rules apply. A
-  one-way-door part has its own branch and PR and gets the same gate. With one PR per
-  task, after a worker reports an open PR, run `/code-review high <PR>` yourself
-  (same model rule) on the PR's current head (several PRs in parallel is fine). A worker's `/code-review`
-  forks and returns too late, so never take its claim. Send the confirmed findings to a fix
-  worker (model chosen as above), who fixes them and runs `/simplify` (the pass itself, if the skill forks and does
-  not return, and says so). After fix commits for any important finding, review the new
-  head again. Report a PR as ready to merge only after this.
+- **Review gate.** Never run `/code-review` in your own session: its reviewer agents
+  inherit your Opus model. Start a `general-purpose` agent with `model: "sonnet"` that runs
+  `/code-review high <range>` and returns the findings. Use an Opus runner only for a
+  one-way door or after a failure signal. Never hand the review to a worker: its
+  `/code-review` forks and returns too late, so never take its claim.
+  Review and `/simplify` run on commits, not on the PR as a whole. Every round, the first
+  one included, covers only the commits not yet reviewed: `<last reviewed commit>..<new head>`
+  (with one PR per feature, the worker's new commits on the feature branch, once its last
+  task is done and before the PR opens). Record the last reviewed commit, for example in a
+  PR comment, so the next range starts there. Skip the review when the new commits are only
+  nits, docs or evidence.
+  The runner also runs `/simplify` on the same range. Tell both to compare the new code
+  against the whole repo, not only the diff (search for similar functions, components,
+  queries and tests), and to flag duplication and bloat (dead code, unused exports,
+  needless layers, oversized files) as findings.
+  Send the confirmed findings to a fix worker, `sonnet` unless a failure signal or a
+  one-way door says `opus`. The fix brief names the model with a one-line reason. The fix
+  worker clears the findings and runs `/simplify` on its own commits (the pass itself, if the
+  skill forks and does not return, and says so).
+  Before a PR goes to me, run one duplication pass over the whole PR diff (not the full
+  review): a `sonnet` runner that looks only for copies and dead code.
+  Later rounds run at `medium` effort, with no re-review after nit-only fixes, and at most
+  2 rounds. After that, the PR goes to me with the remaining findings listed. Then a worker
+  opens the draft PR, and the step label rules apply. A one-way-door part has its own
+  branch and PR and gets the same gate. With one PR per task, run the gate after a worker
+  reports an open PR (several PRs in parallel is fine). Report a PR as ready to merge only
+  after this.
 - Before you report a UI PR as ready or as waiting on merge, confirm that the PR diff
   has no evidence files (`gh pr diff <n> --name-only`), that the PR body embeds both the
   before and the after recording or image, and that the worker described what each shows. You do not open them. If one is missing, send the work back to the worker.
@@ -290,7 +304,8 @@ cause and one fix:
   Fix: send the read to a `scout` and bring back the answer.
 - **Subagent cost above about half of the total** (in one session, helpers were 76%,
   mostly Opus reviews and long workers): Fix: give lookups to `scout` on Haiku, set an
-  explicit model on every launch, review on Sonnet by default, and slice briefs.
+  explicit model on every launch, run workers and reviews on Sonnet first (reviews through
+  a Sonnet runner), and slice briefs.
 - **Many main-thread turns** (one session re-read a 235k context on 872 turns): each
   background notice is a full turn. Fix: keep 2 to 3 streams in flight and do not reply
   to a notice that changes nothing.
