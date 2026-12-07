@@ -17,12 +17,16 @@ Write the answer as the `PR strategy:` header line. With no answer, use one PR p
 1. Pick one feature branch from origin/main. Name it in every brief.
 2. Workers build the tasks one after another on that branch. Each commits, pushes the
    branch, comments on its task and opens no PR. Only one worker edits the branch at a time.
-3. When the last task is done, run `/code-review high` on the whole branch yourself, on
-   your own model. Do not hand the review to a worker.
-4. Send the confirmed findings to a fix worker on a model you pick for them, at or below
-   your own (the brief names it with a one-line reason). The worker clears them and runs
-   `/simplify`. Review the new head
-   again after a fix for an important finding.
+3. When the last task is done, start a `general-purpose` agent with `model: "sonnet"` that
+   runs `/code-review high <last reviewed commit>..<head>` and returns the findings. Do
+   not run it in your own session (its reviewer agents inherit your model), and do not
+   hand it to a worker. Review covers only unreviewed commits; record the last reviewed
+   commit (for example in a PR comment).
+4. Send the confirmed findings to a fix worker, `sonnet` unless a failure signal or a
+   one-way door says `opus` (the brief names it with a one-line reason). The worker clears
+   them and runs `/simplify`. Review only the new fix commits at `medium` effort, and only
+   after a fix for an important finding (skip nits, docs and evidence). At most 2 rounds;
+   then the PR goes to me with the remaining findings listed.
 5. A worker opens a draft PR. The draft rule, the evidence rules and the step labels
    (`references/pr-rules.md`) apply from here.
 
