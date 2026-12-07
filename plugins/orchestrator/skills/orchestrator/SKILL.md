@@ -164,6 +164,10 @@ Each brief is the only context the worker gets. Include:
   `NOT VALID` and validate later on large tables, and leave no hidden value that a form
   cannot edit; UI copy true to the code; tests that change with behavior and never lose
   an assertion to pass;
+- reuse and size: before writing a helper, component or query, search the repo for an
+  existing one and reuse or extend it; never copy and paste a block; extract shared logic
+  in the same change; delete code the change makes dead; add no dependency or abstraction
+  the task does not need;
 - the finish line: a commit at each step (a `WIP:` commit if it must stop early), checks
   passed by exit code (only the check tasks of the projects it changed, not the
   whole-repo check; CI runs the full check), the branch pushed and a PR open (with one PR per feature: the
@@ -243,10 +247,16 @@ Tasks live in a tracker, not in your head and not in the priorities file.
   task is done and before the PR opens). Record the last reviewed commit, for example in a
   PR comment, so the next range starts there. Skip the review when the new commits are only
   nits, docs or evidence.
+  The runner also runs `/simplify` on the same range. Tell both to compare the new code
+  against the whole repo, not only the diff (search for similar functions, components,
+  queries and tests), and to flag duplication and bloat (dead code, unused exports,
+  needless layers, oversized files) as findings.
   Send the confirmed findings to a fix worker, `sonnet` unless a failure signal or a
   one-way door says `opus`. The fix brief names the model with a one-line reason. The fix
   worker clears the findings and runs `/simplify` on its own commits (the pass itself, if the
   skill forks and does not return, and says so).
+  Before a PR goes to me, run one duplication pass over the whole PR diff (not the full
+  review): a `sonnet` runner that looks only for copies and dead code.
   Later rounds run at `medium` effort, with no re-review after nit-only fixes, and at most
   2 rounds. After that, the PR goes to me with the remaining findings listed. Then a worker
   opens the draft PR, and the step label rules apply. A one-way-door part has its own
