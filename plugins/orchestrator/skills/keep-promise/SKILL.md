@@ -1,0 +1,107 @@
+---
+name: keep-promise
+description: Prove that the code keeps a business promise, or find the input that breaks it. Use for "keep-promise", "prove the code keeps ...", "can a user ... twice", "find a way to use the promo code twice", or any claim about a business rule paired with a challenge to break it.
+argument-hint: <promise>. <challenge to break it>
+---
+
+# Keep promise
+
+You get a promise and a challenge. You decide whether the code keeps the promise, and you
+show the proof step by step. If the code does not keep it, you document the exact input that
+breaks it.
+
+- Promise: a statement about a business rule. Example: "A promo code works once per customer."
+- Challenge: a statement that tries to prove otherwise. Example: "Find a way to use it twice."
+
+## Input
+
+Read the promise and the challenge from the arguments. If either one is missing, ask for
+both with AskUserQuestion (plain text if that tool is absent) and do nothing else until you
+have them. Show one example pair in the question.
+
+Restate the promise in one sentence and name its terms (who, what, how many, in what
+window). If a term is vague, for example "customer" could mean a user, an email or a
+device, list the readings and test each one. Do not guess one.
+
+## Rules
+
+- Read only. Change no code, run no deploy, write nothing to a database, send nothing to
+  a real service.
+- You may run the existing tests, or a local throwaway check against a local database, only to
+  confirm a break you already found by reading. Say that you ran it and what it did. Never run
+  anything against production or shared data.
+- Judge by the code, not by names or comments. A function called `assertOnce` proves
+  nothing until you read it.
+- No fix unless the user asks. You may add a one-line suggestion for the smallest fix.
+
+## Steps
+
+1. **Find every entry point** that can reach the promise before you judge any of them.
+   Search for each place that creates, changes or reads the state that the promise is
+   about: API routes, webhooks, background jobs, CLI scripts, admin tools, imports, database
+   functions and triggers, and client code that writes directly. A promise kept on one
+   path and not on another is a broken promise. List the entry points with file:line.
+2. **Name the enforcement layers** on each path: application check, database constraint,
+   unique index, lock or transaction (and its isolation level), row-level security, cache
+   or idempotency key. Say which layer is the real guard.
+3. **Run the challenge against each path.** Try the usual ways to break a once-only or
+   limit rule:
+   - Repeat the request, with a retry or a replay after a failure.
+   - Run two requests at the same time. A check followed by a write, with no lock, no
+     unique index and no atomic update, is a race. Examine it.
+   - Change the identity: another case of the email, a plus alias, a second account, a
+     deleted and recreated user, another tenant.
+   - Change the input: other casing or spacing in a code, a different currency or
+     quantity, a negative number, a missing field, an extra field.
+   - Use a different path: the admin route, the import, the mobile API, a direct database
+     write.
+   - Break the order: cancel, refund, expire or delete, then use again. Check that a
+     failed step rolls back what it counted.
+4. **Write the proof chain** (see Output). Read each cited range before you cite it.
+
+## Output
+
+Start with the verdict on its own line: **Kept**, **Broken** or **Unproven**.
+
+### Proof chain
+
+Numbered steps. Each step has:
+
+- the file and line range, for example `src/promo/redeem.ts:41-58`;
+- what that code does, in plain words;
+- why it keeps the promise against the challenge, or where it fails.
+
+Cover every entry point from step 1. End with the layer that holds the promise.
+
+### Kept
+
+All paths hold. State the guard for each path and note any assumption, for example "relies
+on the unique index in `migrations/0042.sql:7`, which exists only if the migration ran".
+
+### Broken
+
+When a block of code contradicts the promise, stop and document the proof:
+
+- **Starting state**: the data that must exist (the code, the user, the counts).
+- **Input sequence**: the exact requests in order, with method, path, headers that matter and
+  bodies. For a race, say how many run at once and the timing, and which interleaving of
+  lines wins.
+- **Where it fails**: the file and line range where the promise stops holding.
+- **Promised and observed**: what the promise says should happen, and what happens.
+- **Test sketch**: a failing test, if you can write one in the repo's own test style. Show it
+  in the reply. Do not add it to the repo.
+- **Smallest fix** (optional): one line.
+
+### Unproven
+
+You could not prove either result. Say what you did not read (a service, a stored
+procedure, a migration, a config value, a third-party call) and what would settle it.
+Never say Kept on a guess.
+
+## Cost
+
+The code read is the large part of the work. When the orchestrator runs this skill, give the
+read to a read-only agent with an explicit model: Haiku to locate entry points, Sonnet to
+judge the chain. Pass it the promise, the challenge and these rules, and ask for the
+proof chain with file:line citations. Check the cited lines of any Broken verdict yourself
+before you report it. Do not read the code in the orchestrator's own context.
