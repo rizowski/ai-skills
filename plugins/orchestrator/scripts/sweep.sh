@@ -6,8 +6,9 @@
 # Run it inside any folder of a git repo. It needs git, and gh for the GitHub
 # parts. It writes nothing except the remote-tracking refs that `git fetch`
 # updates (skip that with --no-fetch). It spends two GitHub API calls: one for
-# pull requests, one for issues and their Project Status, plus one `gh pr list`
-# per worktree for the one-line worktree_sweep.py dry run count. The cost per merged
+# pull requests, one for issues and their Project Status, plus one `gh pr list` (and one
+# `gh repo view`) for the one-line worktree_sweep.py dry run count. The worktree dry run and
+# the follow-ups count each stop after 25 seconds ("sweep: skipped (timeout)"). The cost per merged
 # pull request reads the local score ledger and adds no call. A failed API call
 # prints "not read" and the sweep goes on; only "not a git repo" exits non-zero.
 #
@@ -48,21 +49,22 @@ command -v gh >/dev/null 2>&1 && HAVE_GH=1
 echo "SWEEP $(basename "$MAIN")  $(date '+%Y-%m-%d %H:%M')"
 
 # Opt-in marker for the orchestrator hooks (hooks/*.py). They act only in a session that has
-# this file. The id is CLAUDE_CODE_SESSION_ID, or else the newest transcript of this project.
-# Markers older than 7 days are pruned. Fail soft.
-STATE_DIR="${ORCHESTRATOR_STATE_DIR:-$HOME/.claude/orchestrator-state}"
-SID="${CLAUDE_CODE_SESSION_ID:-}"
-if [ -z "$SID" ]; then
-  TDIR="$HOME/.claude/projects/$(printf '%s' "$MAIN" | sed 's/[^A-Za-z0-9]/-/g')"
-  NEWEST=$(ls -t "$TDIR"/*.jsonl 2>/dev/null | head -1)
-  [ -n "$NEWEST" ] && SID=$(basename "$NEWEST" .jsonl)
-fi
-SID=$(printf '%s' "$SID" | tr -cd 'A-Za-z0-9_-')
-if [ -n "$SID" ] && mkdir -p "$STATE_DIR/sessions" 2>/dev/null && touch "$STATE_DIR/sessions/$SID" 2>/dev/null; then
+# this file, and every hook run refreshes its mtime. The id is CLAUDE_CODE_SESSION_ID from the
+# harness. With no id there is no marker (a guess from the newest transcript could pick another
+# session). Markers untouched for 7 days are pruned. Fail soft.
+SCRIPT_DIR_WT=$(cd "$(dirname "$0")" && pwd)
+STATE_DIR=$(python3 -I "$SCRIPT_DIR_WT/orch_state.py" 2>/dev/null)
+[ -n "$STATE_DIR" ] || STATE_DIR="${ORCHESTRATOR_STATE_DIR:-$HOME/.claude/orchestrator-state}"
+SID=$(printf '%s' "${CLAUDE_CODE_SESSION_ID:-}" | tr -cd 'A-Za-z0-9_-')
+if [ -d "$STATE_DIR/sessions" ]; then
   find "$STATE_DIR/sessions" -type f -mtime +7 -delete 2>/dev/null
+fi
+if [ -z "$SID" ]; then
+  echo "orchestrator hooks: off (no session id)"
+elif mkdir -p "$STATE_DIR/sessions" 2>/dev/null && touch "$STATE_DIR/sessions/$SID" 2>/dev/null; then
   echo "orchestrator hooks: on for session $SID"
 else
-  echo "orchestrator hooks: off (no session id found)"
+  echo "orchestrator hooks: off (cannot write $STATE_DIR/sessions)"
 fi
 
 # Remote and default branch.
@@ -172,18 +174,41 @@ $(printf '%s\n' "$WTLIST" | awk '
 EOF
 [ "$n" -gt "$MAX_WT" ] && echo "  ... $((n - MAX_WT)) more"
 
-# Finished worktrees that worktree_sweep.py could remove. Dry run only; fail soft.
-SCRIPT_DIR_WT=$(cd "$(dirname "$0")" && pwd)
+# Run a command with a time limit in seconds. Exit 124 means it ran out of time.
+run_limited() {
+  secs=$1; shift
+  if command -v timeout >/dev/null 2>&1; then timeout "$secs" "$@"
+  elif command -v gtimeout >/dev/null 2>&1; then gtimeout "$secs" "$@"
+  else
+    python3 -I -c 'import subprocess, sys
+try:
+    sys.exit(subprocess.run(sys.argv[2:], timeout=float(sys.argv[1])).returncode)
+except subprocess.TimeoutExpired:
+    sys.exit(124)' "$secs" "$@"
+  fi
+}
+
+# Finished worktrees that worktree_sweep.py could remove. Dry run only; fail soft; 25 s limit
+# (the script also stops itself after 22 s with exit 5).
 if [ "$HAVE_GH" = 1 ] && command -v python3 >/dev/null 2>&1; then
-  WT_SWEEP=$(python3 -I "$SCRIPT_DIR_WT/worktree_sweep.py" --repo "$MAIN" --no-fetch --quiet 2>/dev/null | tail -1)
+  WT_OUT=$(run_limited 25 python3 -I "$SCRIPT_DIR_WT/worktree_sweep.py" --repo "$MAIN" --no-fetch --quiet --budget 22 2>/dev/null)
+  case $? in
+    0) WT_SWEEP=$(printf '%s\n' "$WT_OUT" | tail -1) ;;
+    124 | 5) WT_SWEEP="sweep: skipped (timeout)" ;;
+    *) WT_SWEEP="" ;;
+  esac
 fi
 echo "  ${WT_SWEEP:-worktree sweep: not run (needs gh and python3)}"
 
-# One-line count of waiting items with no activity (followups.py). Fail soft.
+# One-line count of waiting items with no activity (followups.py). Fail soft; 25 s limit.
+FU_TIMEOUT=0
 if [ "$HAVE_GH" = 1 ] && command -v python3 >/dev/null 2>&1 && [ "$PROJECTS" = 1 ]; then
-  FU_COUNT=$(python3 -I "$SCRIPT_DIR_WT/followups.py" --repo "$SLUG" --count 2>/dev/null)
+  FU_COUNT=$(run_limited 25 python3 -I "$SCRIPT_DIR_WT/followups.py" --repo "$SLUG" --count 2>/dev/null)
+  [ $? = 124 ] && FU_TIMEOUT=1
 fi
+[ "$FU_TIMEOUT" = 1 ] && FU_COUNT="timeout"
 case "$FU_COUNT" in
+  timeout) echo "follow-ups: skipped (timeout)" ;;
   '' | *[!0-9]*) echo "follow-ups: not read" ;;
   0) echo "follow-ups: none waiting 3+ days" ;;
   *) echo "follow-ups: $FU_COUNT waiting 3+ days (python3 -I \"$SCRIPT_DIR_WT/followups.py\" lists them)" ;;

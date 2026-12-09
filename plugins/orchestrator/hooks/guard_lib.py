@@ -5,8 +5,10 @@ when the hook must do nothing: bad input, no marker for the session, or the hook
 switched off in the config file. A hook never raises into the harness: wrap `main`
 in `run_safely`.
 
-State lives in ORCHESTRATOR_STATE_DIR (default ~/.claude/orchestrator-state):
-  sessions/<session_id>   marker written by scripts/sweep.sh at orchestrator launch
+State lives in ORCHESTRATOR_STATE_DIR (default ~/.claude/orchestrator-state, see
+scripts/orch_state.py, the one module that knows the folder):
+  sessions/<session_id>   marker written by scripts/sweep.sh at orchestrator launch; every hook
+                          run refreshes its mtime, and a marker untouched for 7 days expires
   config.json             optional settings, see references/hooks.md
   stop_watch.json         per session: time and hash of the last Stop notice
 """
@@ -17,12 +19,11 @@ import re
 import sys
 import time
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts"))
+from orch_state import load_config, state_dir, write_json_atomic  # noqa: E402,F401
+
 MARKER_MAX_AGE = 7 * 24 * 3600
 DEFAULT_WRITING_AGENTS = ["orchestrator:worker", "general-purpose"]
-
-
-def state_dir():
-    return os.environ.get("ORCHESTRATOR_STATE_DIR") or os.path.expanduser("~/.claude/orchestrator-state")
 
 
 def safe_id(session_id):
@@ -48,18 +49,27 @@ def has_marker(session_id):
         return False
     path = os.path.join(state_dir(), "sessions", sid)
     try:
-        return time.time() - os.path.getmtime(path) <= MARKER_MAX_AGE
+        if time.time() - os.path.getmtime(path) > MARKER_MAX_AGE:
+            return False
     except OSError:
         return False
-
-
-def load_config():
     try:
-        with open(os.path.join(state_dir(), "config.json"), encoding="utf-8") as f:
-            cfg = json.load(f)
-        return cfg if isinstance(cfg, dict) else {}
-    except (OSError, ValueError):
-        return {}
+        os.utime(path)  # each hook run keeps a long session alive; only an idle marker expires
+    except OSError:
+        pass
+    return True
+
+
+def plugin_name(root):
+    """The plugin name from .claude-plugin/plugin.json. The folder name is a version in the cache."""
+    try:
+        with open(os.path.join(root, ".claude-plugin", "plugin.json"), encoding="utf-8") as f:
+            name = json.load(f).get("name")
+        if isinstance(name, str) and name:
+            return name
+    except (OSError, ValueError, AttributeError):
+        pass
+    return os.path.basename(os.path.normpath(root))
 
 
 def hook_enabled(cfg, name):

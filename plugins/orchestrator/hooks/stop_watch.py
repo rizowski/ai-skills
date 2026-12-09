@@ -2,12 +2,15 @@
 """Stop hook: block once with a compact list when the user's open PRs or worktrees need action.
 
 Runs `pr_watch.py --snapshot` and `worktree_sweep.py --quiet --no-fetch` (in parallel,
-6 to 12 s timeouts). It blocks only when an open PR has a failed check or a merge
-conflict, or a worktree is removable. Rules:
+12 s timeout). It blocks only when an open PR has a failed check or a merge conflict, or
+a worktree is removable. Rules:
   - never when stop_hook_active is true
   - at most once per 10 minutes per session
-  - never twice with the same content (a hash is kept in the state folder)
-  - any error or timeout: exit 0 without output
+  - never twice with the same content (a hash is kept in the state folder; the state file
+    is written atomically and sessions older than 7 days are dropped)
+  - a script that fails or times out adds nothing, and the content hash is not recorded
+    as seen, so a timeout never looks like "nothing removable"
+  - any error: exit 0 without output
 Config key to switch it off: "stop_watch": false.
 """
 
@@ -26,15 +29,18 @@ import guard_lib  # noqa: E402
 SCRIPTS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts")
 MIN_GAP = 600
 TIMEOUT = 12
+SWEEP_BUDGET = 9
+STATE_MAX_AGE = 7 * 24 * 3600
 
 
 def run_script(name, args):
+    """The script's stdout, or None when it failed or ran out of time."""
     try:
         out = subprocess.run([sys.executable, "-I", os.path.join(SCRIPTS, name)] + args,
                              capture_output=True, text=True, timeout=TIMEOUT)
-        return out.stdout if out.returncode == 0 else ""
+        return out.stdout if out.returncode == 0 else None
     except (OSError, subprocess.SubprocessError):
-        return ""
+        return None
 
 
 def problems(pr_text, wt_text):
@@ -54,7 +60,7 @@ def problems(pr_text, wt_text):
             lines.append(f"PR #{num}: {', '.join(bits)}")
     m = re.search(r"(\d+) removable", wt_text)
     if m and int(m.group(1)) > 0:
-        lines.append(f"{m.group(1)} removable worktree(s): run worktree_sweep.py --apply")
+        lines.append(f"{m.group(1)} removable worktree(s): run python3 -I {os.path.join(SCRIPTS, 'worktree_sweep.py')} --apply")
     return lines
 
 
@@ -65,9 +71,16 @@ def should_run(state, sid, now):
 def load_state(path):
     try:
         with open(path, encoding="utf-8") as f:
-            return json.load(f)
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
+
+
+def prune_state(state, now):
+    """Drop sessions whose last notice is older than seven days."""
+    return {k: v for k, v in state.items()
+            if isinstance(v, dict) and now - v.get("ts", 0) <= STATE_MAX_AGE}
 
 
 def main():
@@ -82,15 +95,17 @@ def main():
         return
     with ThreadPoolExecutor(2) as pool:
         pr = pool.submit(run_script, "pr_watch.py", ["--snapshot"])
-        wt = pool.submit(run_script, "worktree_sweep.py", ["--quiet", "--no-fetch"])
-        lines = problems(pr.result(), wt.result())
+        wt = pool.submit(run_script, "worktree_sweep.py", ["--quiet", "--no-fetch", "--budget", str(SWEEP_BUDGET)])
+        pr_text, wt_text = pr.result(), wt.result()
+    complete = pr_text is not None and wt_text is not None
+    lines = problems(pr_text or "", wt_text or "")
     digest = hashlib.sha256("\n".join(lines).encode()).hexdigest()
     entry = state.get(sid, {})
     block = bool(lines) and entry.get("hash") != digest
-    state[sid] = {"ts": now, "hash": digest if lines else entry.get("hash", "")}
-    os.makedirs(guard_lib.state_dir(), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(state, f)
+    # Partial data must not mark content as seen: keep the old hash when a script gave nothing.
+    seen = digest if (lines and complete) else entry.get("hash", "")
+    state[sid] = {"ts": now, "hash": seen}
+    guard_lib.write_json_atomic(path, prune_state(state, now))
     if block:
         guard_lib.emit({"decision": "block", "reason": "Needs action before you stop:\n" + "\n".join(lines)})
 

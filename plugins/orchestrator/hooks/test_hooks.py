@@ -84,6 +84,49 @@ class Marker(Base):
         self.assertFalse(os.path.exists(old))
 
 
+    def test_hook_run_refreshes_marker_mtime(self):
+        self.mark(age=6 * 86400)
+        path = os.path.join(self.state, "sessions", "s1")
+        before = os.path.getmtime(path)
+        self.assertTrue(guard_lib.has_marker("s1"))
+        self.assertGreater(os.path.getmtime(path), before + 86400)
+
+    def sweep_sh(self, extra_env, path=None):
+        repo = os.path.join(self.state, "repo")
+        if not os.path.isdir(repo):
+            subprocess.run(["git", "init", "-q", repo], check=True)
+        env = {k: v for k, v in dict(self.env, **extra_env).items() if k != "CLAUDE_CODE_SESSION_ID" or v}
+        if "CLAUDE_CODE_SESSION_ID" not in extra_env:
+            env.pop("CLAUDE_CODE_SESSION_ID", None)
+        if path:
+            env["PATH"] = path + os.pathsep + env["PATH"]
+        return repo, subprocess.run(["bash", SWEEP_SH, "--no-fetch", "--no-projects"], cwd=repo, env=env,
+                                    capture_output=True, text=True, timeout=60)
+
+    def test_sweep_sh_without_session_id_writes_no_marker(self):
+        # a transcript of this project exists, but the newest one is never guessed
+        proj = os.path.join(self.state, "home", ".claude", "projects")
+        os.makedirs(proj)
+        open(os.path.join(proj, "newest.jsonl"), "w").close()
+        _, out = self.sweep_sh({"HOME": os.path.join(self.state, "home")})
+        self.assertIn("hooks: off (no session id)", out.stdout)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "sessions")))
+
+    def test_sweep_sh_reports_timeout(self):
+        bindir = os.path.join(self.state, "bin")
+        os.makedirs(bindir)
+        for name, body in (("gh", "exit 1"), ("timeout", "exit 124")):
+            path = os.path.join(bindir, name)
+            with open(path, "w") as f:
+                f.write("#!/bin/sh\n" + body + "\n")
+            os.chmod(path, 0o755)
+        repo = os.path.join(self.state, "repo")
+        subprocess.run(["git", "init", "-q", repo], check=True)
+        subprocess.run(["git", "-C", repo, "remote", "add", "origin", "https://github.com/acme/w.git"], check=True)
+        _, out = self.sweep_sh({}, path=bindir)
+        self.assertIn("sweep: skipped (timeout)", out.stdout)
+
+
 class AgentGuard(Base):
     def go(self, **ti):
         self.mark()
@@ -103,6 +146,28 @@ class AgentGuard(Base):
     def test_pinned_plugin_agents_need_no_model(self):
         self.assertIsNone(self.go(subagent_type="orchestrator:scout", prompt="x"))
         self.assertIsNone(self.go(subagent_type="orchestrator:worker", isolation="worktree"))
+
+    def make_plugin(self, folder, agents):
+        root = os.path.join(self.state, "orchestrator", folder)
+        os.makedirs(os.path.join(root, ".claude-plugin"))
+        os.makedirs(os.path.join(root, "agents"))
+        with open(os.path.join(root, ".claude-plugin", "plugin.json"), "w") as f:
+            json.dump({"name": "orchestrator"}, f)
+        for name, model in agents.items():
+            with open(os.path.join(root, "agents", name + ".md"), "w") as f:
+                f.write(f"---\nname: {name}\ndescription: x\nmodel: {model}\n---\nbody\n")
+        return root
+
+    def test_plugin_name_comes_from_plugin_json_not_folder(self):
+        root = self.make_plugin("3.9.0", {"scout": "haiku", "worker": "inherit"})
+        pinned = agent_guard.pinned_agents(root)
+        self.assertIn("orchestrator:scout", pinned)
+        self.assertNotIn("3.9.0:scout", pinned)
+
+    def test_model_inherit_is_not_pinned(self):
+        pinned = agent_guard.pinned_agents(self.make_plugin("3.9.0", {"scout": "haiku", "worker": "inherit"}))
+        self.assertNotIn("orchestrator:worker", pinned)
+        self.assertNotIn("worker", pinned)
 
     def test_writing_type_needs_worktree(self):
         r = self.go(subagent_type="general-purpose", model="sonnet", prompt="build it")
@@ -134,7 +199,9 @@ class StopWatch(Base):
               "#2 OPEN draft merge=CONFLICTING checks=FAILURE review=NONE\n"
               "#3 MERGED merge=UNKNOWN checks=FAILURE review=NONE\n")
         lines = stop_watch.problems(pr, "worktree sweep (dry run): 2 removable, 1 kept")
-        self.assertEqual(lines, ["PR #2: failed check, conflict", "2 removable worktree(s): run worktree_sweep.py --apply"])
+        script = os.path.join(stop_watch.SCRIPTS, "worktree_sweep.py")
+        self.assertEqual(lines, ["PR #2: failed check, conflict",
+                                 f"2 removable worktree(s): run python3 -I {script} --apply"])
         self.assertEqual(stop_watch.problems("#1 OPEN merge=MERGEABLE checks=PENDING\n", "0 removable"), [])
 
     def run_main(self, payload, lines):
@@ -168,6 +235,42 @@ class StopWatch(Base):
         json.dump(st, open(path, "w"))
         self.assertIn("PR #5", self.run_main(p, ["PR #5: failed check"]))  # new content
 
+    def run_with_scripts(self, pr_text, wt_text):
+        old = stop_watch.run_script
+        stop_watch.run_script = lambda name, args: pr_text if name == "pr_watch.py" else wt_text
+        old_in, buf, old_out = sys.stdin, io.StringIO(), sys.stdout
+        sys.stdin, sys.stdout = io.StringIO(json.dumps({"session_id": "s1"})), buf
+        try:
+            stop_watch.main()
+        finally:
+            stop_watch.run_script, sys.stdin, sys.stdout = old, old_in, old_out
+        return buf.getvalue()
+
+    def age_state(self):
+        path = os.path.join(self.state, "stop_watch.json")
+        st = json.load(open(path))
+        st["s1"]["ts"] -= 700
+        json.dump(st, open(path, "w"))
+
+    def test_sweep_timeout_is_not_recorded_as_seen(self):
+        self.mark()
+        pr = "#2 OPEN merge=CONFLICTING checks=SUCCESS review=NONE\n"
+        self.assertIn("PR #2", self.run_with_scripts(pr, None))  # the sweep timed out
+        self.assertEqual(json.load(open(os.path.join(self.state, "stop_watch.json")))["s1"]["hash"], "")
+        self.age_state()
+        self.assertIn("PR #2", self.run_with_scripts(pr, None))  # still not seen
+        self.age_state()
+        self.assertIn("removable", self.run_with_scripts(pr, "worktree sweep (dry run): 1 removable, 0 kept"))
+
+    def test_state_written_atomically_and_old_sessions_pruned(self):
+        self.mark()
+        path = os.path.join(self.state, "stop_watch.json")
+        with open(path, "w") as f:
+            json.dump({"old": {"ts": time.time() - 8 * 86400, "hash": "x"}}, f)
+        self.run_with_scripts("", "")
+        self.assertEqual(sorted(json.load(open(path))), ["s1"])
+        self.assertEqual([n for n in os.listdir(self.state) if n.startswith(".tmp-")], [])
+
     def test_quiet_stop_hook_active_no_marker_and_switch(self):
         self.assertEqual(self.run_main({"session_id": "s1"}, ["x"]), "")  # no marker
         self.mark()
@@ -183,6 +286,16 @@ class StopWatch(Base):
 
 
 class ReportCheck(Base):
+    def transcript(self, tool_uses=(), text=""):
+        """An agent transcript file with the given tool calls and a final text."""
+        path = os.path.join(self.state, f"agent{len(os.listdir(self.state))}.jsonl")
+        recs = [{"message": {"role": "assistant", "content": [{"type": "tool_use", "name": n, "input": i}]}}
+                for n, i in tool_uses]
+        recs.append({"message": {"role": "assistant", "content": [{"type": "text", "text": text}]}})
+        with open(path, "w") as f:
+            f.write("\n".join(json.dumps(r) for r in recs) + "\n")
+        return path
+
     def go(self, text, sid="s1", **extra):
         self.mark()
         payload = {"session_id": sid, "hook_event_name": "SubagentStop", "last_assistant_message": text}
@@ -191,55 +304,91 @@ class ReportCheck(Base):
         self.assertEqual(rc, 0)
         return json.loads(out) if out else None
 
+    def worker(self, text, tools=(("Edit", {"file_path": "a.py"}),), agent_type="orchestrator:worker", **extra):
+        return self.go(text, agent_type=agent_type, agent_transcript_path=self.transcript(tools, text), **extra)
+
     GOOD = "Done. Committed 1a2b3c4 on the branch.\nunit tests: exit 0\nlint: exit code 0\n" + "x" * 20
+    NO_CHECKS = "Changed the parser and kept the old behavior for empty input. All good, ready for review."
 
     def test_ok_report_is_silent(self):
-        self.assertIsNone(self.go(self.GOOD))
+        self.assertIsNone(self.worker(self.GOOD))
 
-    def test_missing_checks_blocks(self):
-        r = self.go("Changed the parser and committed 1a2b3c4 to the branch. All good, ready for review.")
+    def test_missing_checks_blocks_after_an_edit(self):
+        for tool in ("Edit", "Write", "NotebookEdit"):
+            r = self.worker(self.NO_CHECKS, tools=((tool, {}),))
+            self.assertEqual(r["decision"], "block", tool)
+            self.assertIn("exit code", r["reason"])
+
+    def test_git_commit_command_counts_as_evidence(self):
+        r = self.worker(self.NO_CHECKS, tools=(("Bash", {"command": "git -C x commit -m y"}),))
         self.assertEqual(r["decision"], "block")
-        self.assertIn("exit code", r["reason"])
+        self.assertIsNone(self.worker(self.NO_CHECKS, tools=(("Bash", {"command": "git status"}),)))
 
-    def test_code_review_claim_blocks(self):
-        r = self.go(self.GOOD + "\nI ran /code-review and it came back clean.")
-        self.assertEqual(r["decision"], "block")
-        self.assertIn("/code-review", r["reason"])
+    def test_text_patterns_are_not_evidence(self):
+        # the text names a commit and a worktree path, but the agent never edited or committed
+        text = "Looked at commit 1a2b3c4 under .claude/worktrees/w and found nothing to change here."
+        self.assertIsNone(self.worker(text, tools=(("Read", {}),)))
 
-    def test_negated_review_claim_ignored(self):
-        self.assertIsNone(self.go(self.GOOD + "\nI did not run /code-review; the orchestrator does."))
+    def test_read_only_types_skipped(self):
+        for kind in ("orchestrator:scout", "Explore", "Plan", "claude-code-guide", "statusline-setup"):
+            self.assertIsNone(self.worker(self.NO_CHECKS, agent_type=kind), kind)
 
-    def test_read_only_report_silent(self):
-        self.assertIsNone(self.go("The function lives in src/a.py near line 40; nothing else uses it anywhere."))
+    def test_type_outside_writing_agents_skipped(self):
+        self.assertIsNone(self.worker(self.NO_CHECKS, agent_type="my-reviewer"))
+        self.config(writing_agents=["my-reviewer"])
+        self.assertEqual(self.worker(self.NO_CHECKS, agent_type="my-reviewer")["decision"], "block")
+
+    def test_code_review_claims_block(self):
+        for claim in ("I ran /code-review and it came back clean.", "Ran /code-review, nothing found.",
+                      "code review: done", "code-review: passed"):
+            r = self.worker(self.GOOD + "\n" + claim)
+            self.assertEqual(r["decision"], "block", claim)
+            self.assertIn("/code-review", r["reason"])
+
+    def test_plans_and_requests_about_code_review_pass(self):
+        for plan in ("The orchestrator will run /code-review before the PR.", "Please run /code-review on the diff.",
+                     "Next step: /code-review (not run by me).", "I did not run /code-review; the orchestrator does."):
+            self.assertIsNone(self.worker(self.GOOD + "\n" + plan), plan)
+
+    def test_parent_transcript_is_never_read(self):
+        parent = self.transcript((("Edit", {}),), "committed everything but no checks are named in this text")
+        r = self.go(self.NO_CHECKS, agent_type="orchestrator:worker", transcript_path=parent)
+        self.assertIsNone(r)  # no agent transcript: no evidence of a change; the parent file is ignored
+        r = self.go("I ran /code-review and it was clean, long enough to count as a report.", transcript_path=parent)
+        self.assertEqual(r["decision"], "block")  # last_assistant_message is used
+
+    def test_no_transcript_and_no_message_exits_silently(self):
+        self.assertIsNone(self.go("", agent_type="orchestrator:worker"))
 
     def test_stop_hook_active_never_blocks(self):
-        self.assertIsNone(self.go("committed 1a2b3c4 with no checks named in this long report text", stop_hook_active=True))
+        self.assertIsNone(self.worker(self.NO_CHECKS, stop_hook_active=True))
 
     def test_switch_off(self):
         self.config(report_check=False)
-        self.assertIsNone(self.go("committed 1a2b3c4 with no checks named in this long report text here"))
+        self.assertIsNone(self.worker(self.NO_CHECKS))
 
     def test_no_marker_is_silent(self):
-        rc, out = self.run_hook("report_check.py", {"session_id": "zz", "last_assistant_message":
-                                                    "committed 1a2b3c4 with no checks named in this long report"})
+        rc, out = self.run_hook("report_check.py", {"session_id": "zz", "agent_type": "orchestrator:worker",
+                                                    "agent_transcript_path": self.transcript((("Edit", {}),), self.NO_CHECKS)})
         self.assertEqual((rc, out), (0, ""))
 
     def test_marker_matched_by_parent_transcript_name(self):
         self.mark("parent1")
-        payload = {"session_id": "other", "transcript_path": "/x/parent1.jsonl",
-                   "last_assistant_message": "committed 1a2b3c4 with no checks named in this long report"}
+        payload = {"session_id": "other", "transcript_path": "/x/parent1.jsonl", "agent_type": "orchestrator:worker",
+                   "agent_transcript_path": self.transcript((("Edit", {}),), self.NO_CHECKS)}
         rc, out = self.run_hook("report_check.py", payload)
         self.assertEqual(json.loads(out)["decision"], "block")
 
-    def test_reads_agent_transcript_and_handback_message(self):
+    def test_reads_handback_message_in_agent_transcript(self):
         path = os.path.join(self.state, "agent.jsonl")
         rec = {"message": {"role": "assistant", "content": [
+            {"type": "tool_use", "name": "Edit", "input": {}},
             {"type": "text", "text": "Finished."},
             {"type": "tool_use", "name": "SubagentHandback",
              "input": {"message": "Committed 1a2b3c4 on the branch, all done and pushed upstream."}}]}}
         with open(path, "w") as f:
             f.write(json.dumps(rec) + "\n")
-        r = self.go("", agent_transcript_path=path)
+        r = self.go("", agent_type="orchestrator:worker", agent_transcript_path=path)
         self.assertEqual(r["decision"], "block")
 
     def test_worktree_with_commits_counts_as_changed(self):
@@ -248,9 +397,9 @@ class ReportCheck(Base):
         git = ["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@t"]
         subprocess.run(["git", "init", "-q", repo], check=True)
         subprocess.run(git + ["commit", "-q", "--allow-empty", "-m", "x"], check=True)
-        r = self.go("Updated the parser as asked, everything is in place and ready now.", cwd=repo)
-        self.assertEqual(r["decision"], "block")
-        self.assertIsNone(self.go("Updated the parser as asked, everything is in place and ready now.", cwd=self.state))
+        text = "Updated the parser as asked, everything is in place and ready now."
+        self.assertEqual(self.go(text, agent_type="orchestrator:worker", cwd=repo)["decision"], "block")
+        self.assertIsNone(self.go(text, agent_type="orchestrator:worker", cwd=self.state))
 
 
 if __name__ == "__main__":

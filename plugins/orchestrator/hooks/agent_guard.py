@@ -23,10 +23,14 @@ PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 READ_ONLY = re.compile(r"read-only|change nothing", re.IGNORECASE)
 
 
-def pinned_agents(agents_dir=None):
-    """Names (bare and plugin-prefixed) of the plugin agents that pin a model."""
-    agents_dir = agents_dir or os.path.join(PLUGIN_ROOT, "agents")
-    plugin = os.path.basename(PLUGIN_ROOT)
+def pinned_agents(plugin_root=None):
+    """Names (bare and plugin-prefixed) of the plugin agents that pin a model.
+
+    `model: inherit` pins nothing. The prefix is the `name` in .claude-plugin/plugin.json,
+    because the plugin folder in the cache is a version number."""
+    plugin_root = plugin_root or PLUGIN_ROOT
+    agents_dir = os.path.join(plugin_root, "agents")
+    plugin = guard_lib.plugin_name(plugin_root)
     pinned = set()
     for path in glob.glob(os.path.join(agents_dir, "*.md")):
         try:
@@ -40,7 +44,7 @@ def pinned_agents(agents_dir=None):
         front = m.group(1)
         model = re.search(r"^model:\s*(\S+)", front, re.MULTILINE)
         name = re.search(r"^name:\s*(\S+)", front, re.MULTILINE)
-        if model and name:
+        if model and name and model.group(1).strip("\"'").lower() != "inherit":
             pinned.update({name.group(1), plugin + ":" + name.group(1)})
     return pinned
 
