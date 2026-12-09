@@ -19,6 +19,7 @@ import {
   readThreshold,
   REDRAW_MS,
   rowText,
+  trackAgents,
   WORKERS_COMMAND,
   WORKERS_PANE,
   WORKERS_TITLE,
@@ -216,6 +217,8 @@ let isReadForced = false
  * one more read after it, so a burst of task writes costs two reads, and the
  * last read always starts after the last write. Never throws.
  */
+const pruneWorkers = async ($: EngineInterface) => trackAgents(await $.agent.list(), await $.clock.now())
+
 const refresh = ($: EngineInterface, isAfterWrite = false): Promise<void> => {
   if (isAfterWrite) isForced = true
   if (running) {
@@ -305,7 +308,10 @@ export const register: Register = (on, options) => {
   }).catch(($, e, next) => next(e))
 
   on('tool.call', async ($, e, next) => {
-    if (isWorkerPane && typeof e.agentId === 'string') countToolCall(e.agentId)
+    if (isWorkerPane && typeof e.agentId === 'string') {
+      // The pane may never be drawn: a newly counted agent prunes the worker maps too.
+      if (countToolCall(e.agentId)) void pruneWorkers($).catch(() => undefined)
+    }
 
     return next(e)
   }).catch(($, e, next) => next(e))

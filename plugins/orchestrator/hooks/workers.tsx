@@ -44,21 +44,43 @@ export type WorkerRow = {
 }
 
 /**
+ * Records when each agent was first seen finished (its start time for one that was
+ * already finished before it made a counted call), and forgets the counts and end
+ * times of agents that finished over an hour ago or that the list no longer has.
+ * buildRows runs it, and the tool-call hook runs it when a new agent is counted, so the
+ * maps stay small while the pane is not drawn.
+ */
+export const trackAgents = (agents: readonly AgentInfo[], now: number) => {
+  const present = new Set<string>()
+  for (const a of agents) {
+    present.add(a.id)
+    if (isActive(a)) endedAt.delete(a.id)
+    else if (!endedAt.has(a.id)) endedAt.set(a.id, counts.has(a.id) ? now : a.startTime)
+  }
+  for (const [id, ended] of endedAt) {
+    if (now - ended > KEEP_MS || !present.has(id)) {
+      endedAt.delete(id)
+      counts.delete(id)
+    }
+  }
+  for (const id of counts.keys()) if (!present.has(id)) counts.delete(id)
+}
+
+/**
  * Picks the agents to show and builds a row for each: running ones first, then
  * the ones that finished in the last hour, newest first. Records when a finished
  * agent was first seen so its hour starts then (its start time for one that was
  * already finished when the module loaded).
  */
 export const buildRows = (agents: readonly AgentInfo[], now: number, threshold: number): WorkerRow[] => {
+  trackAgents(agents, now)
   const rows: Array<WorkerRow & { ended: number | null }> = []
   for (const a of agents) {
     let ended: number | null = null
     if (!isActive(a)) {
-      if (!endedAt.has(a.id)) endedAt.set(a.id, counts.has(a.id) ? now : a.startTime)
-      ended = endedAt.get(a.id) ?? now
-      if (now - ended > KEEP_MS) continue
-    } else {
-      endedAt.delete(a.id)
+      const at = endedAt.get(a.id)
+      if (at === undefined) continue // finished over an hour ago
+      ended = at
     }
     const tools = counts.get(a.id) ?? 0
     rows.push({
@@ -71,15 +93,6 @@ export const buildRows = (agents: readonly AgentInfo[], now: number, threshold: 
       isWarning: tools > threshold,
       ended,
     })
-  }
-
-  // Forget agents that finished more than an hour ago, or that the list no longer has.
-  const present = new Set(agents.map(a => a.id))
-  for (const [id, ended] of endedAt) {
-    if (now - ended > KEEP_MS || !present.has(id)) {
-      endedAt.delete(id)
-      counts.delete(id)
-    }
   }
 
   return rows
@@ -100,5 +113,10 @@ export const readThreshold = (value: unknown) => {
 /** How many agents the two maps hold; for tests. */
 export const trackedAgents = () => ({ counts: counts.size, ended: endedAt.size })
 
-/** Counts one tool call by a subagent. */
-export const countToolCall = (agentId: string) => counts.set(agentId, (counts.get(agentId) ?? 0) + 1)
+/** Counts one tool call by a subagent. True for the first call of an agent not counted before. */
+export const countToolCall = (agentId: string) => {
+  const before = counts.get(agentId)
+  counts.set(agentId, (before ?? 0) + 1)
+
+  return before === undefined
+}

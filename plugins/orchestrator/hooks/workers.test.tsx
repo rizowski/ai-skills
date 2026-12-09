@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { TestBody } from 'claude-code/testing'
-import { buildRows, countToolCall, trackedAgents } from './workers'
+import { buildRows, countToolCall, trackAgents, trackedAgents } from './workers'
 
 const PANE = {
   plugin: 'orchestrator',
@@ -126,4 +126,22 @@ test('the pane is off by default: no command, no pane opened', async ($, on) => 
   await clock.settle()
   expect(names).toEqual(['orchestrator-tasks'])
   expect(opened).toBe(1)
+})
+
+test('counts of agents that the list no longer has are dropped', async () => {
+  const mk = (id: string) => ({ id, status: 'running', type: 'x', model: 'claude-sonnet-5-5', startTime: NOW }) as never
+  trackAgents([], NOW)
+  countToolCall('ghost')
+  countToolCall('live')
+  buildRows([mk('live')], NOW, 60)
+  expect(trackedAgents()).toEqual({ counts: 1, ended: 0 })
+})
+
+test('tool calls prune the maps while the pane is not drawn', { options: { workerPane: true } }, async ($, on) => {
+  on('tool.call', () => ({ result: {} }))
+  trackAgents([], NOW)
+  const clock = await start($, on, [])
+  await $.tool.call({ tool: 'Bash', command: 'ls', agentId: 'gone' })
+  await clock.settle()
+  expect(trackedAgents()).toEqual({ counts: 0, ended: 0 })
 })
