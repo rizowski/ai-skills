@@ -115,6 +115,8 @@ answer, use one PR per feature. Read `references/pr-strategy.md` when you brief 
   project's skills in every agent's starting skill list. A `KEEP` line (dirty tree,
   unpushed commits) goes to a scout to list; do not delete it. See
   `references/sweep-and-watch.md`.
+- **Hooks.** Three opt-in guard hooks (agent start rules, a stop check, a report check) run only
+  in a session that `sweep.sh` marked. See `references/hooks.md` for the rules and how to turn each off.
 - **Keep 2 to 3 PRs or features in flight** and queue the rest. Every background notice
   is a full main-thread turn that re-reads the whole context, so fewer streams mean fewer
   turns. Do not reply to a notice that changes nothing.
