@@ -599,5 +599,34 @@ class SweepTest(unittest.TestCase):
         self.assertIn("PR state unknown", out)
 
 
+    # remove() leaves a refused tree exactly as it was.
+
+    def symbolic_head(self, path):
+        return subprocess.run(["git", "-C", path, "symbolic-ref", "-q", "HEAD"],
+                              capture_output=True, text=True).stdout.strip()
+
+    def test_refused_removal_restores_lock_and_branch(self):
+        path, branch = self.worktree("agent-r1", state=None)
+        reason = f"claude agent r1 (pid {os.getpid()} start 0)"
+        self.lock(path, reason)
+        self.touch(path, "untracked.txt")  # git worktree remove refuses this without --force
+        with mock.patch.object(worktree_sweep, "why_not_clean", return_value=None):
+            code, out = self.run_sweep("--apply", "--done", path)
+        self.assertEqual(code, 6, out)
+        self.assertIn("refused", out)
+        self.assertTrue(os.path.isfile(os.path.join(path, "untracked.txt")))
+        self.assertEqual(self.symbolic_head(path), f"refs/heads/{branch}")
+        self.assertEqual(self.lock_reason(path), reason)
+
+    def test_refused_removal_does_not_detach(self):
+        path, branch = self.worktree("agent-r2", state="MERGED")
+        self.touch(path, "untracked.txt")
+        with mock.patch.object(worktree_sweep, "why_not_clean", return_value=None):
+            out = self.sweep("--apply")
+        self.assertIn("refused", out)
+        self.assertEqual(self.symbolic_head(path), f"refs/heads/{branch}")
+        self.assertFalse(self.lock_reason(path))
+
+
 if __name__ == "__main__":
     unittest.main()

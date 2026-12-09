@@ -34,7 +34,9 @@ head branch, the repo owner and the head commit as above. Every gh and lsof call
 when one runs out, every worktree stays. --budget SECONDS stops the whole run after that
 long (exit 5, nothing removed after that point).
 
-The main worktree is never touched. `git worktree remove` runs without --force.
+The main worktree is never touched. `git worktree remove` runs without --force and
+HEAD is never detached first; when git refuses, the tree stays as it was (a lock
+this run took off is put back) and the KEEP line says so.
 After a removal for a merged or closed PR (or with --done), the local branch is
 deleted only when it still points at the removed tree's HEAD and that commit is
 contained in a remote-tracking ref or in the default branch; else the branch
@@ -509,17 +511,23 @@ def branch_safe_to_delete(main, branch, head, default):
 
 
 def remove(main, wt, delete_branch, default):
-    """Unlock, remove, then delete the branch when allowed and safe.
+    """Unlock if needed, run `git worktree remove` (no --force), then delete the branch when
+    allowed and safe. HEAD is never touched first. When git refuses, the tree stays exactly
+    as it was: a lock this run took off is put back with its reason.
 
     Return (error text or None, note about the branch)."""
     path, branch, head = wt["path"], wt["branch"], wt["head"]
-    if branch:
-        git(path, "checkout", "--quiet", "--detach")
+    unlocked = False
     if wt["locked"]:
-        git(main, "worktree", "unlock", path)
+        if git(main, "worktree", "unlock", path)[0] != 0:
+            return "git worktree unlock refused (kept)", ""
+        unlocked = True
     code, _ = git(main, "worktree", "remove", path)
     if code != 0:
-        return "git worktree remove refused (kept)", ""
+        if unlocked:
+            reason = wt["locked"] if isinstance(wt["locked"], str) else None
+            git(main, "worktree", "lock", *(["--reason", reason] if reason else []), path)
+        return "git worktree remove refused (kept as it was)", ""
     if not branch:
         return None, ""
     if not delete_branch:
