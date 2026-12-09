@@ -30,9 +30,11 @@ head branch, the repo owner and the head commit. Every gh and lsof call has a 20
 when one runs out, every worktree stays. --budget SECONDS stops the whole run after that
 long (exit 5, nothing removed after that point).
 
-The main worktree is never touched. Nothing is force-deleted: a branch is
-deleted only when it is merged or its PR merged, and `git worktree remove` runs
-without --force.
+The main worktree is never touched. `git worktree remove` runs without --force.
+After a removal for a merged or closed PR (or with --done), the local branch is
+deleted only when it still points at the removed tree's HEAD and that commit is
+contained in a remote-tracking ref or in the default branch; else the branch
+stays. A tree removed by --idle keeps its branch.
 
 Folders under .claude/worktrees that git no longer lists are reported as
 orphans, with their file count and size. A folder that contains or is inside a
@@ -431,13 +433,13 @@ def run_done(args, trees, main_path, default, cwds, allow):
         elif not args.apply:
             lines.append(f"REMOVE  {wt['path']} [{label}]: {reason}")
         else:
-            err = remove(main_path, wt, False, default)
+            err, note = remove(main_path, wt, True, default)
             if err:
                 kept += 1
                 lines.append(f"KEEP    {wt['path']} [{label}]: {err}")
             else:
                 removed += 1
-                lines.append(f"REMOVED {wt['path']} [{label}]: {reason}")
+                lines.append(f"REMOVED {wt['path']} [{label}]: {reason}{note}")
     if args.apply:
         git(main_path, "worktree", "prune")
     if not args.quiet:
@@ -448,27 +450,39 @@ def run_done(args, trees, main_path, default, cwds, allow):
     return 6 if kept else 0
 
 
-def branch_merged(main, branch, default):
-    code, out = git(main, "branch", "--merged", f"origin/{default}", "--format=%(refname:short)")
-    return code == 0 and branch in out.split()
+def branch_safe_to_delete(main, branch, head, default):
+    """True when deleting the local branch loses no commit: it still points at HEAD of the
+    removed tree, and that commit is contained in a remote-tracking ref or the default branch."""
+    code, out = git(main, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}")
+    if code != 0 or out.strip() != head:
+        return False
+    if on_remote_ref(main, head):
+        return True
+    return git(main, "merge-base", "--is-ancestor", head, f"refs/heads/{default}")[0] == 0
 
 
 def remove(main, wt, delete_branch, default):
-    """Detach, unlock, remove, then delete the branch when allowed. Return an error text or None."""
-    path, branch = wt["path"], wt["branch"]
+    """Unlock, remove, then delete the branch when allowed and safe.
+
+    Return (error text or None, note about the branch)."""
+    path, branch, head = wt["path"], wt["branch"], wt["head"]
     if branch:
         git(path, "checkout", "--quiet", "--detach")
-    if wt["locked"]:  # only reached with --include-locked and a dead or unnamed lock
+    if wt["locked"]:
         git(main, "worktree", "unlock", path)
     code, _ = git(main, "worktree", "remove", path)
     if code != 0:
-        return "git worktree remove refused (kept)"
-    if branch and delete_branch:
-        # The PR merged (squash merges leave the branch "unmerged" to git), so -D is safe here.
-        git(main, "branch", "-D", branch)
-    elif branch and branch_merged(main, branch, default):
-        git(main, "branch", "-d", branch)
-    return None
+        return "git worktree remove refused (kept)", ""
+    if not branch:
+        return None, ""
+    if not delete_branch:
+        return None, "; branch kept"
+    if not branch_safe_to_delete(main, branch, head, default):
+        return None, "; branch kept (its head is on no remote-tracking ref or the default branch)"
+    # Checked just above: every commit of the branch is on a remote ref or the default branch.
+    if git(main, "branch", "-D", branch)[0] != 0:
+        return None, "; branch kept (git branch -D refused)"
+    return None, "; branch deleted"
 
 
 def _inside(path, root):
@@ -593,13 +607,13 @@ def _main_cli(argv=None):
         if ok:
             removable += 1
             if args.apply:
-                err = remove(main_path, wt, del_branch, default)
+                err, note = remove(main_path, wt, del_branch, default)
                 if err:
                     errors += 1
                     lines.append(f"KEEP    {wt['path']} [{name}]: {err}")
                 else:
                     removed += 1
-                    lines.append(f"REMOVED {wt['path']} [{name}]: {reason}")
+                    lines.append(f"REMOVED {wt['path']} [{name}]: {reason}{note}")
             else:
                 lines.append(f"REMOVE  {wt['path']} [{name}]: {reason}")
         else:

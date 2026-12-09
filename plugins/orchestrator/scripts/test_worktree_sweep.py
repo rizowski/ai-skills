@@ -250,13 +250,14 @@ class SweepTest(unittest.TestCase):
             code = worktree_sweep.main_cli(["--repo", self.main, "--no-fetch", "--budget", "0.000001"])
         self.assertEqual(code, 5)
 
-    def test_squash_merged_branch_deleted_when_remote_branch_gone(self):
+    def test_squash_merged_tree_removed_but_unmerged_branch_kept(self):
         path, branch = self.worktree("agent-a3")
         git(self.main, "push", "-q", "origin", "--delete", branch)
         git(self.main, "fetch", "-q", "--prune", "origin")
-        self.sweep("--apply")
+        out = self.sweep("--apply")
         self.assertFalse(os.path.exists(path))
-        self.assertNotIn(branch, self.branches())
+        self.assertIn(branch, self.branches())  # its head is on no remote ref: never -D
+        self.assertIn("branch kept", out)
 
     def test_open_pr_kept(self):
         path, _ = self.worktree("agent-a4", state="OPEN")
@@ -508,6 +509,33 @@ class SweepTest(unittest.TestCase):
         self.lock(path, f"claude agent s8 (pid {os.getpid()} start 1000)")
         self.sweep("--apply", "--include-locked")
         self.assertFalse(os.path.exists(path))
+
+
+    # Branch deletion.
+
+    def test_closed_pr_branch_kept_when_head_on_no_remote_ref(self):
+        path, branch = self.worktree("agent-k1", state="CLOSED")
+        git(self.main, "push", "-q", "origin", "--delete", branch)
+        git(self.main, "fetch", "-q", "--prune", "origin")
+        out = self.sweep("--apply")
+        self.assertFalse(os.path.exists(path), out)
+        self.assertIn(branch, self.branches())
+        self.assertIn("branch kept", out)
+
+    def test_branch_deleted_when_head_in_default_branch(self):
+        path, branch = self.worktree("agent-k2", state="MERGED")
+        git(self.main, "merge", "-q", "--ff-only", branch)
+        git(self.main, "push", "-q", "origin", "main", f":{branch}")
+        git(self.main, "fetch", "-q", "--prune", "origin")
+        out = self.sweep("--apply")
+        self.assertFalse(os.path.exists(path), out)
+        self.assertNotIn(branch, self.branches())
+
+    def test_done_deletes_branch_only_when_pushed(self):
+        path, branch = self.worktree("agent-k3", state=None)
+        code, out = self.run_sweep("--apply", "--done", path)
+        self.assertEqual(code, 0, out)
+        self.assertNotIn(branch, self.branches())
 
 
 if __name__ == "__main__":
