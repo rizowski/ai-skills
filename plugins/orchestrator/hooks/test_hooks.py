@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -23,7 +24,8 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.state = self.tmp.name
-        self.env = dict(os.environ, ORCHESTRATOR_STATE_DIR=self.state)
+        self.nohome = os.path.join(self.state, "nohome")
+        self.env = dict(os.environ, ORCHESTRATOR_STATE_DIR=self.state, HOME=self.nohome)
         os.environ["ORCHESTRATOR_STATE_DIR"] = self.state
 
     def tearDown(self):
@@ -57,11 +59,9 @@ class Marker(Base):
         rc, out = self.run_hook("agent_guard.py", agent_payload(subagent_type="fork"))
         self.assertEqual((rc, out), (0, ""))
 
-    def test_old_marker_ignored_and_pruned(self):
+    def test_old_marker_ignored(self):
         self.mark(age=8 * 86400)
-        self.assertFalse(guard_lib.has_marker("s1"))
-        guard_lib.prune_markers()
-        self.assertFalse(os.path.exists(os.path.join(self.state, "sessions", "s1")))
+        self.assertFalse(guard_lib.has_marker("s1"))  # sweep.sh deletes it at the next launch
 
     def test_bad_stdin_exits_zero(self):
         out = subprocess.run([sys.executable, os.path.join(HERE, "agent_guard.py")], input="not json",
@@ -77,7 +77,7 @@ class Marker(Base):
         open(old, "w").close()
         t = time.time() - 9 * 86400
         os.utime(old, (t, t))
-        out = subprocess.run(["bash", SWEEP_SH, "--no-fetch", "--no-projects"], cwd=repo, env=env,
+        out = subprocess.run(["bash", SWEEP_SH, "--no-fetch", "--no-projects", "--orchestrator"], cwd=repo, env=env,
                              capture_output=True, text=True, timeout=60)
         self.assertIn("hooks: on for session abc-123", out.stdout)
         self.assertTrue(os.path.exists(os.path.join(self.state, "sessions", "abc-123")))
@@ -91,7 +91,7 @@ class Marker(Base):
         self.assertTrue(guard_lib.has_marker("s1"))
         self.assertGreater(os.path.getmtime(path), before + 86400)
 
-    def sweep_sh(self, extra_env, path=None):
+    def sweep_sh(self, extra_env, path=None, *flags, script=None):
         repo = os.path.join(self.state, "repo")
         if not os.path.isdir(repo):
             subprocess.run(["git", "init", "-q", repo], check=True)
@@ -100,7 +100,7 @@ class Marker(Base):
             env.pop("CLAUDE_CODE_SESSION_ID", None)
         if path:
             env["PATH"] = path + os.pathsep + env["PATH"]
-        return repo, subprocess.run(["bash", SWEEP_SH, "--no-fetch", "--no-projects"], cwd=repo, env=env,
+        return repo, subprocess.run(["bash", script or SWEEP_SH, "--no-fetch", "--no-projects", *flags], cwd=repo, env=env,
                                     capture_output=True, text=True, timeout=60)
 
     def test_sweep_sh_without_session_id_writes_no_marker(self):
@@ -108,23 +108,49 @@ class Marker(Base):
         proj = os.path.join(self.state, "home", ".claude", "projects")
         os.makedirs(proj)
         open(os.path.join(proj, "newest.jsonl"), "w").close()
-        _, out = self.sweep_sh({"HOME": os.path.join(self.state, "home")})
+        _, out = self.sweep_sh({"HOME": os.path.join(self.state, "home")}, None, "--orchestrator")
         self.assertIn("hooks: off (no session id)", out.stdout)
         self.assertFalse(os.path.exists(os.path.join(self.state, "sessions")))
 
+    def test_sweep_sh_without_the_flag_never_marks(self):
+        _, out = self.sweep_sh({"CLAUDE_CODE_SESSION_ID": "abc-123"})
+        self.assertIn("hooks: not marked", out.stdout)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "sessions", "abc-123")))
+
+    def test_sweep_sh_hooks_off_removes_the_marker(self):
+        self.mark("abc-123")
+        _, out = self.sweep_sh({"CLAUDE_CODE_SESSION_ID": "abc-123"}, None, "--hooks-off")
+        self.assertIn("hooks: off for session abc-123", out.stdout)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "sessions", "abc-123")))
+
+    def test_sweep_sh_help_prints_the_whole_header(self):
+        out = subprocess.run(["bash", SWEEP_SH, "--help"], capture_output=True, text=True, timeout=30).stdout
+        for text in ("Usage:", "--orchestrator", "--hooks-off", "Works on macOS bash 3.2"):
+            self.assertIn(text, out)
+        self.assertNotIn("set -o", out)
+
     def test_sweep_sh_reports_timeout(self):
+        # A slow fake sweep and a short limit: the real time limit (timeout, gtimeout or the
+        # python fallback) must stop it. The folder holds a copy of sweep.sh and fake scripts.
+        scripts = os.path.join(self.state, "scripts")
+        os.makedirs(scripts)
+        shutil.copy(SWEEP_SH, scripts)
+        shutil.copy(os.path.join(os.path.dirname(SWEEP_SH), "orch_state.py"), scripts)
+        for name in ("worktree_sweep.py", "followups.py"):
+            with open(os.path.join(scripts, name), "w") as f:
+                f.write("import time\ntime.sleep(30)\n")
         bindir = os.path.join(self.state, "bin")
         os.makedirs(bindir)
-        for name, body in (("gh", "exit 1"), ("timeout", "exit 124")):
-            path = os.path.join(bindir, name)
-            with open(path, "w") as f:
-                f.write("#!/bin/sh\n" + body + "\n")
-            os.chmod(path, 0o755)
+        with open(os.path.join(bindir, "gh"), "w") as f:
+            f.write("#!/bin/sh\nexit 1\n")
+        os.chmod(os.path.join(bindir, "gh"), 0o755)
         repo = os.path.join(self.state, "repo")
         subprocess.run(["git", "init", "-q", repo], check=True)
         subprocess.run(["git", "-C", repo, "remote", "add", "origin", "https://github.com/acme/w.git"], check=True)
-        _, out = self.sweep_sh({}, path=bindir)
+        started = time.time()
+        _, out = self.sweep_sh({"SWEEP_TIME_LIMIT": "1"}, bindir, script=os.path.join(scripts, "sweep.sh"))
         self.assertIn("sweep: skipped (timeout)", out.stdout)
+        self.assertLess(time.time() - started, 25)
 
 
 class AgentGuard(Base):
@@ -160,12 +186,12 @@ class AgentGuard(Base):
 
     def test_plugin_name_comes_from_plugin_json_not_folder(self):
         root = self.make_plugin("3.9.0", {"scout": "haiku", "worker": "inherit"})
-        pinned = agent_guard.pinned_agents(root)
+        pinned = agent_guard.pinned_agents(root, home=self.nohome)
         self.assertIn("orchestrator:scout", pinned)
         self.assertNotIn("3.9.0:scout", pinned)
 
     def test_model_inherit_is_not_pinned(self):
-        pinned = agent_guard.pinned_agents(self.make_plugin("3.9.0", {"scout": "haiku", "worker": "inherit"}))
+        pinned = agent_guard.pinned_agents(self.make_plugin("3.9.0", {"scout": "haiku", "worker": "inherit"}), home=self.nohome)
         self.assertNotIn("orchestrator:worker", pinned)
         self.assertNotIn("worker", pinned)
 
@@ -174,11 +200,44 @@ class AgentGuard(Base):
         self.assertIn("worktree", r["permissionDecisionReason"])
         self.assertIsNone(self.go(subagent_type="general-purpose", model="sonnet", isolation="worktree"))
 
-    def test_read_only_background_exempt(self):
-        ok = self.go(subagent_type="general-purpose", model="sonnet", run_in_background=True, prompt="Read-only. List files.")
-        self.assertIsNone(ok)
-        fg = self.go(subagent_type="general-purpose", model="sonnet", prompt="Read-only. List files.")
-        self.assertIsNotNone(fg)  # not in the background: no exemption
+    def test_read_only_brief_exempts_without_background(self):
+        for extra in ({}, {"run_in_background": True}):
+            self.assertIsNone(self.go(subagent_type="general-purpose", model="sonnet",
+                                      prompt="Read-only. List files.", **extra))
+        self.assertIsNotNone(self.go(subagent_type="general-purpose", model="sonnet", prompt="Fix it."))
+
+    def write_agent(self, folder, name, model=None):
+        os.makedirs(folder, exist_ok=True)
+        line = f"model: {model}\n" if model else ""
+        with open(os.path.join(folder, name + ".md"), "w") as f:
+            f.write(f"---\nname: {name}\ndescription: x\n{line}---\nbody\n")
+
+    def test_project_user_and_other_plugin_agents_count_as_pinned(self):
+        cwd, home = os.path.join(self.state, "proj"), os.path.join(self.state, "home")
+        self.write_agent(os.path.join(cwd, ".claude", "agents"), "proj-agent", "sonnet")
+        self.write_agent(os.path.join(home, ".claude", "agents"), "user-agent", "haiku")
+        for v in ("1.9.0", "1.10.0"):
+            root = os.path.join(home, ".claude", "plugins", "cache", "mk", "other", v)
+            os.makedirs(os.path.join(root, ".claude-plugin"))
+            with open(os.path.join(root, ".claude-plugin", "plugin.json"), "w") as f:
+                json.dump({"name": "other"}, f)
+            self.write_agent(os.path.join(root, "agents"), "old-only" if v == "1.9.0" else "newest", "opus")
+        pinned = agent_guard.pinned_agents(self.make_plugin("3.9.0", {"scout": "haiku"}), cwd, home)
+        self.assertTrue({"proj-agent", "user-agent", "other:newest", "newest", "orchestrator:scout"} <= pinned)
+        self.assertNotIn("old-only", pinned)  # only the newest version is read
+
+    def test_unknown_type_allowed_defined_unpinned_and_builtin_need_model(self):
+        models = {"mine": None, "pinned": "sonnet"}
+        def deny(kind, **ti):
+            data = {"tool_name": "Agent", "tool_input": dict(subagent_type=kind, **ti)}
+            return agent_guard.decide(data, {"writing_agents": []}, models)
+        self.assertEqual(deny("never-heard-of-it"), [])
+        self.assertEqual(deny("pinned"), [])
+        self.assertEqual(deny("mine", model="haiku"), [])
+        for kind in ("mine", "general-purpose", "Explore", "Plan"):
+            reasons = deny(kind)
+            self.assertEqual(len(reasons), 1, kind)
+            self.assertNotIn("override", reasons[0])
 
     def test_config_writing_agents_and_switch(self):
         self.config(writing_agents=["custom"])
@@ -252,15 +311,24 @@ class StopWatch(Base):
         st["s1"]["ts"] -= 700
         json.dump(st, open(path, "w"))
 
-    def test_sweep_timeout_is_not_recorded_as_seen(self):
+    def test_partial_alert_never_repeats_and_a_fuller_list_alerts(self):
         self.mark()
         pr = "#2 OPEN merge=CONFLICTING checks=SUCCESS review=NONE\n"
         self.assertIn("PR #2", self.run_with_scripts(pr, None))  # the sweep timed out
-        self.assertEqual(json.load(open(os.path.join(self.state, "stop_watch.json")))["s1"]["hash"], "")
         self.age_state()
-        self.assertIn("PR #2", self.run_with_scripts(pr, None))  # still not seen
+        self.assertEqual(self.run_with_scripts(pr, None), "")  # same partial content
         self.age_state()
         self.assertIn("removable", self.run_with_scripts(pr, "worktree sweep (dry run): 1 removable, 0 kept"))
+
+    def test_problem_that_returns_alerts_again(self):
+        self.mark()
+        pr = "#2 OPEN merge=CONFLICTING checks=SUCCESS review=NONE\n"
+        self.assertIn("PR #2", self.run_with_scripts(pr, ""))
+        self.age_state()
+        self.assertEqual(self.run_with_scripts("", ""), "")  # quiet: the hash is cleared
+        self.assertEqual(json.load(open(os.path.join(self.state, "stop_watch.json")))["s1"]["hash"], "")
+        self.age_state()
+        self.assertIn("PR #2", self.run_with_scripts(pr, ""))
 
     def test_state_written_atomically_and_old_sessions_pruned(self):
         self.mark()
@@ -280,9 +348,17 @@ class StopWatch(Base):
         self.assertEqual(self.run_main({"session_id": "s1"}, ["x"]), "")
 
     def test_script_exit_zero_on_real_run(self):
+        # gh and lsof are fakes on PATH: no network, no real process table
+        bindir = os.path.join(self.state, "fakebin")
+        os.makedirs(bindir)
+        for name in ("gh", "lsof"):
+            with open(os.path.join(bindir, name), "w") as f:
+                f.write("#!/bin/sh\nexit 1\n")
+            os.chmod(os.path.join(bindir, name), 0o755)
+        self.env["PATH"] = bindir + os.pathsep + self.env["PATH"]
         self.mark()
-        rc, _ = self.run_hook("stop_watch.py", {"session_id": "s1"})
-        self.assertEqual(rc, 0)
+        rc, out = self.run_hook("stop_watch.py", {"session_id": "s1"})
+        self.assertEqual((rc, out), (0, ""))
 
 
 class ReportCheck(Base):
@@ -329,6 +405,25 @@ class ReportCheck(Base):
         text = "Looked at commit 1a2b3c4 under .claude/worktrees/w and found nothing to change here."
         self.assertIsNone(self.worker(text, tools=(("Read", {}),)))
 
+    def test_unknown_agent_type_is_never_judged(self):
+        self.assertIsNone(self.go(self.NO_CHECKS + " I ran /code-review.",
+                                  agent_transcript_path=self.transcript((("Edit", {}),), self.NO_CHECKS)))
+
+    def test_read_command_git_show_is_not_a_commit(self):
+        for cmd in ("git show HEAD --stat", "git log --grep commit", "git -C x show commit"):
+            self.assertIsNone(self.worker(self.NO_CHECKS, tools=(("Bash", {"command": cmd}),)), cmd)
+        self.assertEqual(self.worker(self.NO_CHECKS, tools=(("Bash", {"command": "cd x && git commit -m y"}),))["decision"], "block")
+
+    def test_claim_by_non_writer_or_without_change_passes(self):
+        claim = "I ran /code-review and it found no issues in the diff."
+        self.assertIsNone(self.worker(claim, agent_type="orchestrator:scout"))
+        self.assertIsNone(self.worker(claim, tools=(("Read", {}),)))
+
+    def test_short_report_still_gets_the_claim_check(self):
+        r = self.worker("I ran /code-review: clean.")
+        self.assertEqual(r["decision"], "block")
+        self.assertNotIn("exit code", r["reason"])
+
     def test_read_only_types_skipped(self):
         for kind in ("orchestrator:scout", "Explore", "Plan", "claude-code-guide", "statusline-setup"):
             self.assertIsNone(self.worker(self.NO_CHECKS, agent_type=kind), kind)
@@ -340,22 +435,26 @@ class ReportCheck(Base):
 
     def test_code_review_claims_block(self):
         for claim in ("I ran /code-review and it came back clean.", "Ran /code-review, nothing found.",
-                      "code review: done", "code-review: passed"):
+                      "code review: done", "code-review: passed",
+                      "I ran /code-review and it found no issues.", "I have run /code-review; it came back with no findings.",
+                      "/code-review found nothing to fix.", "We already ran code review and nothing is left."):
             r = self.worker(self.GOOD + "\n" + claim)
             self.assertEqual(r["decision"], "block", claim)
             self.assertIn("/code-review", r["reason"])
 
     def test_plans_and_requests_about_code_review_pass(self):
         for plan in ("The orchestrator will run /code-review before the PR.", "Please run /code-review on the diff.",
-                     "Next step: /code-review (not run by me).", "I did not run /code-review; the orchestrator does."):
+                     "Next step: /code-review (not run by me).", "I did not run /code-review; the orchestrator does.", "I didn't run /code-review.",
+                     "I ran the tests and did not run /code-review.", "I haven't run /code-review yet."):
             self.assertIsNone(self.worker(self.GOOD + "\n" + plan), plan)
 
     def test_parent_transcript_is_never_read(self):
         parent = self.transcript((("Edit", {}),), "committed everything but no checks are named in this text")
         r = self.go(self.NO_CHECKS, agent_type="orchestrator:worker", transcript_path=parent)
         self.assertIsNone(r)  # no agent transcript: no evidence of a change; the parent file is ignored
-        r = self.go("I ran /code-review and it was clean, long enough to count as a report.", transcript_path=parent)
-        self.assertEqual(r["decision"], "block")  # last_assistant_message is used
+        r = self.go("I ran /code-review and it was clean, long enough to count as a report.",
+                    agent_type="orchestrator:worker", transcript_path=parent)
+        self.assertIsNone(r)  # judged only from the agent's own transcript
 
     def test_no_transcript_and_no_message_exits_silently(self):
         self.assertIsNone(self.go("", agent_type="orchestrator:worker"))

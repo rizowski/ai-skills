@@ -3,11 +3,13 @@
 
 Denies when:
   - subagent_type is "fork"
-  - `model` is missing and the agent type does not pin a model in its definition
-    (the plugin's agents/*.md frontmatter)
+  - `model` is missing and the agent type is a built-in type (general-purpose, Explore, Plan)
+    or a defined type that pins no model (none, or `model: inherit`). A type whose
+    definition sets a model counts as pinned: this plugin's agents, the project's
+    .claude/agents/*.md (the session cwd), ~/.claude/agents/*.md and the newest installed
+    version of every other plugin. An unknown type is allowed.
   - the agent type is in `writing_agents` (config) and `isolation` is not "worktree",
-    unless the start is run_in_background and its prompt says "Read-only" or
-    "Change nothing"
+    unless its prompt says "Read-only" or "Change nothing"
 Config key to switch it off: "agent_guard": false. Never blocks another tool.
 """
 
@@ -23,34 +25,76 @@ PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 READ_ONLY = re.compile(r"read-only|change nothing", re.IGNORECASE)
 
 
-def pinned_agents(plugin_root=None):
-    """Names (bare and plugin-prefixed) of the plugin agents that pin a model.
-
-    `model: inherit` pins nothing. The prefix is the `name` in .claude-plugin/plugin.json,
-    because the plugin folder in the cache is a version number."""
-    plugin_root = plugin_root or PLUGIN_ROOT
-    agents_dir = os.path.join(plugin_root, "agents")
-    plugin = guard_lib.plugin_name(plugin_root)
-    pinned = set()
-    for path in glob.glob(os.path.join(agents_dir, "*.md")):
-        try:
-            with open(path, encoding="utf-8") as f:
-                text = f.read()
-        except OSError:
-            continue
-        m = re.match(r"---\n(.*?)\n---", text, re.DOTALL)
-        if not m:
-            continue
-        front = m.group(1)
-        model = re.search(r"^model:\s*(\S+)", front, re.MULTILINE)
-        name = re.search(r"^name:\s*(\S+)", front, re.MULTILINE)
-        if model and name and model.group(1).strip("\"'").lower() != "inherit":
-            pinned.update({name.group(1), plugin + ":" + name.group(1)})
-    return pinned
+BUILTIN_TYPES = {"general-purpose", "explore", "plan"}
 
 
-def decide(data, cfg, pinned):
-    """List of reasons to deny; empty means allow."""
+def read_definition(path):
+    """(name, model) from an agent file's frontmatter; model is None when it sets none."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        return None
+    m = re.match(r"---\r?\n(.*?)\r?\n---", text, re.DOTALL)
+    if not m:
+        return None
+    model = re.search(r"^model:[ \t]*(\S+)", m.group(1), re.MULTILINE)
+    name = re.search(r"^name:[ \t]*(\S+)", m.group(1), re.MULTILINE)
+    stem = os.path.splitext(os.path.basename(path))[0]
+    return (name.group(1).strip("\"'") if name else stem), (model.group(1).strip("\"'") if model else None)
+
+
+def version_key(folder):
+    parts = re.split(r"[.\-+]", os.path.basename(folder))
+    return [(0, int(p)) if p.isdigit() else (-1, 0) for p in parts] + [(-2, os.path.basename(folder))]
+
+
+def agent_dirs(plugin_root, cwd, home):
+    """(folder, plugin name or None) of every place an agent definition can live."""
+    dirs = [(os.path.join(plugin_root, "agents"), guard_lib.plugin_name(plugin_root))]
+    if cwd:
+        dirs.append((os.path.join(cwd, ".claude", "agents"), None))
+    dirs.append((os.path.join(home, ".claude", "agents"), None))
+    cache = os.path.join(home, ".claude", "plugins", "cache")
+    own = os.path.realpath(plugin_root)
+    for plugin_dir in glob.glob(os.path.join(cache, "*", "*")):
+        versions = [v for v in glob.glob(os.path.join(plugin_dir, "*")) if os.path.isdir(v)]
+        if versions:
+            root = max(versions, key=version_key)
+            if os.path.realpath(root) != own:
+                dirs.append((os.path.join(root, "agents"), guard_lib.plugin_name(root)))
+    return dirs
+
+
+def agent_models(plugin_root=None, cwd=None, home=None):
+    """{agent type: model or None} for every definition found. A plugin agent is listed
+    under its bare name and under `<plugin>:<name>`. The prefix is the `name` in
+    .claude-plugin/plugin.json, because the plugin folder in the cache is a version number."""
+    models = {}
+    for folder, plugin in agent_dirs(plugin_root or PLUGIN_ROOT, cwd, home or os.path.expanduser("~")):
+        for path in sorted(glob.glob(os.path.join(folder, "*.md"))):
+            found = read_definition(path)
+            if not found:
+                continue
+            name, model = found
+            for key in ({name, plugin + ":" + name} if plugin else {name}):
+                if model and model.lower() != "inherit":
+                    models[key] = model  # a pinned definition wins over an unpinned one
+                else:
+                    models.setdefault(key, None)
+    return models
+
+
+def pinned_agents(plugin_root=None, cwd=None, home=None):
+    """Agent types whose definition sets a model (`model: inherit` pins nothing)."""
+    return {k for k, v in agent_models(plugin_root, cwd, home).items() if v}
+
+
+def decide(data, cfg, models):
+    """List of reasons to deny; empty means allow. `models` is the agent_models() dict.
+
+    An explicit model is required for a built-in type and for a defined type that pins
+    none. A type with no known definition is allowed."""
     if data.get("tool_name") != "Agent":
         return []
     ti = data.get("tool_input") or {}
@@ -58,13 +102,12 @@ def decide(data, cfg, pinned):
     reasons = []
     if kind == "fork":
         reasons.append('do not use subagent_type "fork"; start a named agent type with an explicit model')
-    if not ti.get("model") and kind not in pinned:
-        reasons.append(f'set `model` explicitly ("{kind}" does not pin one; workers and reviews start on sonnet)')
+    if not ti.get("model") and not models.get(kind) and (kind.lower() in BUILTIN_TYPES or kind in models):
+        reasons.append(f'"{kind}" pins no model, so set `model` explicitly (workers and reviews start on sonnet)')
     if kind in guard_lib.writing_agents(cfg) and ti.get("isolation") != "worktree":
-        read_only = bool(ti.get("run_in_background")) and bool(READ_ONLY.search(str(ti.get("prompt") or "")))
-        if not read_only:
+        if not READ_ONLY.search(str(ti.get("prompt") or "")):
             reasons.append(f'"{kind}" can write code: set isolation "worktree" '
-                           '(or run it in the background with a "Read-only" brief)')
+                           '(or give it a "Read-only" brief)')
     return reasons
 
 
@@ -72,7 +115,7 @@ def main():
     data = guard_lib.gate("agent_guard")
     if not data:
         return
-    reasons = decide(data, guard_lib.load_config(), pinned_agents())
+    reasons = decide(data, guard_lib.load_config(), agent_models(cwd=data.get("cwd")))
     if reasons:
         guard_lib.emit({"hookSpecificOutput": {
             "hookEventName": "PreToolUse",

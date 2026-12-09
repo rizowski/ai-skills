@@ -8,8 +8,9 @@ a worktree is removable. Rules:
   - at most once per 10 minutes per session
   - never twice with the same content (a hash is kept in the state folder; the state file
     is written atomically and sessions older than 7 days are dropped)
-  - a script that fails or times out adds nothing, and the content hash is not recorded
-    as seen, so a timeout never looks like "nothing removable"
+  - an empty list clears the stored hash, so a problem that returns alerts again
+  - a script that fails or times out adds nothing; the hash of the partial content is stored,
+    so the same partial alert never repeats, and a fuller list later alerts
   - any error: exit 0 without output
 Config key to switch it off: "stop_watch": false.
 """
@@ -97,13 +98,14 @@ def main():
         pr = pool.submit(run_script, "pr_watch.py", ["--snapshot"])
         wt = pool.submit(run_script, "worktree_sweep.py", ["--quiet", "--no-fetch", "--budget", str(SWEEP_BUDGET)])
         pr_text, wt_text = pr.result(), wt.result()
-    complete = pr_text is not None and wt_text is not None
     lines = problems(pr_text or "", wt_text or "")
     digest = hashlib.sha256("\n".join(lines).encode()).hexdigest()
     entry = state.get(sid, {})
     block = bool(lines) and entry.get("hash") != digest
-    # Partial data must not mark content as seen: keep the old hash when a script gave nothing.
-    seen = digest if (lines and complete) else entry.get("hash", "")
+    # An empty list clears the hash, so a problem that returns alerts again. Partial data
+    # (a script failed or timed out) stores the hash of the partial content, so the same
+    # partial alert never repeats; a fuller list later has another hash and alerts.
+    seen = digest if lines else ""
     state[sid] = {"ts": now, "hash": seen}
     guard_lib.write_json_atomic(path, prune_state(state, now))
     if block:

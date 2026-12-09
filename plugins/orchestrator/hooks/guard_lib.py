@@ -7,7 +7,7 @@ in `run_safely`.
 
 State lives in ORCHESTRATOR_STATE_DIR (default ~/.claude/orchestrator-state, see
 scripts/orch_state.py, the one module that knows the folder):
-  sessions/<session_id>   marker written by scripts/sweep.sh at orchestrator launch; every hook
+  sessions/<session_id>   marker written by `scripts/sweep.sh --orchestrator` at launch (removed by --hooks-off); every hook
                           run refreshes its mtime, and a marker untouched for 7 days expires
   config.json             optional settings, see references/hooks.md
   stop_watch.json         per session: time and hash of the last Stop notice
@@ -28,19 +28,6 @@ DEFAULT_WRITING_AGENTS = ["orchestrator:worker", "general-purpose"]
 
 def safe_id(session_id):
     return re.sub(r"[^A-Za-z0-9_-]", "", str(session_id or ""))
-
-
-def prune_markers(now=None):
-    """Delete session markers older than seven days. Best effort."""
-    folder = os.path.join(state_dir(), "sessions")
-    now = now or time.time()
-    try:
-        for name in os.listdir(folder):
-            path = os.path.join(folder, name)
-            if now - os.path.getmtime(path) > MARKER_MAX_AGE:
-                os.remove(path)
-    except OSError:
-        pass
 
 
 def has_marker(session_id):

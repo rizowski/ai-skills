@@ -120,7 +120,7 @@ answer, use one PR per feature. Read `references/pr-strategy.md` when you brief 
 - **Worker pane and PR status line.** Two optional mod parts, both off by default. `references/panes.md`
   says what they show and how to turn each on and off.
 - **Hooks.** Three opt-in guard hooks (agent start rules, a stop check, a report check) run only
-  in a session that `sweep.sh` marked. See `references/hooks.md` for the rules and how to turn each off.
+  in a session that `sweep.sh --orchestrator` marked. See `references/hooks.md` for the rules and how to turn each off.
 - **Keep 2 to 3 PRs or features in flight** and queue the rest. Every background notice
   is a full main-thread turn that re-reads the whole context, so fewer streams mean fewer
   turns. Do not reply to a notice that changes nothing.
@@ -219,7 +219,7 @@ Tasks live in a tracker, not in your head and not in the priorities file.
 ## At launch
 
 1. In one Bash call, run the sweep and the spend check:
-   `bash "<scripts>/sweep.sh"; python3 -I "<scripts>/spend.py" --current; python3 -I "<scripts>/spend.py" --trend`.
+   `bash "<scripts>/sweep.sh" --orchestrator; python3 -I "<scripts>/spend.py" --current; python3 -I "<scripts>/spend.py" --trend`.
    No scout for the launch scan. Also read the open tasks from the tracker (see
    `references/tracker.md`).
 2. Read the priorities file. If it is missing or empty, take the priorities from the

@@ -9,12 +9,13 @@ instruction) when the subagent changed code and its final message
     "ran /code-review", "code review: done"). Only the orchestrator runs it. A plan such as
     "the orchestrator will run /code-review" or "please run /code-review" passes.
 "Changed code" is decided from facts, not from text patterns:
-  - the `agent_type` must be able to write: never the plugin's scout, Explore, Plan,
-    claude-code-guide or statusline-setup, and, when it is known, it must be in the
-    `writing_agents` config list
+  - the `agent_type` must be known and in the `writing_agents` config list (never the
+    plugin's scout, Explore, Plan, claude-code-guide or statusline-setup)
   - and the agent's own transcript must show an Edit, Write or NotebookEdit call or a
     `git commit` command (or the agent's cwd is a worktree under .claude/worktrees with
     commits that no remote has)
+Both checks run only for such an agent; any other subagent is never judged. The
+exit-code check skips a message under 40 characters; the claim check does not.
 Never when stop_hook_active is true. Config key to switch it off: "report_check": false.
 
 Input fields used (SubagentStop): session_id, agent_type, agent_transcript_path,
@@ -33,17 +34,20 @@ import guard_lib  # noqa: E402
 
 READ_ONLY_TYPES = {"explore", "plan", "claude-code-guide", "statusline-setup", "scout"}
 WRITE_TOOLS = {"Edit", "Write", "NotebookEdit"}
-GIT_COMMIT = re.compile(r"\bgit\b[^\n;&|]*\bcommit\b")
+GIT_COMMIT = re.compile(r"(?:^|[\s;&|(])git(?:\s+(?:-[Cc]|--git-dir|--work-tree)\s+\S+|\s+--\S+)*\s+commit\b")
 CHECK_LINE = re.compile(r"(test|check|lint|type|build|unittest|pytest|format|fmt)[^\n]*"
                         r"\b(exit(?:ed)?(?: code| status)?\s*[=:]?\s*\d+|rc\s*=\s*\d+)", re.IGNORECASE)
 REVIEW_NAME = r"/?code[- ]review"
+# Between the verb and the review name no negation may stand ("I ran tests and did not run /code-review").
+NO_NEG = r"(?:(?!\b(?:not|never|without|skipped)\b|n't)[^\n])*?"
+# A claim fails whatever follows it ("I ran /code-review and it found no issues").
 REVIEW_CLAIMS = [
-    re.compile(r"\b(?:I|we)\s+(?:ran|completed|finished|performed|(?:have|had|already|just)\s+(?:already\s+)?run)\b[^\n]*"
-               + REVIEW_NAME, re.IGNORECASE),
-    re.compile(r"^\W*(?:ran|completed|finished)\s+(?:the\s+)?" + REVIEW_NAME, re.IGNORECASE),
+    re.compile(r"\b(?:I|we)\s+(?:(?:have|had|already|just)\s+)*(?:ran|run|completed|finished|performed)\b"
+               + NO_NEG + REVIEW_NAME, re.IGNORECASE),
+    re.compile(r"^\W*(?:ran|completed|finished|performed)\s+(?:the\s+)?" + REVIEW_NAME, re.IGNORECASE),
     re.compile(REVIEW_NAME + r"\s*(?:[:=-]|\bis\b|\bwas\b)\s*(?:done|passed|complete[d]?|clean)\b", re.IGNORECASE),
+    re.compile(REVIEW_NAME + r"\s+(?:found|reported|came back|returned|passed|ran)\b", re.IGNORECASE),
 ]
-NEGATION = re.compile(r"\b(not|never|no|n't|without|skipped|did not|do not)\b", re.IGNORECASE)
 WORKTREE = ".claude/worktrees"
 
 
@@ -108,7 +112,7 @@ def wrote_code(records):
 def can_write(agent_type, cfg):
     """False for a read-only type, or for a known type that is not a writing agent."""
     if not agent_type:
-        return True  # unknown: the transcript evidence decides
+        return False  # unknown type: never judged
     bare = agent_type.split(":")[-1].lower()
     if bare in READ_ONLY_TYPES or agent_type.lower() in READ_ONLY_TYPES:
         return False
@@ -128,13 +132,14 @@ def worktree_has_commits(cwd):
 
 
 def problems(text, changed):
-    if not text.strip() or len(text) < 40:
+    """Both checks run only for a writing agent that changed code."""
+    if not changed or not text.strip():
         return []
     out = []
-    if changed and not CHECK_LINE.search(text):
+    if len(text) >= 40 and not CHECK_LINE.search(text):
         out.append("add the checks you ran, one line each, with the command and its exit code")
     for ln in text.splitlines():
-        if any(r.search(ln) for r in REVIEW_CLAIMS) and not NEGATION.search(ln):
+        if any(r.search(ln) for r in REVIEW_CLAIMS):
             out.append("drop the claim that a /code-review ran (only the orchestrator runs it)")
             break
     return out
