@@ -271,11 +271,18 @@ def last_touched(path, head):
 def parse_start(text):
     """A start time written in a lock reason as epoch seconds, or None when it cannot be read.
 
-    Takes epoch seconds or milliseconds, ISO 8601, or the `ps -o lstart=` form."""
+    Takes epoch seconds or milliseconds (from 2001 to tomorrow), ISO 8601, or the
+    `ps -o lstart=` form."""
     text = " ".join(text.split())
     if re.fullmatch(r"\d+(\.\d+)?", text):
-        value = float(text)
-        return value / 1000 if value > 1e11 else value
+        # Only a plausible epoch in seconds or milliseconds; any other number is unreadable,
+        # so the pid counts as alive.
+        value, latest = float(text), time.time() + 86400
+        if 1e9 <= value <= latest:
+            return value
+        if 1e12 <= value <= latest * 1000:
+            return value / 1000
+        return None
     try:
         return datetime.datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
     except ValueError:
@@ -436,12 +443,12 @@ def find_named(trees, name):
     target = real(name) if os.path.exists(name) else None
     if target == main_real:
         return None, "the main worktree is never removed"
-    word = re.compile(r"(?<![\w-])" + re.escape(name) + r"(?![\w-])")
     matches = []
     for wt in trees[1:]:
         p = real(wt["path"])
         reason = wt["locked"] if isinstance(wt["locked"], str) else ""
-        if p == target or os.path.basename(p) in (name, f"agent-{name}") or (reason and word.search(reason)):
+        agent = re.search(r"\bagent\s+([^\s()]+)", reason)
+        if p == target or os.path.basename(p) in (name, f"agent-{name}") or (agent and agent.group(1) == name):
             matches.append(wt)
     if not matches:
         return None, "no linked worktree matches"
@@ -551,8 +558,10 @@ def orphans(main, listed):
     children are judged instead. A folder inside a registered worktree is not one either.
     A symlink is never an orphan and is never followed (note "symlink")."""
     base = os.path.join(real(main), ".claude", "worktrees")
-    if os.path.islink(base) or not os.path.isdir(base):
+    if not os.path.isdir(base):
         return []
+    if real(base) != base:  # .claude or .claude/worktrees is a symlink: paths would not compare
+        return [(base, "symlink")]
     main_real = real(main)
     known = [real(w["path"]) for w in listed if real(w["path"]) != main_real]
     found = []
@@ -685,6 +694,8 @@ def _main_cli(argv=None):
         if note == "symlink":
             lines.append(f"ORPHAN  {path}: symlink, never followed or removed")
             continue
+        if args.quiet and not (args.apply and args.orphans):
+            continue  # the line is not printed: skip the walk, it can be slow
         count, size, newest = folder_facts(path)
         held = f"{count} file(s), {human_size(size)}"
         if is_busy(path, cwds) is not False:

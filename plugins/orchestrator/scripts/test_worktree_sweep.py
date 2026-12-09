@@ -426,6 +426,25 @@ class SweepTest(unittest.TestCase):
         self.assertFalse(os.path.lexists(orphan), out)
         self.assertIn("orphan folders 1 (1 removed)", out)
 
+    def test_symlinked_claude_folder_never_deletes_registered_tree(self):
+        outside = os.path.join(self.tmp, "elsewhere")
+        os.makedirs(os.path.join(outside, "worktrees"))
+        os.symlink(outside, os.path.join(self.main, ".claude"))
+        path, _ = self.worktree("agent-y1", state="OPEN")
+        self.age(path, 3)
+        out = self.sweep("--apply", "--orphans")
+        self.assertTrue(os.path.isfile(os.path.join(path, "agent-y1.txt")), out)
+        self.assertNotIn("agent-y1 (", out)
+        self.assertIn("symlink, never followed", out)
+
+    def test_done_lock_reason_matches_only_the_agent_id(self):
+        path, _ = self.worktree("agent-y2", state=None)
+        self.lock(path, f"claude agent abc123 (pid {os.getpid()} start 0)")
+        code, out = self.run_sweep("--done", str(os.getpid()))
+        self.assertEqual(code, 6, out)
+        code, out = self.run_sweep("--done", "abc123")
+        self.assertEqual(code, 0, out)
+
     def test_recent_orphan_kept_and_described(self):
         orphan = os.path.join(self.main, ".claude", "worktrees", "agent-new")
         self.touch(orphan, "a.txt", "sub/b.txt")
@@ -519,6 +538,8 @@ class SweepTest(unittest.TestCase):
             self.assertTrue(worktree_sweep.lock_pid_alive(f"claude agent a (pid {me} start 1700000000)"))
             self.assertTrue(worktree_sweep.lock_pid_alive(f"claude agent a (pid {me} start 1700000000500)"))
             self.assertTrue(worktree_sweep.lock_pid_alive(f"claude agent a (pid {me} start ???)"))
+            self.assertTrue(worktree_sweep.lock_pid_alive(f"claude agent a (pid {me} start 1000)"))
+            self.assertTrue(worktree_sweep.lock_pid_alive(f"claude agent a (pid {me} start 99999999999999999)"))
             self.assertTrue(worktree_sweep.lock_pid_alive(f"claude agent a (pid {me})"))
         with mock.patch.object(worktree_sweep, "process_start", return_value=None):
             self.assertTrue(worktree_sweep.lock_pid_alive(f"claude agent a (pid {me} start 1600000000)"))
@@ -526,7 +547,7 @@ class SweepTest(unittest.TestCase):
 
     def test_include_locked_removes_reused_pid_lock(self):
         path, _ = self.worktree("agent-s8", state="CLOSED")
-        self.lock(path, f"claude agent s8 (pid {os.getpid()} start 1000)")
+        self.lock(path, f"claude agent s8 (pid {os.getpid()} start 1600000000)")
         self.sweep("--apply", "--include-locked")
         self.assertFalse(os.path.exists(path))
 

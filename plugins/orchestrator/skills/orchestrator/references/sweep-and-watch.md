@@ -12,7 +12,7 @@ The default is a dry run. It prints one line per worktree: `REMOVE` with the rea
 
 ### After a worker report: `--done`
 
-Run `python3 -I "<scripts>/worktree_sweep.py" --apply --done <worktree path>` after each worker report, instead of removing the worktree by hand. Claude Code locks an agent worktree with a reason that names the pid of the session, so the lock outlives the agent and the general sweep keeps the tree. `--done` handles exactly the named worktrees and nothing else (no PR lookup, no other worktree, no orphans). A name is a path, a folder name (`<id>` or `agent-<id>`), or an agent id in the lock reason, and it must match exactly one linked worktree.
+Run `python3 -I "<scripts>/worktree_sweep.py" --apply --done <worktree path>` after each worker report, instead of removing the worktree by hand. Claude Code locks an agent worktree with a reason that names the pid of the session, so the lock outlives the agent and the general sweep keeps the tree. `--done` handles exactly the named worktrees and nothing else (no PR lookup, no other worktree, no orphans). A name is a path, a folder name (`<id>` or `agent-<id>`), or the agent id that follows `agent ` in the lock reason, and it must match exactly one linked worktree.
 
 A named worktree is removed, and unlocked first if it is locked, only when all of these hold:
 
@@ -42,10 +42,10 @@ The local branch is deleted only after a removal for a merged or closed PR or wi
 
 ### Other options
 
-- A locked worktree stays in the general sweep and the `KEEP` line says so. `--include-locked` opts in, and even then a worktree whose lock reason names a live pid stays. When the reason also gives the start time of that pid (`pid N start T`) and it differs from the start time of the live process, the pid was reused and counts as dead. A dead or unnamed lock is unlocked before the removal.
+- A locked worktree stays in the general sweep and the `KEEP` line says so. `--include-locked` opts in, and even then a worktree whose lock reason names a live pid stays. When the reason also gives the start time of that pid (`pid N start T`, as a plausible epoch in seconds or milliseconds, ISO 8601, or the `ps -o lstart=` form) and it differs by more than 60 seconds from the start time of the live process, the pid was reused and counts as dead. A dead or unnamed lock is unlocked before the removal.
 - `--budget SECONDS` stops the whole run after that long with exit 5 (`sweep.sh` and the stop hook use it).
 - `--idle DAYS` also removes a clean, fully pushed worktree that nobody touched for DAYS days. Its branch stays.
-- A folder under `.claude/worktrees` that git no longer lists is an orphan, reported with its file count and size. A folder that contains or is inside a registered worktree is never an orphan; the scan judges its other children instead. A symlink is never followed, removed or counted as removed. An orphan is deleted only with `--apply --orphans`, only when no process is inside it, and only when no file in it was modified in the last 24 hours.
+- A folder under `.claude/worktrees` that git no longer lists is an orphan, reported with its file count and size. A folder that contains or is inside a registered worktree is never an orphan; the scan judges its other children instead. A symlink is never followed, removed or counted as removed; when `.claude` or `.claude/worktrees` is itself a symlink, the scan stops there. An orphan is deleted only with `--apply --orphans`, only when no process is inside it, and only when no file in it was modified in the last 24 hours.
 - Exit codes: 0 done (also for a dry run), 1 not inside a git repo, 2 bad usage, 5 the budget ran out, 6 `--done` kept at least one named worktree.
 
 A `KEEP` line names what to look at: a dirty tree or unpushed commits go to a worker or scout to list, never to a delete.
