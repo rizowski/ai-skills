@@ -652,7 +652,7 @@ def _main_cli(argv=None):
         return 1
     main_path = trees[0]["path"]
     if not args.no_fetch:
-        git(main_path, "fetch", "--quiet", "origin")
+        git(main_path, "fetch", "--quiet", "--prune", "origin")
     default = default_branch(main_path)
     cwds = busy_dirs()
     now = time.time()

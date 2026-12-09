@@ -260,6 +260,28 @@ class SweepTest(unittest.TestCase):
         self.assertIn(branch, self.branches())  # its head is on no remote ref: never -D
         self.assertIn("branch kept", out)
 
+    def test_fetch_prunes_so_a_deleted_remote_branch_is_not_pushed(self):
+        path, branch = self.worktree("agent-a3b")
+        # a stale tracking ref must go: the sweep fetches with --prune (unless --no-fetch)
+        git(os.path.join(self.tmp, "remote.git"), "branch", "-q", "-D", branch)
+        self.set_prs()
+        calls, real = [], worktree_sweep.git
+        def spy(cwd, *args, **kw):
+            calls.append(args)
+            return real(cwd, *args, **kw)
+        with mock.patch.object(worktree_sweep, "git", spy), contextlib.redirect_stdout(io.StringIO()):
+            worktree_sweep.main_cli(["--repo", self.main])
+        self.assertIn(("fetch", "--quiet", "--prune", "origin"), calls)
+        self.assertNotIn("refs/remotes/origin/" + branch, self.refs())
+        calls.clear()
+        with mock.patch.object(worktree_sweep, "git", spy), contextlib.redirect_stdout(io.StringIO()):
+            worktree_sweep.main_cli(["--repo", self.main, "--no-fetch"])
+        self.assertFalse([c for c in calls if c[:1] == ("fetch",)])
+
+    def refs(self):
+        return subprocess.run(["git", "-C", self.main, "for-each-ref", "--format=%(refname)"],
+                              check=True, capture_output=True, text=True).stdout
+
     def test_open_pr_kept(self):
         path, _ = self.worktree("agent-a4", state="OPEN")
         out = self.sweep("--apply")
