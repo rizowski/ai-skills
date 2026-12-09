@@ -3,6 +3,7 @@
 
 Usage: python3 -I worktree_sweep.py [--apply] [--orphans] [--idle DAYS] [--include-locked]
                                     [--no-fetch] [--quiet] [--repo DIR] [--budget SECONDS]
+       python3 -I worktree_sweep.py [--apply] --done PATH_OR_AGENT_ID [...] [--no-fetch] [--quiet]
 
 Run it inside any folder of a repo. It needs git and gh. The default is a dry
 run: it prints what it would remove and why every other worktree stays.
@@ -15,7 +16,9 @@ A worktree is removed only when ALL of these hold:
     list with the `sweep_ignored_ok` key of config.json in the state folder. A file named
     .env* or a database file (*.db, *.sqlite*) is never junk, so it keeps the tree,
   - the worktree is not locked (a locked tree stays; --include-locked opts in, and even
-    then a lock whose reason names a live pid keeps it),
+    then a lock whose reason names a live pid keeps it; when the reason also gives the
+    start time of that pid and it differs from the process start time, the pid was
+    reused and counts as dead),
   - no commit of the branch is missing from the remote (or from the PR),
   - no process has its working directory inside the tree. When that check
     cannot run, the worktree stays.
@@ -38,11 +41,22 @@ A symlink is never followed, removed or counted as removed. An orphan is
 removed only with --apply --orphans, only when no process is inside it, and
 only when no file in it was modified in the last 24 hours.
 
+--done PATH_OR_AGENT_ID [...] is the mode for the orchestrator after a worker report.
+It looks only at the named worktrees (a path, a folder name `<id>` or `agent-<id>`, or
+an id in the lock reason; each must match exactly one linked worktree) and asks no PR.
+A named worktree is removed, and unlocked first if it is locked, only when ALL of
+these hold: it is clean under the same ignored-file rules, its HEAD is contained in a
+remote-tracking ref (after the fetch, unless --no-fetch), and no process has its
+working directory inside. Claude Code locks an agent worktree with the pid of the
+session, so that lock outlives the agent; --done ignores it. --done does not go with
+--idle, --orphans or --include-locked.
+
 Exit codes: 0 done (also for a dry run), 1 not inside a git repo, 2 bad usage,
-5 the --budget ran out.
+5 the --budget ran out, 6 --done kept at least one named worktree.
 """
 
 import argparse
+import datetime
 import fnmatch
 import json
 import os
@@ -61,6 +75,7 @@ PR_LIMIT = 300
 JUNK_DEFAULT = ["node_modules", ".pnpm-store", "dist", "build", "out", "coverage", ".turbo",
                 ".moon/cache", ".next", ".astro", "__pycache__", ".pytest_cache", "*.log", ".DS_Store"]
 NEVER_JUNK = [".env*", "*.db", "*.sqlite*"]
+START_TOLERANCE = 60  # seconds between a lock's recorded start time and the process start
 ORPHAN_FRESH = 86400  # an orphan with a file modified this recently stays
 
 
@@ -71,14 +86,14 @@ class BudgetExceeded(Exception):
 _deadline = None  # time.monotonic() value after which no command starts
 
 
-def run(args, cwd=None, timeout=120):
+def run(args, cwd=None, timeout=120, env=None):
     """Run a command. Return (exit code, stdout). A missing program or a timeout is code 127."""
     if _deadline is not None and _deadline - time.monotonic() <= 0:
         raise BudgetExceeded
     if _deadline is not None:
         timeout = min(timeout, _deadline - time.monotonic())
     try:
-        p = subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=timeout, env=env)
     except subprocess.TimeoutExpired:
         if _deadline is not None and _deadline - time.monotonic() <= 0:
             raise BudgetExceeded
@@ -186,8 +201,7 @@ def pushed(path, head, pr):
     """True when no commit is missing from a remote ref or from the PR head."""
     if pr and pr.get("headRefOid") == head:
         return True
-    code, out = git(path, "branch", "-r", "--contains", head)
-    return code == 0 and any(l.strip() and "->" not in l for l in out.splitlines())
+    return on_remote_ref(path, head)
 
 
 def last_touched(path, head):
@@ -206,17 +220,56 @@ def last_touched(path, head):
     return max(times) if times else None
 
 
+def parse_start(text):
+    """A start time written in a lock reason as epoch seconds, or None when it cannot be read.
+
+    Takes epoch seconds or milliseconds, ISO 8601, or the `ps -o lstart=` form."""
+    text = " ".join(text.split())
+    if re.fullmatch(r"\d+(\.\d+)?", text):
+        value = float(text)
+        return value / 1000 if value > 1e11 else value
+    try:
+        return datetime.datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        pass
+    try:
+        return time.mktime(time.strptime(text, "%a %b %d %H:%M:%S %Y"))
+    except (ValueError, OverflowError):
+        return None
+
+
+def process_start(pid):
+    """Start time of a process as epoch seconds, or None when ps cannot say."""
+    code, out = run(["ps", "-o", "lstart=", "-p", str(pid)], timeout=NET_TIMEOUT,
+                    env=dict(os.environ, LC_ALL="C"))
+    if code != 0 or not out.strip():
+        return None
+    return parse_start(out)
+
+
 def lock_pid_alive(reason):
-    """True when the lock reason names a pid that is alive."""
-    m = re.search(r"pid[^0-9]*(\d+)", reason if isinstance(reason, str) else "", re.IGNORECASE)
+    """True when the lock reason names a pid that is alive and was not reused.
+
+    A reason such as `claude agent <id> (pid N start T)` carries the start time of that
+    process. When both that time and the live process start time can be read and they
+    differ by more than START_TOLERANCE, the pid now belongs to another process: dead."""
+    reason = reason if isinstance(reason, str) else ""
+    m = re.search(r"pid[^0-9]*(\d+)", reason, re.IGNORECASE)
     if not m:
         return False
+    pid = int(m.group(1))
     try:
-        os.kill(int(m.group(1)), 0)
+        os.kill(pid, 0)
     except ProcessLookupError:
         return False
     except OSError:
-        return True  # exists, owned by someone else
+        pass  # exists, owned by someone else
+    sm = re.search(r"\bstart[\s:=]+([^)]*?)\s*(?:\)|$)", reason[m.end():], re.IGNORECASE)
+    claimed = parse_start(sm.group(1)) if sm else None
+    if claimed is not None:
+        actual = process_start(pid)
+        if actual is not None and abs(actual - claimed) > START_TOLERANCE:
+            return False
     return True
 
 
@@ -258,6 +311,35 @@ def tree_state(path):
     return dirty, ignored
 
 
+def why_not_clean(path, cwds, allow):
+    """None when the folder exists, no process is inside, and it holds nothing that a
+    removal would lose (under the ignored-file rules). Else the reason it stays."""
+    if not os.path.isdir(path):
+        return "folder is missing (git worktree prune clears it)"
+    busy = is_busy(path, cwds)
+    if busy is None:
+        return "cannot tell whether a process is inside (lsof failed)"
+    if busy:
+        return "a process has its working directory inside"
+    st = tree_state(path)
+    if st is None:
+        return "git status failed"
+    dirty, ignored = st
+    if dirty:
+        return f"{dirty} uncommitted or untracked file(s)"
+    keepers = [p for p in ignored if not is_junk(p, allow)]
+    if keepers:
+        shown = ", ".join(p.strip().strip('"') for p in keepers[:3]) + (" ..." if len(keepers) > 3 else "")
+        return f"{len(keepers)} ignored path(s) not on the junk list: {shown}"
+    return None
+
+
+def on_remote_ref(cwd, head):
+    """True when some remote-tracking ref contains the commit."""
+    code, out = git(cwd, "branch", "-r", "--contains", head)
+    return code == 0 and any(l.strip() and "->" not in l for l in out.splitlines())
+
+
 def judge(main, wt, cwds, idle_days, now, prs=False, owner=None, allow=None, include_locked=False):
     """Return (remove, reason, delete_branch)."""
     path, branch, head = wt["path"], wt["branch"], wt["head"]
@@ -268,23 +350,9 @@ def judge(main, wt, cwds, idle_days, now, prs=False, owner=None, allow=None, inc
             return False, f"locked{': ' + reason if reason else ''} (kept; --include-locked opts in)", False
         if lock_pid_alive(reason):
             return False, f"locked by a live process ({reason})", False
-    if not os.path.isdir(path):
-        return False, "folder is missing (git worktree prune clears it)", False
-    busy = is_busy(path, cwds)
-    if busy is None:
-        return False, "cannot tell whether a process is inside (lsof failed)", False
-    if busy:
-        return False, "a process has its working directory inside", False
-    st = tree_state(path)
-    if st is None:
-        return False, "git status failed", False
-    dirty, ignored = st
-    if dirty:
-        return False, f"{dirty} uncommitted or untracked file(s)", False
-    keepers = [p for p in ignored if not is_junk(p, allow)]
-    if keepers:
-        shown = ", ".join(p.strip().strip('"') for p in keepers[:3]) + (" ..." if len(keepers) > 3 else "")
-        return False, f"{len(keepers)} ignored path(s) not on the junk list: {shown}", False
+    problem = why_not_clean(path, cwds, allow)
+    if problem:
+        return False, problem, False
 
     pr = pr_info(prs, owner, branch, head) if branch else None
     if pr is False:
@@ -310,6 +378,74 @@ def judge(main, wt, cwds, idle_days, now, prs=False, owner=None, allow=None, inc
     if not is_pushed and not pr_note.startswith("PR #"):
         return False, f"{pr_note}; also has commits missing from the remote", False
     return False, pr_note, False
+
+
+def find_named(trees, name):
+    """The one linked worktree that NAME means: a path, a folder name (`<id>` or
+    `agent-<id>`), or an agent id in the lock reason. Return (tree, None) or (None, reason)."""
+    main_real = real(trees[0]["path"])
+    target = real(name) if os.path.exists(name) else None
+    if target == main_real:
+        return None, "the main worktree is never removed"
+    word = re.compile(r"(?<![\w-])" + re.escape(name) + r"(?![\w-])")
+    matches = []
+    for wt in trees[1:]:
+        p = real(wt["path"])
+        reason = wt["locked"] if isinstance(wt["locked"], str) else ""
+        if p == target or os.path.basename(p) in (name, f"agent-{name}") or (reason and word.search(reason)):
+            matches.append(wt)
+    if not matches:
+        return None, "no linked worktree matches"
+    if len(matches) > 1:
+        return None, f"matches {len(matches)} worktrees (name one path)"
+    return matches[0], None
+
+
+def judge_done(wt, cwds, allow):
+    """--done rules: clean, HEAD on a remote-tracking ref, no process inside. Locks and PRs
+    do not count. Return (remove, reason)."""
+    if wt["bare"]:
+        return False, "bare repository"
+    problem = why_not_clean(wt["path"], cwds, allow)
+    if problem:
+        return False, problem
+    if not wt["head"] or not on_remote_ref(wt["path"], wt["head"]):
+        return False, "HEAD is not on any remote-tracking ref (push it first)"
+    return True, "named with --done, clean, HEAD on a remote-tracking ref"
+
+
+def run_done(args, trees, main_path, default, cwds, allow):
+    """Handle --done: only the named worktrees. Exit 0 when all went (or would go), else 6."""
+    lines, removed, kept = [], 0, 0
+    for name in args.done:
+        wt, why = find_named(trees, name)
+        if wt is None:
+            kept += 1
+            lines.append(f"KEEP    {name}: {why}")
+            continue
+        label = wt["branch"] or "(detached)"
+        ok, reason = judge_done(wt, cwds, allow)
+        if not ok:
+            kept += 1
+            lines.append(f"KEEP    {wt['path']} [{label}]: {reason}")
+        elif not args.apply:
+            lines.append(f"REMOVE  {wt['path']} [{label}]: {reason}")
+        else:
+            err = remove(main_path, wt, False, default)
+            if err:
+                kept += 1
+                lines.append(f"KEEP    {wt['path']} [{label}]: {err}")
+            else:
+                removed += 1
+                lines.append(f"REMOVED {wt['path']} [{label}]: {reason}")
+    if args.apply:
+        git(main_path, "worktree", "prune")
+    if not args.quiet:
+        for line in lines:
+            print(line)
+    verb = "removed" if args.apply else "removable (dry run)"
+    print(f"worktree sweep --done: {removed if args.apply else len(args.done) - kept} {verb}, {kept} kept")
+    return 6 if kept else 0
 
 
 def branch_merged(main, branch, default):
@@ -422,9 +558,13 @@ def _main_cli(argv=None):
     ap.add_argument("--no-fetch", action="store_true", help="do not run git fetch first")
     ap.add_argument("--quiet", action="store_true", help="print only the summary line")
     ap.add_argument("--repo", default=".", help="folder inside the repo (default: current)")
+    ap.add_argument("--done", nargs="+", metavar="PATH_OR_AGENT_ID",
+                    help="remove exactly these worktrees (locked or not) when clean, pushed and idle")
     args = ap.parse_args(argv)
     if args.orphans and not args.apply:
         ap.error("--orphans needs --apply")
+    if args.done and (args.idle is not None or args.orphans or args.include_locked):
+        ap.error("--done does not go with --idle, --orphans or --include-locked")
     if args.budget:
         _deadline = time.monotonic() + args.budget
 
@@ -438,6 +578,8 @@ def _main_cli(argv=None):
     default = default_branch(main_path)
     cwds = busy_dirs()
     now = time.time()
+    if args.done:
+        return run_done(args, trees, main_path, default, cwds, ignored_ok_list())
     todo = [wt for wt in trees[1:] if not wt["bare"]]
     prs = load_prs(main_path) if todo else []
     owner = repo_owner(main_path) if todo else None

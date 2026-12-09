@@ -414,5 +414,101 @@ class SweepTest(unittest.TestCase):
         self.assertIn("2 file(s)", out)
 
 
+    # Locks and --done.
+
+    def lock(self, path, reason):
+        git(self.main, "worktree", "lock", "--reason", reason, path)
+
+    def lock_reason(self, path):
+        trees = worktree_sweep.list_worktrees(self.main)
+        return next(w["locked"] for w in trees if os.path.realpath(w["path"]) == os.path.realpath(path))
+
+    def test_session_lock_keeps_tree_in_general_sweep(self):
+        path, _ = self.worktree("agent-s1", state=None)
+        self.lock(path, f"claude agent s1 (pid {os.getpid()} start 0)")
+        out = self.sweep("--apply")
+        self.assertIn("locked", out)
+        self.assertTrue(os.path.isdir(path))
+
+    def test_done_removes_finished_locked_tree_without_gh(self):
+        path, branch = self.worktree("agent-s2", state=None)
+        self.lock(path, f"claude agent s2 (pid {os.getpid()} start 0)")
+        code, out = self.run_sweep("--apply", "--done", path)
+        self.assertEqual(code, 0, out)
+        self.assertIn("REMOVED", out)
+        self.assertFalse(os.path.exists(path))
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "calls.log")))  # no gh call
+
+    def test_done_by_agent_id(self):
+        path, _ = self.worktree("agent-s3", state=None)
+        code, out = self.run_sweep("--apply", "--done", "s3")
+        self.assertEqual(code, 0, out)
+        self.assertFalse(os.path.exists(path))
+
+    def test_done_dry_run_changes_nothing(self):
+        path, _ = self.worktree("agent-s4", state=None)
+        code, out = self.run_sweep("--done", path)
+        self.assertEqual(code, 0, out)
+        self.assertIn("REMOVE ", out)
+        self.assertTrue(os.path.isdir(path))
+
+    def test_done_keeps_unpushed_and_lock(self):
+        path, _ = self.worktree("agent-s5", state="MERGED", push=False)
+        reason = f"claude agent s5 (pid {os.getpid()} start 0)"
+        self.lock(path, reason)
+        code, out = self.run_sweep("--apply", "--done", path)
+        self.assertEqual(code, 6, out)
+        self.assertIn("not on any remote-tracking ref", out)
+        self.assertTrue(os.path.isdir(path))
+        self.assertEqual(self.lock_reason(path), reason)
+
+    def test_done_keeps_dirty(self):
+        path, _ = self.worktree("agent-s6", state=None)
+        self.touch(path, "scratch.txt")
+        code, out = self.run_sweep("--apply", "--done", path)
+        self.assertEqual(code, 6)
+        self.assertIn("uncommitted or untracked", out)
+        self.assertTrue(os.path.isdir(path))
+
+    def test_done_keeps_busy_or_unknown(self):
+        path, _ = self.worktree("agent-s7", state=None)
+        for cwds in ([os.path.join(path, "sub")], None):
+            with mock.patch.object(worktree_sweep, "busy_dirs", return_value=cwds):
+                code, out = self.run_sweep("--apply", "--done", path)
+            self.assertEqual(code, 6, out)
+            self.assertTrue(os.path.isdir(path))
+
+    def test_done_unknown_name_and_main_refused(self):
+        code, out = self.run_sweep("--apply", "--done", "nope", self.main)
+        self.assertEqual(code, 6)
+        self.assertIn("no linked worktree matches", out)
+        self.assertIn("main worktree", out)
+        self.assertTrue(os.path.isdir(self.main))
+
+    def test_done_rejects_general_flags(self):
+        for extra in (["--idle", "3"], ["--orphans"], ["--include-locked"]):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                worktree_sweep.main_cli(["--repo", self.main, "--apply", "--done", "x", *extra])
+
+    def test_lock_pid_reused_when_start_differs(self):
+        me = os.getpid()
+        with mock.patch.object(worktree_sweep, "process_start", return_value=1_700_000_000.0):
+            self.assertFalse(worktree_sweep.lock_pid_alive(f"claude agent a (pid {me} start 1600000000)"))
+            self.assertFalse(worktree_sweep.lock_pid_alive(f"claude agent a (pid {me} start 1600000000000)"))
+            self.assertTrue(worktree_sweep.lock_pid_alive(f"claude agent a (pid {me} start 1700000000)"))
+            self.assertTrue(worktree_sweep.lock_pid_alive(f"claude agent a (pid {me} start 1700000000500)"))
+            self.assertTrue(worktree_sweep.lock_pid_alive(f"claude agent a (pid {me} start ???)"))
+            self.assertTrue(worktree_sweep.lock_pid_alive(f"claude agent a (pid {me})"))
+        with mock.patch.object(worktree_sweep, "process_start", return_value=None):
+            self.assertTrue(worktree_sweep.lock_pid_alive(f"claude agent a (pid {me} start 1600000000)"))
+        self.assertFalse(worktree_sweep.lock_pid_alive("claude agent a (pid 999999 start 1)"))
+
+    def test_include_locked_removes_reused_pid_lock(self):
+        path, _ = self.worktree("agent-s8", state="CLOSED")
+        self.lock(path, f"claude agent s8 (pid {os.getpid()} start 1000)")
+        self.sweep("--apply", "--include-locked")
+        self.assertFalse(os.path.exists(path))
+
+
 if __name__ == "__main__":
     unittest.main()
