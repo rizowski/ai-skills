@@ -356,5 +356,63 @@ class SweepTest(unittest.TestCase):
         self.assertIn("dry run", out)
 
 
+    # Helpers for the safety tests.
+
+    def age(self, root, days):
+        """Set the mtime of every file, link and folder under root to DAYS days ago (links not followed)."""
+        old = time.time() - days * 86400
+        for dirpath, dirnames, filenames in os.walk(root):
+            for n in filenames + dirnames:
+                os.utime(os.path.join(dirpath, n), (old, old), follow_symlinks=False)
+            os.utime(dirpath, (old, old))
+
+    def run_sweep(self, *args):
+        """(exit code, stdout) without asserting the code."""
+        self.set_prs()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = worktree_sweep.main_cli(["--repo", self.main, "--no-fetch", *args])
+        return code, out.getvalue()
+
+    # Orphans.
+
+    def test_orphan_parent_of_registered_tree_kept(self):
+        base = os.path.join(self.main, ".claude", "worktrees")
+        nested = os.path.join(base, "feat", "x")
+        git(self.main, "worktree", "add", "-q", "-b", "feat-x", nested)
+        self.commit(nested, "work.txt")
+        stale = os.path.join(base, "feat", "old")
+        self.touch(stale, "a.txt")
+        self.age(stale, 3)
+        out = self.sweep("--apply", "--orphans")
+        self.assertTrue(os.path.isfile(os.path.join(nested, "work.txt")), out)
+        self.assertNotIn(os.path.join(base, "feat") + ":", out)
+        self.assertFalse(os.path.exists(stale), out)
+
+    def test_orphan_symlink_never_followed(self):
+        precious = os.path.join(self.tmp, "precious")
+        self.touch(precious, "keep.txt")
+        base = os.path.join(self.main, ".claude", "worktrees")
+        os.makedirs(base)
+        os.symlink(precious, os.path.join(base, "link"))
+        orphan = os.path.join(base, "agent-old")
+        self.touch(orphan, "a.txt")
+        os.symlink(precious, os.path.join(orphan, "inner-link"))
+        self.age(orphan, 3)
+        out = self.sweep("--apply", "--orphans")
+        self.assertTrue(os.path.isfile(os.path.join(precious, "keep.txt")))
+        self.assertNotIn("link: removed", out)
+        self.assertFalse(os.path.lexists(orphan), out)
+        self.assertIn("orphan folders 1 (1 removed)", out)
+
+    def test_recent_orphan_kept_and_described(self):
+        orphan = os.path.join(self.main, ".claude", "worktrees", "agent-new")
+        self.touch(orphan, "a.txt", "sub/b.txt")
+        out = self.sweep("--apply", "--orphans")
+        self.assertTrue(os.path.isdir(orphan))
+        self.assertIn("modified in the last 24 hours", out)
+        self.assertIn("2 file(s)", out)
+
+
 if __name__ == "__main__":
     unittest.main()

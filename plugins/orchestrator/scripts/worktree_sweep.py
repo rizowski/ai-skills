@@ -32,8 +32,11 @@ deleted only when it is merged or its PR merged, and `git worktree remove` runs
 without --force.
 
 Folders under .claude/worktrees that git no longer lists are reported as
-orphans. They are removed only with --apply --orphans, and only when no process
-is inside them.
+orphans, with their file count and size. A folder that contains or is inside a
+registered worktree is never an orphan (its other children are judged instead).
+A symlink is never followed, removed or counted as removed. An orphan is
+removed only with --apply --orphans, only when no process is inside it, and
+only when no file in it was modified in the last 24 hours.
 
 Exit codes: 0 done (also for a dry run), 1 not inside a git repo, 2 bad usage,
 5 the --budget ran out.
@@ -58,6 +61,7 @@ PR_LIMIT = 300
 JUNK_DEFAULT = ["node_modules", ".pnpm-store", "dist", "build", "out", "coverage", ".turbo",
                 ".moon/cache", ".next", ".astro", "__pycache__", ".pytest_cache", "*.log", ".DS_Store"]
 NEVER_JUNK = [".env*", "*.db", "*.sqlite*"]
+ORPHAN_FRESH = 86400  # an orphan with a file modified this recently stays
 
 
 class BudgetExceeded(Exception):
@@ -331,18 +335,66 @@ def remove(main, wt, delete_branch, default):
     return None
 
 
+def _inside(path, root):
+    return path == root or path.startswith(root + os.sep)
+
+
 def orphans(main, listed):
-    """Folders under .claude/worktrees that git does not list."""
-    base = os.path.join(main, ".claude", "worktrees")
-    if not os.path.isdir(base):
+    """Folders under .claude/worktrees that git does not list, as (path, note) pairs.
+
+    A folder that contains a registered worktree deeper down is not an orphan: its
+    children are judged instead. A folder inside a registered worktree is not one either.
+    A symlink is never an orphan and is never followed (note "symlink")."""
+    base = os.path.join(real(main), ".claude", "worktrees")
+    if os.path.islink(base) or not os.path.isdir(base):
         return []
-    known = {real(w["path"]) for w in listed}
+    main_real = real(main)
+    known = [real(w["path"]) for w in listed if real(w["path"]) != main_real]
     found = []
-    for name in sorted(os.listdir(base)):
-        full = os.path.join(base, name)
-        if os.path.isdir(full) and real(full) not in known:
-            found.append(full)
+
+    def scan(folder):
+        for name in sorted(os.listdir(folder)):
+            full = os.path.join(folder, name)
+            if os.path.islink(full):
+                if os.path.isdir(full):
+                    found.append((full, "symlink"))
+                continue
+            if not os.path.isdir(full):
+                continue
+            if any(_inside(full, k) for k in known):
+                continue
+            if any(_inside(k, full) for k in known):
+                scan(full)
+                continue
+            found.append((full, None))
+
+    scan(base)
     return found
+
+
+def folder_facts(path):
+    """(file count, total bytes, newest file mtime or None). Symlinks count as files, never followed."""
+    count, size, newest = 0, 0, None
+    for dirpath, dirnames, filenames in os.walk(path, followlinks=False):
+        if _deadline is not None and _deadline - time.monotonic() <= 0:
+            raise BudgetExceeded
+        links = [d for d in dirnames if os.path.islink(os.path.join(dirpath, d))]
+        for name in filenames + links:
+            try:
+                st = os.lstat(os.path.join(dirpath, name))
+            except OSError:
+                continue
+            count += 1
+            size += st.st_size
+            newest = st.st_mtime if newest is None else max(newest, st.st_mtime)
+    return count, size, newest
+
+
+def human_size(n):
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
 
 
 def main_cli(argv=None):
@@ -412,27 +464,40 @@ def _main_cli(argv=None):
             kept += 1
             lines.append(f"KEEP    {wt['path']} [{name}]: {reason}")
 
-    orph = orphans(main_path, trees)
+    # List again: this run may have removed trees, and another session may have added one.
+    fresh = list_worktrees(main_path)
+    orph = orphans(main_path, fresh) if fresh else []
     orphans_removed = 0
-    for path in orph:
+    orph_count = sum(1 for _, note in orph if note != "symlink")
+    for path, note in orph:
+        if note == "symlink":
+            lines.append(f"ORPHAN  {path}: symlink, never followed or removed")
+            continue
+        count, size, newest = folder_facts(path)
+        held = f"{count} file(s), {human_size(size)}"
         if is_busy(path, cwds) is not False:
-            lines.append(f"ORPHAN  {path}: kept (a process is inside, or the check could not run)")
+            lines.append(f"ORPHAN  {path} ({held}): kept (a process is inside, or the check could not run)")
+        elif newest is not None and now - newest < ORPHAN_FRESH:
+            lines.append(f"ORPHAN  {path} ({held}): kept (a file was modified in the last 24 hours)")
         elif args.apply and args.orphans:
             shutil.rmtree(path, ignore_errors=True)
-            orphans_removed += 1
-            lines.append(f"ORPHAN  {path}: removed")
+            if os.path.lexists(path):
+                lines.append(f"ORPHAN  {path} ({held}): removal failed (kept in part)")
+            else:
+                orphans_removed += 1
+                lines.append(f"ORPHAN  {path} ({held}): removed")
         else:
-            lines.append(f"ORPHAN  {path}: not listed by git (remove with --apply --orphans)")
+            lines.append(f"ORPHAN  {path} ({held}): not listed by git (remove with --apply --orphans)")
 
     if args.apply:
         git(main_path, "worktree", "prune")
 
     if args.apply:
         summary = (f"worktree sweep: removed {removed}, kept {kept + errors}, "
-                   f"orphan folders {len(orph)} ({orphans_removed} removed)")
+                   f"orphan folders {orph_count} ({orphans_removed} removed)")
     else:
         summary = (f"worktree sweep (dry run): {removable} removable, {kept} kept, "
-                   f"{len(orph)} orphan folder(s). Run worktree_sweep.py --apply to remove")
+                   f"{orph_count} orphan folder(s). Run worktree_sweep.py --apply to remove")
     if not args.quiet:
         for line in lines:
             print(line)
