@@ -133,13 +133,29 @@ test('counts of agents that the list no longer has are dropped', async () => {
   trackAgents([], NOW)
   countToolCall('ghost')
   countToolCall('live')
+  buildRows([mk('ghost'), mk('live')], NOW, 60)
+  expect(trackedAgents()).toEqual({ counts: 2, ended: 0 })
   buildRows([mk('live')], NOW, 60)
   expect(trackedAgents()).toEqual({ counts: 1, ended: 0 })
 })
 
+test('a count for an agent the list does not have yet is kept', async () => {
+  const mk = (id: string) => ({ id, status: 'running', type: 'x', model: 'claude-sonnet-5-5', startTime: NOW }) as never
+  trackAgents([], NOW)
+  const before = trackedAgents().counts
+  countToolCall('fresh')
+  trackAgents([mk('other')], NOW)
+  expect(trackedAgents().counts).toBe(before + 1)
+  buildRows([mk('other'), mk('fresh')], NOW, 60)
+  expect(trackedAgents().counts).toBe(before + 1)
+  trackAgents([mk('other')], NOW)
+  expect(trackedAgents().counts).toBe(before)
+})
+
 test('tool calls prune the maps while the pane is not drawn', { options: { workerPane: true } }, async ($, on) => {
   on('tool.call', () => ({ result: {} }))
-  trackAgents([], NOW)
+  const gone = { id: 'gone', status: 'running', type: 'x', model: 'claude-sonnet-5-5', startTime: NOW } as never
+  trackAgents([gone], NOW)
   const clock = await start($, on, [])
   await $.tool.call({ tool: 'Bash', command: 'ls', agentId: 'gone' })
   await clock.settle()

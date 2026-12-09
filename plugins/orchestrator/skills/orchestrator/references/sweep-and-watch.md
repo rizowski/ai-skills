@@ -12,7 +12,7 @@ The default is a dry run. It prints one line per worktree: `REMOVE` with the rea
 
 ### After a worker report: `--done`
 
-Run `python3 -I "<scripts>/worktree_sweep.py" --apply --done <worktree path>` after each worker report, instead of removing the worktree by hand. Claude Code locks an agent worktree with a reason that names the pid of the session, so the lock outlives the agent and the general sweep keeps the tree. `--done` handles exactly the named worktrees and nothing else (no other worktree, no orphans). A tree named twice counts once. A name is a path, a folder name (`<id>` or `agent-<id>`), or the agent id that follows `agent ` in the lock reason, and it must match exactly one linked worktree.
+Run `python3 -I "<scripts>/worktree_sweep.py" --apply --done <worktree path>` after each worker report, instead of removing the worktree by hand. Claude Code locks an agent worktree with a reason that names the pid of the session, so the lock outlives the agent and the general sweep keeps the tree. `--done` handles exactly the named worktrees and nothing else (no other worktree, no orphans). `--done` trusts the caller: it ignores a lock that starts with `claude agent` without checking whether that agent still runs, so use it only for an agent whose completion notice has arrived. A tree named twice counts once. A name is a path, a folder name (`<id>` or `agent-<id>`), or the agent id that follows `agent ` in the lock reason, and it must match exactly one linked worktree.
 
 A named worktree is removed, and unlocked first if it is locked, only when all of these hold:
 

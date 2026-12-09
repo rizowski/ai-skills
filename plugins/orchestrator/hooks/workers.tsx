@@ -15,6 +15,9 @@ const counts = new Map<string, number>()
 /** When this module first saw an agent finished. */
 const endedAt = new Map<string, number>()
 
+/** Ids that an earlier agent list held, so a count for an id not listed yet is kept. */
+const seen = new Set<string>()
+
 export const isActive = (a: Pick<AgentInfo, 'status'>) => ACTIVE.has(a.status)
 
 /** `1h05m`, `4m12s` or `38s`. */
@@ -46,7 +49,8 @@ export type WorkerRow = {
 /**
  * Records when each agent was first seen finished (its start time for one that was
  * already finished before it made a counted call), and forgets the counts and end
- * times of agents that finished over an hour ago or that the list no longer has.
+ * times of agents that finished over an hour ago or that an earlier list had and the list
+ * no longer has (an id not listed yet keeps its count).
  * buildRows runs it, and the tool-call hook runs it when a new agent is counted, so the
  * maps stay small while the pane is not drawn.
  */
@@ -54,16 +58,20 @@ export const trackAgents = (agents: readonly AgentInfo[], now: number) => {
   const present = new Set<string>()
   for (const a of agents) {
     present.add(a.id)
+    seen.add(a.id)
     if (isActive(a)) endedAt.delete(a.id)
     else if (!endedAt.has(a.id)) endedAt.set(a.id, counts.has(a.id) ? now : a.startTime)
   }
+  // An id the list has not shown yet may be a new agent: only one seen before and now gone is pruned.
+  const isGone = (id: string) => seen.has(id) && !present.has(id)
   for (const [id, ended] of endedAt) {
-    if (now - ended > KEEP_MS || !present.has(id)) {
+    if (now - ended > KEEP_MS || isGone(id)) {
       endedAt.delete(id)
       counts.delete(id)
     }
   }
-  for (const id of counts.keys()) if (!present.has(id)) counts.delete(id)
+  for (const id of counts.keys()) if (isGone(id)) counts.delete(id)
+  for (const id of seen) if (!present.has(id)) seen.delete(id)
 }
 
 /**

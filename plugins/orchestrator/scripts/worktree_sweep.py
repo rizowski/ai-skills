@@ -61,6 +61,8 @@ case, once), and no process has its working directory inside.
 Claude Code locks an agent worktree with the pid of the session (reason `claude agent
 <name> (pid <n> start <ctime in UTC>)`), so that lock outlives the agent; --done ignores
 a lock whose reason starts with `claude agent` and keeps a tree with any other lock.
+It does not check that the agent has stopped: use --done only for an agent whose
+completion notice has arrived.
 --done does not go with --idle, --orphans or --include-locked.
 
 Exit codes: 0 done (also for a dry run), 1 not inside a git repo, 2 bad usage,
@@ -723,7 +725,7 @@ def _main_cli(argv=None):
     ap.add_argument("--quiet", action="store_true", help="print only the summary line")
     ap.add_argument("--repo", default=".", help="folder inside the repo (default: current)")
     ap.add_argument("--done", nargs="+", metavar="PATH_OR_AGENT_ID",
-                    help="remove exactly these worktrees (locked or not) when clean, pushed and idle")
+                    help="remove exactly these worktrees (locked or not) when clean, pushed and idle; only for agents whose completion notice arrived")
     args = ap.parse_args(argv)
     if args.orphans and not args.apply:
         ap.error("--orphans needs --apply")

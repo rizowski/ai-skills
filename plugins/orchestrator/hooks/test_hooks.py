@@ -491,10 +491,15 @@ class ReportCheck(Base):
         for text in ("I ran lint (exit 0); /code-review is left for the orchestrator.",
                      "Fixed the 3 problems the code review found.",
                      "Addressed every finding that /code-review reported on the PR.",
-                     "The orchestrator's code review found two bugs; both are fixed."):
+                     "The orchestrator's code review found two bugs; both are fixed.",
+                     "The orchestrator's /code-review found no blockers.",
+                     "Your /code-review found nothing to fix.",
+                     "The orchestrator /code-review came back clean."):
             self.assertIsNone(self.worker(self.GOOD + "\n" + text), text)
         for claim in ("I ran /code-review.", "/code-review passed with no findings.",
-                      "I ran lint, tests and /code-review."):
+                      "I ran lint, tests and /code-review.",
+                      "I ran pytest on test_a.py and /code-review.", "I ran lint v1.2 then /code-review.",
+                      "I ran tests (exit 0). Then I ran /code-review."):
             self.assertEqual(self.worker(self.GOOD + "\n" + claim)["decision"], "block", claim)
 
     def test_parent_transcript_is_never_read(self):

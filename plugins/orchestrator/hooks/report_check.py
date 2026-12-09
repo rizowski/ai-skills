@@ -43,7 +43,11 @@ CHECK_LINE = re.compile(r"(test|check|lint|type|build|unittest|pytest|format|fmt
 REVIEW_NAME = r"/?code[- ]review"
 # Between the verb and the review name no negation and no clause end may stand ("I ran tests and
 # did not run /code-review", "I ran lint (exit 0); /code-review is left for the orchestrator").
-NO_NEG = r"(?:(?!\b(?:not|never|without|skipped)\b|n't)[^\n;.!?])*?"
+# A clause ends at ; ! ? or a dot followed by whitespace or the end, so "test_a.py" and "v1.2" go on.
+NO_NEG = r"(?:(?!\b(?:not|never|without|skipped)\b|n't|\.(?:\s|$))[^\n;!?])*?"
+# "the orchestrator's /code-review found no blockers" reports the orchestrator's review, not a run of one's own.
+# The slash is optional in REVIEW_NAME, so each owner is excluded with and without it.
+NOT_OWNED = "".join(r"(?<!%s)(?<!%s/)" % (o, o) for o in ("orchestrator's ", "orchestrator\u2019s ", "orchestrator ", "your "))
 # A claim fails whatever follows it ("I ran /code-review and it found no issues").
 REVIEW_CLAIMS = [
     re.compile(r"\b(?:I|we)\s+(?:(?:have|had|already|just)\s+)*(?:ran|run|completed|finished|performed)\b"
@@ -51,7 +55,7 @@ REVIEW_CLAIMS = [
     re.compile(r"^\W*(?:ran|completed|finished|performed)\s+(?:the\s+)?" + REVIEW_NAME, re.IGNORECASE),
     re.compile(REVIEW_NAME + r"\s*(?:[:=-]|\bis\b|\bwas\b)\s*(?:done|passed|complete[d]?|clean)\b", re.IGNORECASE),
     # A clean verdict only: "the code review found two bugs" reports findings, not a run of one's own.
-    re.compile(REVIEW_NAME + r"\s+(?:(?:found|reported|came back|returned)\s+(?:nothing|no\b|clean)|passed)",
+    re.compile(NOT_OWNED + REVIEW_NAME + r"\s+(?:(?:found|reported|came back|returned)\s+(?:nothing|no\b|clean)|passed)",
                re.IGNORECASE),
 ]
 WORKTREE = ".claude/worktrees"
