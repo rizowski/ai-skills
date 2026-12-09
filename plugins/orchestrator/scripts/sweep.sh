@@ -47,6 +47,24 @@ command -v gh >/dev/null 2>&1 && HAVE_GH=1
 
 echo "SWEEP $(basename "$MAIN")  $(date '+%Y-%m-%d %H:%M')"
 
+# Opt-in marker for the orchestrator hooks (hooks/*.py). They act only in a session that has
+# this file. The id is CLAUDE_CODE_SESSION_ID, or else the newest transcript of this project.
+# Markers older than 7 days are pruned. Fail soft.
+STATE_DIR="${ORCHESTRATOR_STATE_DIR:-$HOME/.claude/orchestrator-state}"
+SID="${CLAUDE_CODE_SESSION_ID:-}"
+if [ -z "$SID" ]; then
+  TDIR="$HOME/.claude/projects/$(printf '%s' "$MAIN" | sed 's/[^A-Za-z0-9]/-/g')"
+  NEWEST=$(ls -t "$TDIR"/*.jsonl 2>/dev/null | head -1)
+  [ -n "$NEWEST" ] && SID=$(basename "$NEWEST" .jsonl)
+fi
+SID=$(printf '%s' "$SID" | tr -cd 'A-Za-z0-9_-')
+if [ -n "$SID" ] && mkdir -p "$STATE_DIR/sessions" 2>/dev/null && touch "$STATE_DIR/sessions/$SID" 2>/dev/null; then
+  find "$STATE_DIR/sessions" -type f -mtime +7 -delete 2>/dev/null
+  echo "orchestrator hooks: on for session $SID"
+else
+  echo "orchestrator hooks: off (no session id found)"
+fi
+
 # Remote and default branch.
 FETCH_NOTE=""
 if [ "$FETCH" = 1 ]; then
