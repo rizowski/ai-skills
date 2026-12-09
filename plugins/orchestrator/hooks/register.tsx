@@ -4,6 +4,7 @@ import type { AgentStatus, EngineInterface, Register, Timer } from 'claude-code'
 import type { Loaded, OrchView } from '../types'
 import { CONFIG_FILE, DEFAULT_SOURCES, parseConfig } from './config'
 import type { Source } from './config'
+import { isAbortError } from './cache'
 import { GITHUB_LABEL, loadGithub } from './github'
 import type { GithubCache } from './github'
 import { isRecord } from './json'
@@ -29,6 +30,8 @@ const PANE = 'orchestrator-tasks'
 const COMMAND = 'orchestrator-tasks'
 const TITLE = 'Orchestrator tasks'
 const REFRESH_MS = 2 * 60 * 1000
+/** What the pane says when its own drawing failed. */
+const DRAW_ERROR = 'The task list could not be drawn. It will try again at the next refresh.'
 /** Every MCP tool: a hook below keeps the calls to a configured tracker's server. */
 const MCP_TOOL = /^mcp__/
 /** The tools that write a file: a write to the checklist file refreshes the pane. */
@@ -177,13 +180,19 @@ const loadFirst = async ($: EngineInterface, sources: Source[], project: Project
  * when a source read, or `error` with one line for the pane when none did or
  * the config file has a mistake. Records the failures (see recordFailures).
  */
-const readTasks = async ($: EngineInterface, now: number): Promise<{ loaded?: Loaded; error: string | null }> => {
+const readTasks = async (
+  $: EngineInterface,
+  now: number,
+): Promise<{ loaded?: Loaded; error: string | null; isAborted?: boolean }> => {
   try {
     const { sources, remote, root } = await readProject($)
     lastSources = { sources, root }
     const { loaded, failures } = await loadFirst($, sources, { remote, root }, now)
     if (!loaded || failures.some(f => f.shape !== null)) await recordFailures($, now, failures)
     if (loaded) return { loaded, error: null }
+
+    // Every source was cut short by the engine: GitHub said nothing, so this is no failure to show.
+    if (failures.length > 0 && failures.every(f => isAbortError(f.error))) return { error: null, isAborted: true }
 
     return { error: `Could not read tasks (${failures.map(f => `${f.source}: ${f.error}`).join('; ')}). Retrying in 2 min.` }
   } catch (err) {
@@ -193,19 +202,25 @@ const readTasks = async ($: EngineInterface, now: number): Promise<{ loaded?: Lo
 
 /**
  * Reads the tasks once and writes the pane's view. Never throws: when no
- * source reads, it keeps the last good list and sets `error`.
+ * source reads, it keeps the last good list and sets `error`. Resolves true
+ * when the engine cut the read short (the `$` it ran on lost its dispatch):
+ * the view is left as it was, and the caller may read again on a live `$`.
  */
-const refreshOnce = async ($: EngineInterface) => {
+const refreshOnce = async ($: EngineInterface): Promise<boolean> => {
   try {
     const now = await $.clock.now()
-    const { loaded, error } = await readTasks($, now)
+    const { loaded, error, isAborted } = await readTasks($, now)
+    if (isAborted) return true
     await update($, view, prev => (loaded ? { loaded, refreshedAt: now, error: null } : { ...(prev ?? EMPTY), error }))
   } catch {
     // The view could not be written either; the next tick tries again.
   }
+
+  return false
 }
 
-let running: Promise<void> | undefined
+/** The read in progress; it resolves true when its last read was cut short. */
+let running: Promise<boolean> | undefined
 let isStale = false
 /** Set by a refresh that follows a write: the shared GitHub read may be reused only if it is under 30 seconds old. */
 let isForced = false
@@ -219,26 +234,48 @@ const pruneWorkers = async ($: EngineInterface) => trackAgents(await $.agent.lis
  * Refreshes the pane. One read runs at a time: a call during a read asks for
  * one more read after it, so a burst of task writes costs two reads, and the
  * last read always starts after the last write. Never throws.
+ *
+ * A read runs on the `$` of the call that started it, and the engine cuts a
+ * `$` call short when its dispatch ends. A caller that joins a read cut short
+ * therefore reads again on its own `$`, once, so it never ends with a doomed
+ * answer.
  */
-const refresh = ($: EngineInterface, isAfterWrite = false): Promise<void> => {
+const refresh = async ($: EngineInterface, isAfterWrite = false, canRetry = true): Promise<void> => {
   if (isAfterWrite) isForced = true
   if (running) {
     isStale = true
+    const isAborted = await running
+    if (isAborted && canRetry) await refresh($, isAfterWrite, false)
 
-    return running
+    return
   }
-  running = (async () => {
+  const own = (async () => {
+    let isAborted = false
     do {
       isStale = false
       isReadForced = isForced
       isForced = false
-      await refreshOnce($)
-    } while (isStale)
+      isAborted = await refreshOnce($)
+    } while (isStale && !isAborted)
+
+    return isAborted
   })().finally(() => {
     running = undefined
   })
+  running = own
+  await own
+}
 
-  return running
+/**
+ * Starts a refresh that a hook must not hold up (a tool call's result, say).
+ * It runs from a timer, so no read is in flight when the hook's dispatch ends.
+ */
+const refreshLater = ($: EngineInterface, isAfterWrite: boolean) => {
+  try {
+    $.clock.after(0, () => void refresh($, isAfterWrite))
+  } catch {
+    // Without a timer the next tick refreshes.
+  }
 }
 
 let tick: Timer | undefined
@@ -262,7 +299,8 @@ export const register: Register = (on, options) => {
       tick = undefined
     }
     void $.ui.open({ id: PANE, title: TITLE }).catch(() => undefined)
-    void refresh($)
+    // Awaited: a read left running when this hook returns is cut short with the dispatch.
+    await refresh($)
     if (isWorkerPane) {
       try {
         await $.command.register({ name: WORKERS_COMMAND, description: "Show this session's subagents in a pane" })
@@ -287,7 +325,7 @@ export const register: Register = (on, options) => {
 
   on('tool.call', { tool: MCP_TOOL }, async ($, e, next) => {
     const result = await next(e)
-    if (isTrackerWrite(e.tool)) void refresh($, true)
+    if (isTrackerWrite(e.tool)) refreshLater($, true)
 
     return result
   }).catch(($, e, next) => next(e))
@@ -295,14 +333,14 @@ export const register: Register = (on, options) => {
   on('tool.call', { tool: FILE_WRITE_TOOLS }, async ($, e, next) => {
     const result = await next(e)
     const path = 'file_path' in e ? e.file_path : 'notebook_path' in e ? e.notebook_path : undefined
-    if (typeof path === 'string' && isChecklist(path)) void refresh($, true)
+    if (typeof path === 'string' && isChecklist(path)) refreshLater($, true)
 
     return result
   }).catch(($, e, next) => next(e))
 
   on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
     const result = await next(e)
-    if (typeof e.command === 'string' && GH_WRITE.test(e.command)) void refresh($, true)
+    if (typeof e.command === 'string' && GH_WRITE.test(e.command)) refreshLater($, true)
     if (isPrStatus) void refreshAfterCommand($, e.command, e.agentId).catch(() => undefined)
 
     return result
@@ -384,7 +422,6 @@ export const register: Register = (on, options) => {
       <Box flexDirection="column">
         <Text dimColor>{truncate(header, width)}</Text>
         {error !== null && <Text color="warning">{error}</Text>}
-        <Box flexDirection="column" overflowY="scroll">
         {loaded && groups.length === 0 && <Text dimColor>{truncate(loaded.emptyText, width)}</Text>}
         {groups.map(group => (
           <Box flexDirection="column">
@@ -419,7 +456,16 @@ export const register: Register = (on, options) => {
             ))}
           </Box>
         )}
-        </Box>
+      </Box>
+    )
+  }).catch(($, e) => {
+    // A throw or a refused tree would leave the pane blank; this always draws a header and the reason.
+    const { Box, Text } = $.ui.resolve(e)
+
+    return (
+      <Box flexDirection="column">
+        <Text dimColor>{TITLE}</Text>
+        <Text color="warning">{DRAW_ERROR}</Text>
       </Box>
     )
   })

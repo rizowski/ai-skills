@@ -59,6 +59,12 @@ export type Fetch = (
   seen: number[] | undefined,
 ) => Promise<{ loaded: Loaded; relevant: number[]; seen: number[]; isFull: boolean }>
 
+/**
+ * Whether an error says the engine cut the call short (its dispatch ended). That is
+ * not an answer from GitHub, so it never counts as a failed read.
+ */
+export const isAbortError = (message: string) => /\baborted\b/i.test(message)
+
 export const isRateLimitError = (message: string) => /rate limit|unknown owner type|\b50[23]\b/i.test(message)
 
 const readEntry = async (run: Run, file: string): Promise<Entry> => {
@@ -169,7 +175,7 @@ export const readCached = async (cache: Cached, fetch: Fetch): Promise<Loaded> =
       } catch (err) {
         // A listed Project may be closed or deleted. Try a full scan once before the read counts as failed.
         const message = err instanceof Error ? err.message : ''
-        if (!isPartial || isRateLimitError(message)) throw err
+        if (!isPartial || isRateLimitError(message) || isAbortError(message)) throw err
         result = await fetch(undefined, undefined)
       }
       const scannedAt = result.isFull ? now : entry.scannedAt
@@ -178,6 +184,8 @@ export const readCached = async (cache: Cached, fetch: Fetch): Promise<Loaded> =
       return result.loaded
     } catch (err) {
       const message = err instanceof Error && err.message ? err.message : 'the call failed'
+      // A cut call says nothing about GitHub: no failure count and no back-off for the other sessions.
+      if (isAbortError(message)) throw err
       const failures = (entry.failures ?? 0) + 1
       const delay = isRateLimitError(message)
         ? Math.max(RATE_LIMIT_BACKOFF_MS, (limit?.remaining === 0 ? limit.resetAt - now : 0))
