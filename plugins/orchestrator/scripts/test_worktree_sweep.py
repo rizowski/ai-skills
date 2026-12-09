@@ -230,7 +230,8 @@ class SweepTest(unittest.TestCase):
     def test_pr_with_matching_head_commit_wins(self):
         path, branch = self.worktree("agent-f2")
         head = head_of(path)
-        self.prs[branch] = [{"number": 9, "state": "OPEN", "headRefOid": "1" * 40},
+        # PR 9 is an older PR of the same name whose head (the base commit) does not contain HEAD.
+        self.prs[branch] = [{"number": 9, "state": "OPEN", "headRefOid": head_of(self.main)},
                             {"number": 3, "state": "MERGED", "headRefOid": head}]
         out = self.sweep("--apply")
         self.assertIn("PR #3 merged", out)
@@ -536,6 +537,66 @@ class SweepTest(unittest.TestCase):
         code, out = self.run_sweep("--apply", "--done", path)
         self.assertEqual(code, 0, out)
         self.assertNotIn(branch, self.branches())
+
+
+    # PR match.
+
+    def test_follow_up_commit_after_merge_kept(self):
+        path, branch = self.worktree("agent-p1", state="MERGED")
+        self.commit(path, "follow-up.txt")
+        git(path, "push", "-q", "origin", branch)
+        out = self.sweep("--apply")
+        self.assertTrue(os.path.isdir(path), out)
+        self.assertIn("no PR for the local HEAD", out)
+        self.assertIn(branch, self.branches())
+
+    def test_reused_branch_name_fresh_from_main_kept(self):
+        old, branch = self.worktree("agent-p2", state="MERGED")
+        git(self.main, "worktree", "remove", old)
+        git(self.main, "branch", "-D", branch)
+        self.commit(self.main, "later.txt")
+        git(self.main, "push", "-q", "origin", "main")
+        path = os.path.join(self.main, ".claude", "worktrees", "agent-p2b")
+        git(self.main, "worktree", "add", "-q", "-b", branch, path)
+        git(path, "push", "-q", "-f", "origin", branch)
+        out = self.sweep("--apply")
+        self.assertTrue(os.path.isdir(path), out)
+        self.assertIn(branch, self.branches())
+
+    def test_linked_tree_on_default_branch_never_judged(self):
+        git(self.main, "checkout", "-q", "--detach")
+        path = os.path.join(self.main, ".claude", "worktrees", "on-main")
+        git(self.main, "worktree", "add", "-q", path, "main")
+        self.prs["main"] = [{"number": 5, "state": "MERGED", "headRefOid": head_of(path)}]
+        out = self.sweep("--apply")
+        self.assertTrue(os.path.isdir(path), out)
+        self.assertIn("default branch", out)
+        self.assertIn("main", self.branches())
+
+    def test_pr_head_descendant_applies_after_fetching_pull_ref(self):
+        path, branch = self.worktree("agent-p4", state=None)
+        clone = os.path.join(self.tmp, "clone")
+        subprocess.run(["git", "clone", "-q", "-b", branch, os.path.join(self.tmp, "remote.git"), clone], check=True)
+        git(clone, "config", "user.email", "t@example.com")
+        git(clone, "config", "user.name", "T")
+        self.commit(clone, "review-fix.txt")
+        git(clone, "push", "-q", "origin", "HEAD:refs/pull/7/head")
+        later = head_of(clone)
+        self.prs[branch] = [{"number": 7, "state": "MERGED", "headRefOid": later}]
+        self.set_prs()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = worktree_sweep.main_cli(["--repo", self.main, "--apply"])
+        self.assertEqual(code, 0)
+        self.assertIn("PR #7 merged", out.getvalue())
+        self.assertFalse(os.path.exists(path))
+
+    def test_unverifiable_pr_head_keeps(self):
+        path, branch = self.worktree("agent-p5", state=None)
+        self.prs[branch] = [{"number": 8, "state": "MERGED", "headRefOid": "ab" * 20}]
+        out = self.sweep("--apply")  # --no-fetch: the pull ref is not fetched
+        self.assertTrue(os.path.isdir(path), out)
+        self.assertIn("PR state unknown", out)
 
 
 if __name__ == "__main__":

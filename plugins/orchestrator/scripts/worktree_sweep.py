@@ -9,7 +9,11 @@ Run it inside any folder of a repo. It needs git and gh. The default is a dry
 run: it prints what it would remove and why every other worktree stays.
 
 A worktree is removed only when ALL of these hold:
-  - the PR of its branch is merged or closed (asked from gh),
+  - it is not the main worktree and its branch is not the default branch,
+  - a PR of its branch covers its HEAD (the PR head commit is HEAD, or HEAD is an
+    ancestor of it; the PR head is fetched from `pull/<n>/head` when the commit is
+    missing, except with --no-fetch) and that PR is merged or closed (asked from gh).
+    No other PR of the same branch name counts. When a PR cannot be checked, it stays,
   - the tree has no uncommitted or untracked files, and no ignored file that is not
     on the junk list (node_modules, .pnpm-store, dist, build, out, coverage, .turbo,
     .moon/cache, .next, .astro, __pycache__, .pytest_cache, *.log, .DS_Store). Change the
@@ -26,7 +30,7 @@ With --idle DAYS, a clean and fully pushed worktree that nobody touched for
 DAYS days is removed too (its branch stays).
 
 GitHub is asked once per run: one `gh pr list --state all --limit 300`, matched here by
-head branch, the repo owner and the head commit. Every gh and lsof call has a 20 s limit;
+head branch, the repo owner and the head commit as above. Every gh and lsof call has a 20 s limit;
 when one runs out, every worktree stays. --budget SECONDS stops the whole run after that
 long (exit 5, nothing removed after that point).
 
@@ -173,20 +177,60 @@ def load_prs(main):
     return prs if isinstance(prs, list) else False
 
 
-def pr_info(prs, owner, branch, head):
-    """The PR of a branch from the loaded list: a dict, None when there is none, False when unknown.
+def has_commit(cwd, oid):
+    return git(cwd, "cat-file", "-e", f"{oid}^{{commit}}")[0] == 0
+
+
+def pr_applies(cwd, pr, head, can_fetch):
+    """True when the PR covers the local HEAD: its head commit is HEAD, or HEAD is an
+    ancestor of it. False when it does not. None when it cannot be checked."""
+    oid = pr.get("headRefOid")
+    if not oid or not head:
+        return None
+    if oid == head:
+        return True
+    if not has_commit(cwd, oid):
+        if not can_fetch:
+            return None
+        git(cwd, "fetch", "--quiet", "origin", f"pull/{pr.get('number')}/head")
+        if not has_commit(cwd, oid):
+            return None
+    code, _ = git(cwd, "merge-base", "--is-ancestor", head, oid)
+    return {0: True, 1: False}.get(code)
+
+
+def pr_info(prs, owner, branch, head, cwd=None, can_fetch=False):
+    """The PR that covers the local HEAD of a branch. Return (pr, note): pr is a dict, None
+    when no PR covers HEAD, or False when unknown; note says why when pr is not a dict.
 
     Only a PR whose head repo has the base repo's owner counts (a fork's branch of the same
-    name is another branch). The PR whose head commit is the local head wins; else the newest.
-    A full list that shows no PR is not proof, so that case is unknown too."""
+    name is another branch). A PR covers HEAD only when its head commit is HEAD or HEAD is
+    an ancestor of it (fetching `pull/<n>/head` when the commit is missing and fetches are
+    allowed). There is no fallback to another PR of the same name: a follow-up commit after
+    a merge, or a branch name reused from the default branch, is not covered. When any PR
+    of the branch cannot be checked, the state is unknown. A full list that shows no PR is
+    not proof, so that case is unknown too."""
+    unknown = "PR state unknown (gh failed, timed out, or too many PRs)"
     if prs is False or owner is None:
-        return False
+        return False, unknown
     mine = [p for p in prs if p.get("headRefName") == branch
             and str((p.get("headRepositoryOwner") or {}).get("login", "")).lower() == owner]
+    covering = []
+    for p in mine:
+        applies = pr_applies(cwd, p, head, can_fetch) if cwd else (p.get("headRefOid") == head or None)
+        if applies is None:
+            return False, f"PR state unknown (cannot check whether PR #{p.get('number')} contains HEAD)"
+        if applies:
+            covering.append(p)
+    if covering:
+        live = [p for p in covering if p.get("state") not in DONE_STATES]
+        exact = [p for p in covering if p.get("headRefOid") == head]
+        return max(live or exact or covering, key=lambda p: p["number"]), None
+    if len(prs) >= PR_LIMIT:
+        return False, unknown
     if mine:
-        exact = [p for p in mine if p.get("headRefOid") == head]
-        return max(exact or mine, key=lambda p: p["number"])
-    return False if len(prs) >= PR_LIMIT else None
+        return None, "no PR for the local HEAD (the PRs of the branch do not contain it)"
+    return None, "no PR for the branch"
 
 
 def default_branch(main):
@@ -342,10 +386,13 @@ def on_remote_ref(cwd, head):
     return code == 0 and any(l.strip() and "->" not in l for l in out.splitlines())
 
 
-def judge(main, wt, cwds, idle_days, now, prs=False, owner=None, allow=None, include_locked=False):
+def judge(main, wt, cwds, idle_days, now, prs=False, owner=None, allow=None, include_locked=False,
+          default=None, can_fetch=False):
     """Return (remove, reason, delete_branch)."""
     path, branch, head = wt["path"], wt["branch"], wt["head"]
     allow = JUNK_DEFAULT if allow is None else allow
+    if branch and branch == default:
+        return False, "on the default branch (never judged)", False
     if wt["locked"]:
         reason = wt["locked"] if isinstance(wt["locked"], str) else ""
         if not include_locked:
@@ -356,13 +403,11 @@ def judge(main, wt, cwds, idle_days, now, prs=False, owner=None, allow=None, inc
     if problem:
         return False, problem, False
 
-    pr = pr_info(prs, owner, branch, head) if branch else None
-    if pr is False:
-        pr_note = "PR state unknown (gh failed, timed out, or too many PRs)"
-    elif branch is None:
+    pr, note = pr_info(prs, owner, branch, head, cwd=path, can_fetch=can_fetch) if branch else (None, None)
+    if branch is None:
         pr_note = "detached HEAD"
-    elif pr is None:
-        pr_note = "no PR for the branch"
+    elif not isinstance(pr, dict):
+        pr_note = note
     elif pr["state"] not in DONE_STATES:
         pr_note = f"PR #{pr['number']} is {pr['state'].lower()}"
     else:
@@ -403,11 +448,13 @@ def find_named(trees, name):
     return matches[0], None
 
 
-def judge_done(wt, cwds, allow):
+def judge_done(wt, cwds, allow, default):
     """--done rules: clean, HEAD on a remote-tracking ref, no process inside. Locks and PRs
     do not count. Return (remove, reason)."""
     if wt["bare"]:
         return False, "bare repository"
+    if wt["branch"] and wt["branch"] == default:
+        return False, "on the default branch (never removed)"
     problem = why_not_clean(wt["path"], cwds, allow)
     if problem:
         return False, problem
@@ -426,7 +473,7 @@ def run_done(args, trees, main_path, default, cwds, allow):
             lines.append(f"KEEP    {name}: {why}")
             continue
         label = wt["branch"] or "(detached)"
-        ok, reason = judge_done(wt, cwds, allow)
+        ok, reason = judge_done(wt, cwds, allow, default)
         if not ok:
             kept += 1
             lines.append(f"KEEP    {wt['path']} [{label}]: {reason}")
@@ -602,7 +649,8 @@ def _main_cli(argv=None):
     lines, removable, kept, removed, errors = [], 0, 0, 0, 0
     for wt in todo:
         ok, reason, del_branch = judge(main_path, wt, cwds, args.idle, now, prs=prs, owner=owner,
-                                       allow=allow, include_locked=args.include_locked)
+                                       allow=allow, include_locked=args.include_locked,
+                                       default=default, can_fetch=not args.no_fetch)
         name = wt["branch"] or "(detached)"
         if ok:
             removable += 1
