@@ -333,23 +333,42 @@ class SweepTest(unittest.TestCase):
             worktree_sweep.main_cli(["--repo", self.main, "--orphans"])
 
     def test_idle_rule_keeps_branch(self):
-        path, branch = self.worktree("agent-c1", state="OPEN")
-        out = self.sweep("--apply", "--idle", "7")
-        self.assertTrue(os.path.isdir(path), out)  # touched just now
-        old = time.time() - 30 * 86400
+        """Uses the real last_touched: an old commit, and old HEAD and index files."""
+        branch = "worktree-agent-c1"
+        path = os.path.join(self.main, ".claude", "worktrees", "agent-c1")
+        git(self.main, "worktree", "add", "-q", "-b", branch, path)
+        old = int(time.time() - 30 * 86400)
+        with open(os.path.join(path, "c1.txt"), "w") as f:
+            f.write("c1")
+        git(path, "add", "c1.txt")
+        stamp = f"@{old} +0000"
+        subprocess.run(["git", "-C", path, "commit", "-q", "-m", "c1"], check=True, capture_output=True,
+                       env=dict(os.environ, GIT_AUTHOR_DATE=stamp, GIT_COMMITTER_DATE=stamp))
+        git(path, "push", "-q", "origin", branch)
+        self.prs[branch] = [{"number": 1, "state": "OPEN", "headRefOid": head_of(path)}]
         gd = subprocess.run(["git", "-C", path, "rev-parse", "--absolute-git-dir"],
                             capture_output=True, text=True).stdout.strip()
         for name in ("HEAD", "index"):
             os.utime(os.path.join(gd, name), (old, old))
-        with mock.patch.object(worktree_sweep, "last_touched", return_value=old):
-            self.sweep("--apply", "--idle", "7")
-        self.assertFalse(os.path.exists(path))
+        self.assertLess(worktree_sweep.last_touched(path, head_of(path)), time.time() - 29 * 86400)
+        out = self.sweep("--apply", "--idle", "60")
+        self.assertTrue(os.path.isdir(path), out)  # 30 days is under 60
+        out = self.sweep("--apply", "--idle", "7")
+        self.assertIn("idle 30 days", out)
+        self.assertFalse(os.path.exists(path), out)
         self.assertIn(branch, self.branches())
 
     def test_main_worktree_never_touched(self):
+        """A linked tree and a merged PR whose head is main: only the linked tree goes."""
+        linked, _ = self.worktree("agent-m1")
+        self.prs["main"] = [{"number": 2, "state": "MERGED", "headRefOid": head_of(self.main)}]
         out = self.sweep("--apply")
-        self.assertNotIn(self.main + " ", out)
-        self.assertTrue(os.path.isdir(self.main))
+        self.assertFalse(os.path.exists(linked), out)
+        self.assertNotIn(f"{self.main} [main]", out)
+        self.assertTrue(os.path.isfile(os.path.join(self.main, "base.txt")))
+        self.assertEqual(subprocess.run(["git", "-C", self.main, "symbolic-ref", "HEAD"], capture_output=True,
+                                        text=True).stdout.strip(), "refs/heads/main")
+        self.assertIn("main", self.branches())
 
     def test_quiet_prints_only_summary(self):
         self.worktree("agent-d1")
