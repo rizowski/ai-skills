@@ -183,35 +183,74 @@ class StopWatch(Base):
 
 
 class ReportCheck(Base):
-    def go(self, text, **ti):
+    def go(self, text, sid="s1", **extra):
         self.mark()
-        payload = {"session_id": "s1", "tool_name": "Agent", "tool_input": ti, "tool_response": {"content": [{"type": "text", "text": text}]}}
+        payload = {"session_id": sid, "hook_event_name": "SubagentStop", "last_assistant_message": text}
+        payload.update(extra)
         rc, out = self.run_hook("report_check.py", payload)
         self.assertEqual(rc, 0)
-        return json.loads(out)["hookSpecificOutput"]["additionalContext"] if out else ""
+        return json.loads(out) if out else None
 
     GOOD = "Done. Committed 1a2b3c4 on the branch.\nunit tests: exit 0\nlint: exit code 0\n" + "x" * 20
 
     def test_ok_report_is_silent(self):
-        self.assertEqual(self.go(self.GOOD, isolation="worktree"), "")
+        self.assertIsNone(self.go(self.GOOD))
 
-    def test_missing_checks_reminder(self):
-        msg = self.go("Changed the parser and committed 1a2b3c4 to the branch. All good, ready for review.", isolation="worktree")
-        self.assertIn("exit codes", msg)
+    def test_missing_checks_blocks(self):
+        r = self.go("Changed the parser and committed 1a2b3c4 to the branch. All good, ready for review.")
+        self.assertEqual(r["decision"], "block")
+        self.assertIn("exit code", r["reason"])
 
-    def test_code_review_claim(self):
-        msg = self.go(self.GOOD + "\nI ran /code-review and it came back clean.")
-        self.assertIn("/code-review", msg)
+    def test_code_review_claim_blocks(self):
+        r = self.go(self.GOOD + "\nI ran /code-review and it came back clean.")
+        self.assertEqual(r["decision"], "block")
+        self.assertIn("/code-review", r["reason"])
 
     def test_negated_review_claim_ignored(self):
-        self.assertEqual(self.go(self.GOOD + "\nI did not run /code-review; the orchestrator does."), "")
+        self.assertIsNone(self.go(self.GOOD + "\nI did not run /code-review; the orchestrator does."))
 
     def test_read_only_report_silent(self):
-        self.assertEqual(self.go("The function lives in src/a.py near line 40; nothing else uses it anywhere."), "")
+        self.assertIsNone(self.go("The function lives in src/a.py near line 40; nothing else uses it anywhere."))
+
+    def test_stop_hook_active_never_blocks(self):
+        self.assertIsNone(self.go("committed 1a2b3c4 with no checks named in this long report text", stop_hook_active=True))
 
     def test_switch_off(self):
         self.config(report_check=False)
-        self.assertEqual(self.go("committed 1a2b3c4 with no checks named in this long report text here"), "")
+        self.assertIsNone(self.go("committed 1a2b3c4 with no checks named in this long report text here"))
+
+    def test_no_marker_is_silent(self):
+        rc, out = self.run_hook("report_check.py", {"session_id": "zz", "last_assistant_message":
+                                                    "committed 1a2b3c4 with no checks named in this long report"})
+        self.assertEqual((rc, out), (0, ""))
+
+    def test_marker_matched_by_parent_transcript_name(self):
+        self.mark("parent1")
+        payload = {"session_id": "other", "transcript_path": "/x/parent1.jsonl",
+                   "last_assistant_message": "committed 1a2b3c4 with no checks named in this long report"}
+        rc, out = self.run_hook("report_check.py", payload)
+        self.assertEqual(json.loads(out)["decision"], "block")
+
+    def test_reads_agent_transcript_and_handback_message(self):
+        path = os.path.join(self.state, "agent.jsonl")
+        rec = {"message": {"role": "assistant", "content": [
+            {"type": "text", "text": "Finished."},
+            {"type": "tool_use", "name": "SubagentHandback",
+             "input": {"message": "Committed 1a2b3c4 on the branch, all done and pushed upstream."}}]}}
+        with open(path, "w") as f:
+            f.write(json.dumps(rec) + "\n")
+        r = self.go("", agent_transcript_path=path)
+        self.assertEqual(r["decision"], "block")
+
+    def test_worktree_with_commits_counts_as_changed(self):
+        repo = os.path.join(self.state, "r", ".claude", "worktrees", "w")
+        os.makedirs(repo)
+        git = ["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@t"]
+        subprocess.run(["git", "init", "-q", repo], check=True)
+        subprocess.run(git + ["commit", "-q", "--allow-empty", "-m", "x"], check=True)
+        r = self.go("Updated the parser as asked, everything is in place and ready now.", cwd=repo)
+        self.assertEqual(r["decision"], "block")
+        self.assertIsNone(self.go("Updated the parser as asked, everything is in place and ready now.", cwd=self.state))
 
 
 if __name__ == "__main__":

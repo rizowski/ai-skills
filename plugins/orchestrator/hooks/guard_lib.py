@@ -74,13 +74,15 @@ def writing_agents(cfg):
     return DEFAULT_WRITING_AGENTS
 
 
-def gate(name, stdin=None):
-    """Parsed hook input when this hook should act, else None."""
+def gate(name, stdin=None, require_marker=True):
+    """Parsed hook input when this hook should act, else None.
+
+    require_marker=False leaves the marker check to the caller (SubagentStop)."""
     try:
         data = json.loads((stdin if stdin is not None else sys.stdin).read() or "{}")
     except ValueError:
         return None
-    if not isinstance(data, dict) or not has_marker(data.get("session_id")):
+    if not isinstance(data, dict) or (require_marker and not has_marker(data.get("session_id"))):
         return None
     if not hook_enabled(load_config(), name):
         return None

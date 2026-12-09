@@ -43,11 +43,19 @@ When the orchestrator is about to stop, it runs `pr_watch.py --snapshot` and `wo
 
 Its runtime is capped at about 12 seconds.
 
-## 3. Report check (PostToolUse on Agent), key `report_check`
+## 3. Report check (SubagentStop), key `report_check`
 
-When a finished agent changed code (worktree isolation, a worktree path in the report, or a named commit), and the report has no line that names a check with its exit code, it adds a reminder to the orchestrator context. It adds the same kind of reminder when the report claims a `/code-review` ran, because only the orchestrator runs it. It adds context only; it never blocks.
+SubagentStop fires when any subagent ends, background ones too, so the check also covers a report that arrives later as a task notice. When the subagent changed code and its final message names no check with an exit code, or claims that a `/code-review` ran, the hook blocks once (`decision: "block"`). The subagent then gets a short reason: add the checks with exit codes and drop the review claim, and send its final message again. It never blocks when `stop_hook_active` is true.
 
-A background start returns at once with no report, so this hook does not see that report when it arrives later as a task notice. Check those reports by hand.
+Changed code means: the final message names a commit or a worktree path, or the subagent ran in a worktree under `.claude/worktrees` that holds commits no remote has.
+
+Fields used: `last_assistant_message`, `agent_transcript_path` (the last assistant message, and the message of a `SubagentHandback` call, which carries the report), `stop_hook_active`, `cwd`. The `session_id` of a SubagentStop input is the parent session id, so the marker check works; when it does not match, the hook also tries the file name of `transcript_path`, which is the parent transcript.
+
+There is no PostToolUse copy: SubagentStop covers foreground agents too.
+
+## Hook file format
+
+`hooks/hooks.json` holds the `hooks` event map next to a `modules` list (the mod entry point `register.tsx`). The plugin docs document both keys in this one file: the `hooks` key wraps the event map, and a `modules` key in the same file lists a module (Claude Code plugin docs, "Hooks" in the plugin components page and the `hooks` field in the manifest reference). No split into a second file is needed.
 
 ## Tests
 
