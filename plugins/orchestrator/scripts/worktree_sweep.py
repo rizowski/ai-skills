@@ -40,8 +40,7 @@ this run took off is put back) and the KEEP line says so.
 After a removal for a merged or closed PR (or with --done), the local branch is
 deleted only when it still points at the removed tree's HEAD and that commit is
 contained in a remote-tracking ref or in the default branch, or is exactly the head
-commit of a merged or closed PR (GitHub keeps it in `pull/<n>/head`); else the branch
-stays. A tree removed by --idle keeps its branch.
+commit of a merged PR; else the branch stays (a closed, unmerged PR head keeps it). A tree removed by --idle keeps its branch.
 
 Folders under .claude/worktrees that git no longer lists are reported as
 orphans, with their file count and size. A folder that contains or is inside a
@@ -56,8 +55,9 @@ an id in the lock reason; each must match exactly one linked worktree; a tree na
 counts once). A named worktree is removed, and unlocked first if it is locked, only when
 ALL of these hold: it is not the main worktree or on the default branch, it is clean
 under the same ignored-file rules, its HEAD is contained in a remote-tracking ref (after
-the fetch, unless --no-fetch) or is exactly the head commit of a merged or closed PR (gh
-is asked only in that case, once), and no process has its working directory inside.
+the fetch, unless --no-fetch) or is exactly the head commit of a merged PR, or of a
+closed PR while the tree is on its branch, which then stays (gh is asked only in that
+case, once), and no process has its working directory inside.
 Claude Code locks an agent worktree with the pid of the session (reason `claude agent
 <name> (pid <n> start <ctime in UTC>)`), so that lock outlives the agent; --done ignores
 a lock whose reason starts with `claude agent` and keeps a tree with any other lock.
@@ -268,11 +268,14 @@ def pr_info(prs, owner, branch, head, cwd=None, can_fetch=False):
 
 
 def done_pr_heads(prs):
-    """Head commits of merged or closed PRs. GitHub keeps such a commit in the PR's
-    `pull/<n>/head` ref, so a local branch at one of them loses no work."""
-    if not isinstance(prs, list):
-        return frozenset()
-    return frozenset(p["headRefOid"] for p in prs if p.get("state") in DONE_STATES and p.get("headRefOid"))
+    """{head commit: state} of merged or closed PRs (MERGED wins when both share a commit).
+    A merged head lets the local branch go; a closed one only lets the tree go while the
+    local branch, which holds the commits, stays."""
+    heads = {}
+    for p in prs if isinstance(prs, list) else []:
+        if p.get("state") in DONE_STATES and p.get("headRefOid") and heads.get(p["headRefOid"]) != "MERGED":
+            heads[p["headRefOid"]] = p["state"]
+    return heads
 
 
 def default_branch(main):
@@ -524,9 +527,12 @@ def judge_done(wt, cwds, allow, default, pr_heads):
     heads = pr_heads()
     if heads is None:
         return False, "HEAD is not on any remote-tracking ref and gh failed (cannot check the PRs)"
-    if wt["head"] not in heads:
-        return False, "HEAD is not on any remote-tracking ref or the head of a merged or closed PR (push it first)"
-    return True, "named with --done, clean, HEAD is the head commit of a merged or closed PR"
+    state = heads.get(wt["head"])
+    if state == "MERGED":
+        return True, "named with --done, clean, HEAD is the head commit of a merged PR"
+    if state == "CLOSED" and wt["branch"]:
+        return True, "named with --done, clean, HEAD is the head commit of a closed PR (its branch stays)"
+    return False, "HEAD is not on any remote-tracking ref or the head of a merged or closed PR (push it first)"
 
 
 def run_done(args, trees, main_path, default, cwds, allow):
@@ -560,7 +566,7 @@ def run_done(args, trees, main_path, default, cwds, allow):
             removable += 1
             lines.append(f"REMOVE  {wt['path']} [{label}]: {reason}")
         else:
-            err, note = remove(main_path, wt, True, default, cache.get("heads") or frozenset())
+            err, note = remove(main_path, wt, True, default, cache.get("heads"))
             if err:
                 kept += 1
                 lines.append(f"KEEP    {wt['path']} [{label}]: {err}")
@@ -577,19 +583,20 @@ def run_done(args, trees, main_path, default, cwds, allow):
     return 6 if kept else 0
 
 
-def branch_safe_to_delete(main, branch, head, default, pr_heads=frozenset()):
+def branch_safe_to_delete(main, branch, head, default, pr_heads=None):
     """True when deleting the local branch loses no commit: it still points at HEAD of the
     removed tree, and that commit is contained in a remote-tracking ref or the default
-    branch, or is exactly the head commit of a merged or closed PR (`pr_heads`)."""
+    branch, or is exactly the head commit of a merged PR (`pr_heads`, from done_pr_heads).
+    A closed, unmerged PR head is not enough: the local branch keeps those commits."""
     code, out = git(main, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}")
     if code != 0 or out.strip() != head:
         return False
-    if head in pr_heads or on_remote_ref(main, head):
+    if (pr_heads or {}).get(head) == "MERGED" or on_remote_ref(main, head):
         return True
     return git(main, "merge-base", "--is-ancestor", head, f"refs/heads/{default}")[0] == 0
 
 
-def remove(main, wt, delete_branch, default, pr_heads=frozenset()):
+def remove(main, wt, delete_branch, default, pr_heads=None):
     """Unlock if needed, run `git worktree remove` (no --force), then delete the branch when
     allowed and safe. HEAD is never touched first. When git refuses, the tree stays exactly
     as it was: a lock this run took off is put back with its reason.
@@ -612,8 +619,8 @@ def remove(main, wt, delete_branch, default, pr_heads=frozenset()):
     if not delete_branch:
         return None, "; branch kept"
     if not branch_safe_to_delete(main, branch, head, default, pr_heads):
-        return None, "; branch kept (its head is on no remote-tracking ref, the default branch or a PR head)"
-    # Checked just above: every commit of the branch is on a remote ref, the default branch or a PR head.
+        return None, "; branch kept (its head is on no remote-tracking ref, the default branch or a merged PR head)"
+    # Checked just above: every commit of the branch is on a remote ref, the default branch or a merged PR head.
     if git(main, "branch", "-D", branch)[0] != 0:
         return None, "; branch kept (git branch -D refused)"
     return None, "; branch deleted"

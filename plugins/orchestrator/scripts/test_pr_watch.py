@@ -153,10 +153,12 @@ class WatchTest(unittest.TestCase):
         code, out = self.run_cli("--timeout", "100000", "1")
         self.assertEqual((code, out), (10, "#1 check failed"))
 
-    def test_conflict_cleared_and_back_is_seen(self):
+    def test_conflict_through_unknown_is_not_a_new_conflict(self):
+        # UNKNOWN means GitHub is still computing it: the last known value (CONFLICTING) stays
+        # in the baseline, so the same standing conflict does not fire 12 again.
         self.frames(by_number(node(1, mergeable="CONFLICTING")), by_number(node(1, mergeable="UNKNOWN")),
                     by_number(node(1, mergeable="CONFLICTING")))
-        self.assertEqual(self.run_cli("--timeout", "100000", "1")[0], 12)
+        self.assertEqual(self.run_cli("--timeout", "0.5", "1")[0], 3)
 
     def test_thread_resolved_and_new_one_is_seen(self):
         self.frames(by_number(node(1, threads=(False,))), by_number(node(1, threads=(True,))),

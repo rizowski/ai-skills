@@ -18,7 +18,7 @@ A named worktree is removed, and unlocked first if it is locked, only when all o
 
 - it is not the main worktree and its branch is not the default branch
 - it is clean under the ignored-file rules below
-- its HEAD is contained in a remote-tracking ref (the run fetches first unless `--no-fetch`), or it is exactly the head commit of a merged or closed PR. That second case covers a squash-merged or closed PR whose remote branch was deleted. `gh` is asked only then, once per run; when gh fails, the tree stays
+- its HEAD is contained in a remote-tracking ref (the run fetches first unless `--no-fetch`), or it is exactly the head commit of a merged PR, or of a closed PR while the tree is on its branch (that branch then stays, because it holds the commits). This covers a squash-merged or closed PR whose remote branch was deleted. `gh` is asked only then, once per run; when gh fails, the tree stays
 - it has no lock, or a lock whose reason starts with `claude agent` (Claude Code writes `claude agent <name> (pid <n> start <ctime in UTC>)`). Any other lock keeps the tree, and the `KEEP` line says to unlock it by hand
 - no process has its working directory inside it (when that check cannot run, it stays)
 
@@ -39,7 +39,7 @@ The general sweep cleans the trees of merged or closed PRs. A worktree is remove
 
 `--apply` runs `git worktree remove` without `--force` and never detaches HEAD first. When git refuses, the tree stays exactly as it was (a lock that the run took off is put back with its reason) and the `KEEP` line says so. Then it runs `git worktree prune`. The main worktree is never touched.
 
-The local branch is deleted only after a removal for a merged or closed PR or with `--done`, and only when the branch still points at the removed HEAD and that commit is contained in a remote-tracking ref or in the default branch, or is exactly the head commit of a merged or closed PR (GitHub keeps it in `pull/<n>/head`). Otherwise the branch stays and the `REMOVED` line says `branch kept`. A commit that is on no remote ref, not in the default branch and in no PR head is never force-deleted.
+The local branch is deleted only after a removal for a merged or closed PR or with `--done`, and only when the branch still points at the removed HEAD and that commit is contained in a remote-tracking ref or in the default branch, or is exactly the head commit of a merged PR. Otherwise the branch stays and the `REMOVED` line says `branch kept`; a closed, unmerged PR head keeps it. A commit that is on no remote ref, not in the default branch and in no merged PR head is never force-deleted.
 
 ### Other options
 

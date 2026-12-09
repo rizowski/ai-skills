@@ -251,14 +251,14 @@ class SweepTest(unittest.TestCase):
             code = worktree_sweep.main_cli(["--repo", self.main, "--no-fetch", "--budget", "0.000001"])
         self.assertEqual(code, 5)
 
-    def test_squash_merged_tree_removed_but_unmerged_branch_kept(self):
+    def test_squash_merged_tree_and_branch_removed_when_pr_head_is_head(self):
         path, branch = self.worktree("agent-a3")
         git(self.main, "push", "-q", "origin", "--delete", branch)
         git(self.main, "fetch", "-q", "--prune", "origin")
         out = self.sweep("--apply")
         self.assertFalse(os.path.exists(path))
-        self.assertIn(branch, self.branches())  # its head is on no remote ref: never -D
-        self.assertIn("branch kept", out)
+        self.assertNotIn(branch, self.branches())  # the merged PR head is HEAD: no work lost
+        self.assertIn("branch deleted", out)
 
     def test_fetch_prunes_so_a_deleted_remote_branch_is_not_pushed(self):
         path, branch = self.worktree("agent-a3b")
@@ -344,6 +344,7 @@ class SweepTest(unittest.TestCase):
     def test_orphan_listed_and_removed_only_with_flag(self):
         orphan = os.path.join(self.main, ".claude", "worktrees", "agent-gone")
         os.makedirs(orphan)
+        self.age(orphan, 3)  # files and folders past the 24-hour rule
         out = self.sweep("--apply")
         self.assertIn("ORPHAN", out)
         self.assertTrue(os.path.isdir(orphan))
@@ -515,7 +516,7 @@ class SweepTest(unittest.TestCase):
         self.assertTrue(os.path.isdir(path))
 
     def test_done_keeps_unpushed_and_lock(self):
-        path, _ = self.worktree("agent-s5", state="MERGED", push=False)
+        path, _ = self.worktree("agent-s5", state="OPEN", push=False)
         reason = f"claude agent s5 (pid {os.getpid()} start 0)"
         self.lock(path, reason)
         code, out = self.run_sweep("--apply", "--done", path)
@@ -737,14 +738,15 @@ class SweepTest(unittest.TestCase):
         self.assertIn("gh failed", out)
         self.assertTrue(os.path.isdir(path))
 
-    def test_sweep_deletes_branch_at_a_closed_pr_head(self):
+    def test_done_removes_closed_pr_tree_but_keeps_its_branch(self):
         path, branch = self.worktree("agent-q4", state="CLOSED")
         git(self.main, "push", "-q", "origin", "--delete", branch)
         git(self.main, "fetch", "-q", "--prune", "origin")
-        out = self.sweep("--apply")
+        code, out = self.run_sweep("--apply", "--done", path)
+        self.assertEqual(code, 0, out)
         self.assertFalse(os.path.exists(path), out)
-        self.assertNotIn(branch, self.branches())
-        self.assertIn("branch deleted", out)
+        self.assertIn(branch, self.branches())  # closed, not merged: the branch holds the commits
+        self.assertIn("branch kept", out)
 
     def test_done_keeps_a_lock_that_is_not_claude_codes(self):
         path, _ = self.worktree("agent-q5", state=None)
