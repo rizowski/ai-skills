@@ -5,5 +5,25 @@
   "author": {
     "name": "rizowski"
   },
-  "types": "./types/index.d.ts"
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "workerPane": {
+      "type": "boolean",
+      "title": "Worker pane",
+      "description": "Show a pane that lists this session's subagents with type, model, state, tool count and run time.",
+      "default": false
+    },
+    "toolThreshold": {
+      "type": "number",
+      "title": "Worker tool-use warning",
+      "description": "The worker pane marks a subagent whose tool count passes this number.",
+      "default": 60
+    },
+    "prStatusLine": {
+      "type": "boolean",
+      "title": "PR status line",
+      "description": "Show the current branch's PR number, state, checks and review in the status line.",
+      "default": false
+    }
+  }
 }
