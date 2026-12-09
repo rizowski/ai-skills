@@ -45,3 +45,16 @@ One `gh api graphql` call reads many PRs: state, mergeable, check rollup, review
 | 14 | a PR closed without merging |
 
 Start it with `run_in_background` for the `ready for review` PRs, so the session wakes only on a change. When it exits, act on the reason (fix worker for 10, 11 and 12; record the merge for 13) and start it again. Use `--snapshot` for a status report instead of repeated `gh pr view` calls.
+
+## Follow-ups
+
+`python3 -I "<scripts>/followups.py" [--days N] [--repo OWNER/NAME] [--label NAME ...] [--count] [--snooze NUMBER DAYS]`
+
+Lists the user's open items that wait with no activity, one line each with the idle age and the next step:
+
+- a PR of the user with a waiting label (default `ready for review`; repeat `--label` to use other labels)
+- an issue assigned to the user that has an open linked PR
+
+An item is listed when it had no update for `--days` days (default 3). `--count` prints only the number. `--snooze NUMBER DAYS` hides that number for DAYS days; the snooze is kept in `followups.json` in the state folder (`ORCHESTRATOR_STATE_DIR`, default `~/.claude/orchestrator-state`). Exit codes: 0 done, 2 bad usage, 4 `gh` failed.
+
+`sweep.sh` prints the count as one `follow-ups:` line at launch. When it is not zero, run the script and handle the oldest item first: nudge a reviewer, hand a fix worker the failing check, or ask the user to merge. Snooze an item only when the user says to wait.

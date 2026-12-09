@@ -179,6 +179,16 @@ if [ "$HAVE_GH" = 1 ] && command -v python3 >/dev/null 2>&1; then
 fi
 echo "  ${WT_SWEEP:-worktree sweep: not run (needs gh and python3)}"
 
+# One-line count of waiting items with no activity (followups.py). Fail soft.
+if [ "$HAVE_GH" = 1 ] && command -v python3 >/dev/null 2>&1 && [ "$PROJECTS" = 1 ]; then
+  FU_COUNT=$(python3 -I "$SCRIPT_DIR_WT/followups.py" --repo "$SLUG" --count 2>/dev/null)
+fi
+case "$FU_COUNT" in
+  '' | *[!0-9]*) echo "follow-ups: not read" ;;
+  0) echo "follow-ups: none waiting 3+ days" ;;
+  *) echo "follow-ups: $FU_COUNT waiting 3+ days (python3 -I \"$SCRIPT_DIR_WT/followups.py\" lists them)" ;;
+esac
+
 # Local branches with commits that origin does not have.
 echo
 echo "UNPUSHED BRANCHES (no origin branch, or commits that origin does not have)"
