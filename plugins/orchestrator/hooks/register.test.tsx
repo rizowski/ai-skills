@@ -105,6 +105,17 @@ const start = async (
   return clock
 }
 
+/**
+ * Lets the clock run, then draws the pane. A tick reads nothing itself (a timer gets no `$`):
+ * it marks the view due and redraws, and the draw's own live `$` does the read.
+ */
+const advance = async ($: Parameters<TestBody>[0], clock: ReturnType<typeof mock.clock>, ms: number) => {
+  await clock.advance(ms)
+  // A new width, so the draw is new input and the engine does not reuse an earlier answer.
+  const ui = await $.ui.mount({ ...PANE, props: { ...PANE.props, bodyColumns: 61 }, surface: 'terminal' })
+  await ui.unmount()
+}
+
 const rowTexts = async (ui: { find: (q: { type: 'Text'; text: RegExp }) => Promise<{ text?: string } | undefined> }, titles: string[]) =>
   Promise.all(titles.map(async t => (await ui.find({ type: 'Text', text: new RegExp(t) }))?.text))
 
@@ -246,7 +257,7 @@ test('a failed refresh keeps the last good list and shows an error line', async 
   const clock = await start($, on, MCP_CONFIG)
 
   isFailing = true
-  await clock.advance(2 * 60 * 1000)
+  await advance($, clock, 2 * 60 * 1000)
 
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect((await ui.find({ type: 'Text', text: /Could not read tasks/ }))?.text).toBe(
@@ -256,7 +267,7 @@ test('a failed refresh keeps the last good list and shows an error line', async 
   await ui.unmount()
 
   isFailing = false
-  await clock.advance(2 * 60 * 1000)
+  await advance($, clock, 2 * 60 * 1000)
   const after = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(await after.find({ type: 'Text', text: /Could not read/ })).toBeUndefined()
   await after.unmount()
@@ -526,11 +537,11 @@ test('one GitHub read serves every tick for ten minutes, then reads only the Pro
   const clock = await start($, on, GITHUB_CONFIG)
   expect(calls).toEqual(FULL_SCAN)
 
-  await clock.advance(8 * MINUTE)
+  await advance($, clock, 8 * MINUTE)
   expect(calls).toHaveLength(3)
   expect(files.has(`${CACHE_FILE}.lock`)).toBe(false)
 
-  await clock.advance(4 * MINUTE)
+  await advance($, clock, 4 * MINUTE)
   expect(calls.slice(3)).toEqual([
     'gh project list --owner acme --format json --limit 100',
     'gh project item-list 1 --owner acme --format json --limit 500',
@@ -546,7 +557,7 @@ test('a Project that is new since the last read makes the next read a full scan'
   expect(calls).toEqual(FULL_SCAN)
 
   state.projects = { projects: [...GH_PROJECTS.projects, { number: 4, title: 'Fresh', closed: false }] }
-  await clock.advance(12 * MINUTE)
+  await advance($, clock, 12 * MINUTE)
   expect(calls.slice(3)).toEqual([
     'gh project list --owner acme --format json --limit 100',
     'gh project item-list 1 --owner acme --format json --limit 500',
@@ -555,7 +566,7 @@ test('a Project that is new since the last read makes the next read a full scan'
   ])
 
   // Project 4 is seen now and held nothing, so the next read goes back to the short form.
-  await clock.advance(12 * MINUTE)
+  await advance($, clock, 12 * MINUTE)
   expect(calls.slice(7)).toEqual(FULL_SCAN)
 })
 
@@ -585,14 +596,14 @@ test('a rate limit error stops every read until the back-off ends, and never ret
   const clock = await start($, on, GITHUB_CONFIG)
   expect(calls).toEqual(['gh project list --owner acme --format json --limit 100'])
 
-  await clock.advance(20 * MINUTE)
+  await advance($, clock, 20 * MINUTE)
   expect(calls).toHaveLength(1)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect((await ui.find({ type: 'Text', text: /Not asking again until/ }))?.text).toMatch(/rate limit already exceeded/)
   await ui.unmount()
 
   state.isFailing = false
-  await clock.advance(15 * MINUTE)
+  await advance($, clock, 15 * MINUTE)
   expect(calls.slice(1)).toEqual(FULL_SCAN)
 })
 
@@ -603,7 +614,7 @@ test('few GraphQL points left means no read before the reset', async ($, on) => 
   const clock = await start($, on, GITHUB_CONFIG)
   expect(calls).toEqual([])
 
-  await clock.advance(30 * MINUTE)
+  await advance($, clock, 30 * MINUTE)
   expect(calls).toEqual([])
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect((await ui.find({ type: 'Text', text: /Only 120 GitHub GraphQL points/ }))?.text).toBeDefined()
@@ -651,7 +662,7 @@ test('a gh write right after a read does not read again, and a write after 30 se
   await clock.settle()
   expect(calls).toHaveLength(3)
 
-  await clock.advance(MINUTE)
+  await advance($, clock, MINUTE)
   await $.tool.call({ tool: 'Bash', command: edit })
   await clock.settle()
   expect(calls).toHaveLength(6)
@@ -828,10 +839,36 @@ test('a "no tasks" answer is an empty list, and statuses that differ only in cas
   await ui.unmount()
 
   reply = 'shop#1 [Doing] One\nshop#2 [doing] Two\nshop#3 [review] Three'
-  await clock.advance(2 * 60 * 1000)
+  await advance($, clock, 2 * 60 * 1000)
   ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect((await ui.find({ type: 'Text', text: /open/ }))?.text).toMatch(/^3 open · kanzo/)
   expect((await ui.find({ type: 'Text', text: /^Doing$/ }))?.text).toBe('Doing')
   expect(await ui.find({ type: 'Text', text: /^doing$/ })).toBeUndefined()
   await ui.unmount()
+})
+
+test('the timer reads nothing on the session.start $: the next draw reads, on its own $, before it returns', async ($, on) => {
+  let reply = 'shop#1 [Doing] One'
+  let mcpCalls = 0
+  on('mcp.call', () => {
+    mcpCalls += 1
+
+    return { value: { content: [{ type: 'text', text: reply }], isError: false } }
+  })
+  const clock = await start($, on, MCP_CONFIG)
+  expect(mcpCalls).toBe(1)
+
+  reply = 'shop#1 [Doing] One\nshop#2 [Doing] Two'
+  await clock.advance(2 * 60 * 1000)
+  expect(mcpCalls).toBe(1)
+
+  const ui = await $.ui.mount({ ...PANE, props: { ...PANE.props, bodyColumns: 61 }, surface: 'terminal' })
+  expect(mcpCalls).toBe(2)
+  expect((await ui.find({ type: 'Text', text: /open/ }))?.text).toMatch(/^2 open · kanzo/)
+  await ui.unmount()
+
+  // The draw's read is the period's read: another draw soon after reads nothing.
+  const again = await $.ui.mount({ ...PANE, props: { ...PANE.props, bodyColumns: 62 }, surface: 'terminal' })
+  expect(mcpCalls).toBe(2)
+  await again.unmount()
 })
