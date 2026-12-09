@@ -81,10 +81,11 @@ class WatchTest(unittest.TestCase):
             with open(os.path.join(self.tmp, f"frame{i:02d}"), "w") as f:
                 f.write(doc if isinstance(doc, str) else json.dumps(doc))
 
-    def run_cli(self, *args):
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
-            code = pr_watch.main_cli(list(args), sleep=lambda s: None)
+    def run_cli(self, *args, sleep=lambda s: None):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = pr_watch.main_cli(list(args), sleep=sleep)
+        self.err = err.getvalue()
         return code, out.getvalue().strip()
 
     def watch(self, before, after, *args):
@@ -152,6 +153,67 @@ class WatchTest(unittest.TestCase):
         self.frames(by_number(node(1)), "FAIL")
         code, out = self.run_cli("--timeout", "100000", "1")
         self.assertEqual(code, 4)
+
+    def test_all_prs_already_done_at_baseline_exit_at_once(self):
+        slept = []
+        self.frames(by_number(node(1, state="MERGED"), node(2, state="CLOSED")))
+        code, out = self.run_cli("--timeout", "100000", "1", "2", sleep=slept.append)
+        self.assertEqual((code, out, slept), (13, "#1 is already merged", []))
+        self.setUp()
+        self.frames(by_number(node(2, state="CLOSED")))
+        code, out = self.run_cli("2", sleep=slept.append)
+        self.assertEqual((code, slept), (14, []))
+        self.assertIn("closed", out)
+
+    def test_one_open_pr_among_done_ones_still_watches(self):
+        self.frames(by_number(node(1, state="MERGED"), node(2)), by_number(node(1, state="MERGED"), node(2, checks="FAILURE")))
+        code, out = self.run_cli("--timeout", "100000", "1", "2")
+        self.assertEqual((code, out), (10, "#2 check failed"))
+
+    def test_all_failures_go_to_stderr(self):
+        self.frames(by_number(node(1)), "FAIL")
+        code, out = self.run_cli("--timeout", "100000", "1")
+        self.assertEqual((code, out), (4, ""))
+        self.assertEqual(self.err.count("pr_watch: gh failed"), 4)
+        self.assertIn("boom", self.err)
+
+    def test_timeout_never_sleeps_past_the_deadline(self):
+        slept = []
+        self.frames(by_number(node(1)))
+        code, _ = self.run_cli("--interval", "60", "--timeout", "1", "1", sleep=slept.append)
+        self.assertEqual(code, 3)
+        self.assertTrue(slept and max(slept) <= 1)
+
+    def test_gh_calls_get_a_timeout_near_the_remaining_time(self):
+        timeouts = []
+        real = pr_watch.fetch
+        def spy(slug, numbers, timeout=None):
+            timeouts.append(timeout)
+            return real(slug, numbers, timeout)
+        self.frames(by_number(node(1)))
+        with mock.patch.object(pr_watch, "fetch", spy):
+            self.run_cli("--timeout", "1", "1", sleep=lambda s: None)
+        self.assertEqual(timeouts[0], None)  # the baseline
+        self.assertTrue(all(t <= 5 for t in timeouts[1:] if t))
+
+    def test_search_cap_warns_on_stderr(self):
+        self.frames(search(*[node(n) for n in range(1, 51)]))
+        code, _ = self.run_cli("--snapshot")
+        self.assertEqual(code, 0)
+        self.assertIn("hit its cap of 50", self.err)
+        self.setUp()
+        self.frames(search(node(1)))
+        self.run_cli("--snapshot")
+        self.assertNotIn("cap", self.err)
+
+    def test_owner_and_name_are_sent_as_strings(self):
+        calls = []
+        with mock.patch.object(pr_watch, "gh", lambda args, timeout=None: calls.append(args) or "{\"data\": {}}"):
+            pr_watch.fetch("1234/5678", [3])
+        args = calls[0]
+        self.assertNotIn("-F", args)
+        self.assertIn("owner=1234", args)
+        self.assertIn("name=5678", args)
 
     def test_gh_failing_at_start_exit_4(self):
         self.frames("FAIL")

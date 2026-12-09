@@ -17,7 +17,7 @@ session wakes only on a change.
 Exit codes:
   0   snapshot printed (also: no PRs to watch)
   2   bad usage
-  3   --timeout passed with no change
+  3   --timeout passed with no change (it may overshoot by a few seconds at most)
   4   gh failed 3 times in a row
   10  a check failed (rollup became FAILURE or ERROR)
   11  a review, a comment or a new unresolved thread arrived, or the review
@@ -25,6 +25,9 @@ Exit codes:
   12  a merge conflict appeared
   13  a PR merged
   14  a PR closed without merging
+When every watched PR is already merged or closed at the baseline, it exits at once with
+13 (a PR merged) or 14, and says so. Every failure goes to stderr. When the search of
+open PRs hits its cap of 50, it warns on stderr (pass numbers to watch more).
 When several things change at once, the first code of this list wins:
 13, 14, 12, 10, 11.
 """
@@ -44,11 +47,14 @@ reviewThreads(first: 100) { nodes { isResolved } }
 commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
 """
 
+SEARCH_CAP = 50
+GH_TIMEOUT = 30
+
 QUERY_OPEN = """
 query($q: String!) {
-  search(query: $q, type: ISSUE, first: 50) { nodes { ... on PullRequest { %s } } }
+  search(query: $q, type: ISSUE, first: %d) { nodes { ... on PullRequest { %s } } }
 }
-""" % FIELDS
+""" % (SEARCH_CAP, FIELDS)
 
 
 def query_numbers(numbers):
@@ -56,8 +62,8 @@ def query_numbers(numbers):
     return "query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { %s } }" % " ".join(parts)
 
 
-def gh(args):
-    p = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=120)
+def gh(args, timeout=None):
+    p = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=timeout or GH_TIMEOUT)
     if p.returncode != 0:
         raise RuntimeError(p.stderr.strip().splitlines()[0] if p.stderr.strip() else "gh failed")
     return p.stdout
@@ -69,13 +75,15 @@ def repo_slug(explicit):
     return gh(["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"]).strip()
 
 
-def fetch(slug, numbers):
+def fetch(slug, numbers, timeout=None):
     """Run the query and return normalized PRs keyed by number."""
     owner, name = slug.split("/", 1)
     if numbers:
-        out = gh(["api", "graphql", "-F", f"owner={owner}", "-F", f"name={name}", "-f", f"query={query_numbers(numbers)}"])
+        # -f sends strings; -F would turn an all-digit owner or name into a number
+        out = gh(["api", "graphql", "-f", f"owner={owner}", "-f", f"name={name}",
+                  "-f", f"query={query_numbers(numbers)}"], timeout)
     else:
-        out = gh(["api", "graphql", "-f", f"query={QUERY_OPEN}", "-f", f"q=repo:{slug} is:pr is:open author:@me"])
+        out = gh(["api", "graphql", "-f", f"query={QUERY_OPEN}", "-f", f"q=repo:{slug} is:pr is:open author:@me"], timeout)
     return parse(json.loads(out))
 
 
@@ -86,6 +94,9 @@ def parse(doc):
     data = doc.get("data") or {}
     if "search" in data:
         nodes = data["search"]["nodes"]
+        if len(nodes) >= SEARCH_CAP:
+            print(f"pr_watch: warning: the search of open PRs hit its cap of {SEARCH_CAP}; "
+                  "some PRs are not watched (pass their numbers)", file=sys.stderr)
     else:
         nodes = list((data.get("repository") or {}).values())
     prs = {}
@@ -176,24 +187,39 @@ def main_cli(argv=None, sleep=time.sleep):
         print("pr_watch: no pull requests to watch")
         return 0
 
+    open_now = [n for n, p in base.items() if p["state"] == "OPEN"]
+    if not open_now:
+        merged = sorted(n for n, p in base.items() if p["state"] == "MERGED")
+        closed = sorted(n for n, p in base.items() if p["state"] != "MERGED")
+        if merged:
+            print(f"#{merged[0]} is already merged")
+            return 13
+        print(f"#{closed[0]} is already closed without merging")
+        return 14
+
     start = time.monotonic()
     failures = 0
     while True:
-        if args.timeout and time.monotonic() - start >= args.timeout:
+        left = args.timeout - (time.monotonic() - start) if args.timeout else None
+        if left is not None and left <= 0:
             print(f"no change after {int(args.timeout)}s")
             return 3
-        sleep(args.interval)
+        sleep(min(args.interval, left) if left is not None else args.interval)
+        left = args.timeout - (time.monotonic() - start) if args.timeout else None
+        # A slow gh call may not push the run past --timeout by more than a few seconds.
+        call_timeout = GH_TIMEOUT if left is None else max(2, min(GH_TIMEOUT, left + 2))
         try:
-            cur = fetch(slug, args.numbers)
+            cur = fetch(slug, args.numbers, call_timeout)
             gone = sorted(set(base) - set(cur))
             if gone and not args.numbers:
                 # A merged or closed PR drops out of the open search; read its state by number.
-                cur.update(fetch(slug, gone))
+                cur.update(fetch(slug, gone, call_timeout))
             failures = 0
         except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as e:
             failures += 1
+            print(f"pr_watch: gh failed ({failures} of 3): {e}", file=sys.stderr)
             if failures >= 3:
-                print(f"pr_watch: gh failed 3 times in a row: {e}")
+                print("pr_watch: gh failed 3 times in a row", file=sys.stderr)
                 return 4
             continue
         hit = diff(base, cur)
