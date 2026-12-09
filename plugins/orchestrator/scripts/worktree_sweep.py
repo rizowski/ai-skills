@@ -532,14 +532,15 @@ def judge_done(wt, cwds, allow, default, pr_heads):
 def run_done(args, trees, main_path, default, cwds, allow):
     """Handle --done: only the named worktrees. Exit 0 when all went (or would go), else 6."""
     lines, removed, removable, kept, seen = [], 0, 0, 0, set()
-    loaded = []
+    cache = {}
 
     def pr_heads():
         # Asked from gh once, and only when a named tree's HEAD is on no remote-tracking ref.
-        if not loaded:
+        # None when gh failed.
+        if "heads" not in cache:
             prs = load_prs(main_path)
-            loaded.append(None if prs is False else done_pr_heads(prs))
-        return loaded[0]
+            cache["heads"] = None if prs is False else done_pr_heads(prs)
+        return cache["heads"]
 
     for name in args.done:
         wt, why = find_named(trees, name)
@@ -559,7 +560,7 @@ def run_done(args, trees, main_path, default, cwds, allow):
             removable += 1
             lines.append(f"REMOVE  {wt['path']} [{label}]: {reason}")
         else:
-            err, note = remove(main_path, wt, True, default, (loaded and loaded[0]) or frozenset())
+            err, note = remove(main_path, wt, True, default, cache.get("heads") or frozenset())
             if err:
                 kept += 1
                 lines.append(f"KEEP    {wt['path']} [{label}]: {err}")

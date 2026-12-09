@@ -212,13 +212,14 @@ let isForced = false
 /** The value of `isForced` that the read in progress started with. */
 let isReadForced = false
 
+/** Prunes the worker maps from the agent list, for when the Workers pane is not drawn. */
+const pruneWorkers = async ($: EngineInterface) => trackAgents(await $.agent.list(), await $.clock.now())
+
 /**
  * Refreshes the pane. One read runs at a time: a call during a read asks for
  * one more read after it, so a burst of task writes costs two reads, and the
  * last read always starts after the last write. Never throws.
  */
-const pruneWorkers = async ($: EngineInterface) => trackAgents(await $.agent.list(), await $.clock.now())
-
 const refresh = ($: EngineInterface, isAfterWrite = false): Promise<void> => {
   if (isAfterWrite) isForced = true
   if (running) {
