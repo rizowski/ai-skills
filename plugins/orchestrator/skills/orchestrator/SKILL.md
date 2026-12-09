@@ -109,11 +109,18 @@ answer, use one PR per feature. Read `references/pr-strategy.md` when you brief 
   slices are commits on the same feature branch.
 - **Resume a worker only while its cache is warm** (about 5 minutes) or when you truly
   need its context. Otherwise start a fresh worker that points at the PR or files.
-- **Give each worker its own worktree** (`isolation: "worktree"`). Once its work is
-  pushed and the worktree is clean, remove it with `git worktree remove <path>` (never
-  `--force`), then run `git worktree prune`. Leftover worktrees repeat the project's
-  skills in every agent's starting skill list. A worktree with uncommitted changes goes
-  to a scout to list; do not delete it.
+- **Give each worker its own worktree** (`isolation: "worktree"`). After each worker
+  report, run `python3 -I "<scripts>/worktree_sweep.py" --apply --done <worktree path>`
+  instead of cleaning up by hand. It removes that tree only when it is clean, its HEAD is
+  pushed and no process is inside, even though the session still holds its lock. The
+  general sweep (`--apply` alone) cleans the trees of merged or closed PRs. Leftover
+  worktrees repeat the project's skills in every agent's starting skill list. A `KEEP`
+  line (dirty tree, unpushed commits) goes to a scout to list; do not delete it. See
+  `references/sweep-and-watch.md`.
+- **Worker pane and PR status line.** Two optional mod parts, both off by default. `references/panes.md`
+  says what they show and how to turn each on and off.
+- **Hooks.** Three opt-in guard hooks (agent start rules, a stop check, a report check) run only
+  in a session that `sweep.sh --orchestrator` marked. See `references/hooks.md` for the rules and how to turn each off.
 - **Keep 2 to 3 PRs or features in flight** and queue the rest. Every background notice
   is a full main-thread turn that re-reads the whole context, so fewer streams mean fewer
   turns. Do not reply to a notice that changes nothing.
@@ -212,7 +219,7 @@ Tasks live in a tracker, not in your head and not in the priorities file.
 ## At launch
 
 1. In one Bash call, run the sweep and the spend check:
-   `bash "<scripts>/sweep.sh"; python3 -I "<scripts>/spend.py" --current; python3 -I "<scripts>/spend.py" --trend`.
+   `bash "<scripts>/sweep.sh" --orchestrator; python3 -I "<scripts>/spend.py" --current; python3 -I "<scripts>/spend.py" --trend`.
    No scout for the launch scan. Also read the open tasks from the tracker (see
    `references/tracker.md`).
 2. Read the priorities file. If it is missing or empty, take the priorities from the
@@ -275,6 +282,10 @@ Tasks live in a tracker, not in your head and not in the priorities file.
 - Keep watching a `ready for review` PR until it merges or closes. On a merge conflict or
   a failed check, send a fix worker at once, set a `step:` label, and ask for review again
   when it is fixed. Details are in `references/pr-rules.md`.
+- Watch those PRs with `python3 -I "<scripts>/pr_watch.py" <numbers>` under
+  `run_in_background`, not with repeated `gh pr view` calls. It exits only on a change;
+  restart it after you act. `--snapshot` gives one line per PR for a report. See
+  `references/sweep-and-watch.md`.
 - When I change the priorities, update the file and its date.
 - Anything not in the file is a side quest. Take it only when every priority waits on me.
 

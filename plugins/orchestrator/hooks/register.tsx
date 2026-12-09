@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register, Timer } from 'claude-code'
+import type { AgentStatus, EngineInterface, Register, Timer } from 'claude-code'
 
 import type { Loaded, OrchView } from '../types'
 import { CONFIG_FILE, DEFAULT_SOURCES, parseConfig } from './config'
@@ -10,7 +10,20 @@ import { isRecord } from './json'
 import { loadMarkdown } from './markdown'
 import type { TrackedQuestion } from '../types'
 import { firstLine, MAX_QUESTIONS, notePrompt, takePending, toEntry } from './questions'
+import { refreshAfterCommand, startPrStatus } from './prstatus'
 import { clockTime, loadMcp, truncate } from './tasks'
+import {
+  buildRows,
+  countToolCall,
+  isActive,
+  readThreshold,
+  REDRAW_MS,
+  rowText,
+  trackAgents,
+  WORKERS_COMMAND,
+  WORKERS_PANE,
+  WORKERS_TITLE,
+} from './workers'
 
 const PANE = 'orchestrator-tasks'
 const COMMAND = 'orchestrator-tasks'
@@ -199,6 +212,9 @@ let isForced = false
 /** The value of `isForced` that the read in progress started with. */
 let isReadForced = false
 
+/** Prunes the worker maps from the agent list, for when the Workers pane is not drawn. */
+const pruneWorkers = async ($: EngineInterface) => trackAgents(await $.agent.list(), await $.clock.now())
+
 /**
  * Refreshes the pane. One read runs at a time: a call during a read asks for
  * one more read after it, so a burst of task writes costs two reads, and the
@@ -226,8 +242,14 @@ const refresh = ($: EngineInterface, isAfterWrite = false): Promise<void> => {
 }
 
 let tick: Timer | undefined
+let workersTick: Timer | undefined
 
-export const register: Register = on => {
+export const register: Register = (on, options) => {
+  // The worker pane and the PR status line are off until turned on in the plugin options.
+  const isWorkerPane = options.workerPane === true
+  const isPrStatus = options.prStatusLine === true
+  const threshold = readThreshold(options.toolThreshold)
+
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: COMMAND,
@@ -241,6 +263,17 @@ export const register: Register = on => {
     }
     void $.ui.open({ id: PANE, title: TITLE }).catch(() => undefined)
     void refresh($)
+    if (isWorkerPane) {
+      try {
+        await $.command.register({ name: WORKERS_COMMAND, description: "Show this session's subagents in a pane" })
+        workersTick?.cancel()
+        workersTick = $.clock.every(REDRAW_MS, () => $.ui.invalidate('ui.render'))
+        void $.ui.open({ id: WORKERS_PANE, title: WORKERS_TITLE }).catch(() => undefined)
+      } catch {
+        workersTick = undefined
+      }
+    }
+    if (isPrStatus) startPrStatus($)
 
     return next(e)
   })
@@ -270,9 +303,45 @@ export const register: Register = on => {
   on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
     const result = await next(e)
     if (typeof e.command === 'string' && GH_WRITE.test(e.command)) void refresh($, true)
+    if (isPrStatus) void refreshAfterCommand($, e.command, e.agentId).catch(() => undefined)
 
     return result
   }).catch(($, e, next) => next(e))
+
+  on('tool.call', async ($, e, next) => {
+    if (isWorkerPane && typeof e.agentId === 'string') {
+      // The pane may never be drawn: a newly counted agent prunes the worker maps too.
+      if (countToolCall(e.agentId)) void pruneWorkers($).catch(() => undefined)
+    }
+
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
+  on('command.run', { command: WORKERS_COMMAND }, async $ => {
+    await $.ui.open({ id: WORKERS_PANE, title: WORKERS_TITLE })
+
+    return { text: 'Workers pane opened.' }
+  })
+
+  on('ui.render', { component: 'Pane', requestId: WORKERS_PANE }, async ($, e) => {
+    const { Box, Text } = $.ui.resolve(e)
+    const rows = buildRows(await $.agent.list().catch(() => []), await $.clock.now(), threshold)
+    const width = Math.max(20, e.props.bodyColumns ?? 40)
+    const activeCount = rows.filter(r => isActive({ status: r.state as AgentStatus })).length
+
+    return (
+      <Box flexDirection="column">
+        <Text dimColor>{`${activeCount} active · ${rows.length} shown · warn over ${threshold} tools`}</Text>
+        {rows.length === 0 && <Text dimColor>No subagents in the last hour.</Text>}
+        {rows.map(r => (
+          <Text color={r.isWarning ? 'warning' : undefined} dimColor={!isActive({ status: r.state as AgentStatus })}>
+            {rowText(r, threshold).slice(0, width)}
+          </Text>
+        ))}
+        <Text dimColor>Tool counts start when the mod loads.</Text>
+      </Box>
+    )
+  })
 
   on('prompt.submit', async ($, e, next) => {
     try {

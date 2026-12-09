@@ -1,12 +1,18 @@
 #!/usr/bin/env bash
 # sweep.sh: one short digest of a repo's work state for the orchestrator.
 #
-# Usage: sweep.sh [--no-fetch] [--no-projects] [--priorities FILE]
+# Usage: sweep.sh [--no-fetch] [--no-projects] [--priorities FILE] [--orchestrator | --hooks-off]
 #
 # Run it inside any folder of a git repo. It needs git, and gh for the GitHub
-# parts. It writes nothing except the remote-tracking refs that `git fetch`
-# updates (skip that with --no-fetch). It spends two GitHub API calls: one for
-# pull requests, one for issues and their Project Status. The cost per merged
+# parts. It writes only the remote-tracking refs that `git fetch` updates (skip that with
+# --no-fetch) and, with --orchestrator, the session marker that turns the orchestrator hooks
+# on (the orchestrator launch command passes it; a plain run never marks a session).
+# --hooks-off removes the marker of the current session (CLAUDE_CODE_SESSION_ID).
+# It spends two GitHub API calls: one for
+# pull requests, one for issues and their Project Status, plus one `gh pr list` (and one
+# `gh repo view`) for the one-line worktree_sweep.py dry run count. The worktree dry run and
+# the follow-ups count each stop after 25 seconds (SWEEP_TIME_LIMIT overrides it; the output
+# says "sweep: skipped (timeout)"). The cost per merged
 # pull request reads the local score ledger and adds no call. A failed API call
 # prints "not read" and the sweep goes on; only "not a git repo" exits non-zero.
 #
@@ -18,12 +24,15 @@ set -f # no globbing: word splitting below must never expand a "?" or "*"
 FETCH=1
 PROJECTS=1
 PRIORITIES=""
+MARK=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --no-fetch) FETCH=0 ;;
     --no-projects) PROJECTS=0 ;;
     --priorities) shift; PRIORITIES="$1" ;;
-    -h | --help) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --orchestrator) MARK=on ;;
+    --hooks-off) MARK=off ;;
+    -h | --help) awk 'NR > 1 { if (/^#/) { sub(/^# ?/, ""); print } else exit }' "$0"; exit 0 ;;
     *) echo "sweep: unknown option $1" >&2; exit 2 ;;
   esac
   shift
@@ -45,6 +54,30 @@ HAVE_GH=0
 command -v gh >/dev/null 2>&1 && HAVE_GH=1
 
 echo "SWEEP $(basename "$MAIN")  $(date '+%Y-%m-%d %H:%M')"
+
+# Opt-in marker for the orchestrator hooks (hooks/*.py), written only with --orchestrator. They
+# act only in a session that has this file, and every hook run refreshes its mtime. The id is CLAUDE_CODE_SESSION_ID from the
+# harness. With no id there is no marker (a guess from the newest transcript could pick another
+# session). Markers untouched for 7 days are pruned. Fail soft.
+SCRIPT_DIR_WT=$(cd "$(dirname "$0")" && pwd)
+STATE_DIR=$(python3 -I "$SCRIPT_DIR_WT/orch_state.py" 2>/dev/null)
+[ -n "$STATE_DIR" ] || STATE_DIR="${ORCHESTRATOR_STATE_DIR:-$HOME/.claude/orchestrator-state}"
+SID=$(printf '%s' "${CLAUDE_CODE_SESSION_ID:-}" | tr -cd 'A-Za-z0-9_-')
+if [ -d "$STATE_DIR/sessions" ]; then
+  find "$STATE_DIR/sessions" -type f -mtime +7 -delete 2>/dev/null
+fi
+if [ "$MARK" = off ]; then
+  if [ -n "$SID" ]; then rm -f "$STATE_DIR/sessions/$SID" 2>/dev/null; fi
+  echo "orchestrator hooks: off${SID:+ for session $SID}"
+elif [ "$MARK" != on ]; then
+  echo "orchestrator hooks: not marked (run with --orchestrator to turn them on)"
+elif [ -z "$SID" ]; then
+  echo "orchestrator hooks: off (no session id)"
+elif mkdir -p "$STATE_DIR/sessions" 2>/dev/null && touch "$STATE_DIR/sessions/$SID" 2>/dev/null; then
+  echo "orchestrator hooks: on for session $SID"
+else
+  echo "orchestrator hooks: off (cannot write $STATE_DIR/sessions)"
+fi
 
 # Remote and default branch.
 FETCH_NOTE=""
@@ -152,6 +185,49 @@ $(printf '%s\n' "$WTLIST" | awk '
   END          { if (p != "") print p "\t" b "\t" l }')
 EOF
 [ "$n" -gt "$MAX_WT" ] && echo "  ... $((n - MAX_WT)) more"
+
+# Run a command with a time limit in seconds. Exit 124 means it ran out of time.
+run_limited() {
+  secs=$1; shift
+  if command -v timeout >/dev/null 2>&1; then timeout "$secs" "$@"
+  elif command -v gtimeout >/dev/null 2>&1; then gtimeout "$secs" "$@"
+  else
+    python3 -I -c 'import subprocess, sys
+try:
+    sys.exit(subprocess.run(sys.argv[2:], timeout=float(sys.argv[1])).returncode)
+except subprocess.TimeoutExpired:
+    sys.exit(124)' "$secs" "$@"
+  fi
+}
+
+# Finished worktrees that worktree_sweep.py could remove. Dry run only; fail soft; 25 s limit
+# (the script also stops itself 3 s sooner with exit 5).
+LIMIT=${SWEEP_TIME_LIMIT:-25}
+case "$LIMIT" in '' | *[!0-9]*) LIMIT=25 ;; esac
+BUDGET=$((LIMIT > 4 ? LIMIT - 3 : 1))
+if [ "$HAVE_GH" = 1 ] && command -v python3 >/dev/null 2>&1; then
+  WT_OUT=$(run_limited "$LIMIT" python3 -I "$SCRIPT_DIR_WT/worktree_sweep.py" --repo "$MAIN" --no-fetch --quiet --budget "$BUDGET" 2>/dev/null)
+  case $? in
+    0) WT_SWEEP=$(printf '%s\n' "$WT_OUT" | tail -1) ;;
+    124 | 5) WT_SWEEP="sweep: skipped (timeout)" ;;
+    *) WT_SWEEP="" ;;
+  esac
+fi
+echo "  ${WT_SWEEP:-worktree sweep: not run (needs gh and python3)}"
+
+# One-line count of waiting items with no activity (followups.py). Fail soft; 25 s limit.
+FU_TIMEOUT=0
+if [ "$HAVE_GH" = 1 ] && command -v python3 >/dev/null 2>&1 && [ "$PROJECTS" = 1 ]; then
+  FU_COUNT=$(run_limited "$LIMIT" python3 -I "$SCRIPT_DIR_WT/followups.py" --repo "$SLUG" --count 2>/dev/null)
+  [ $? = 124 ] && FU_TIMEOUT=1
+fi
+[ "$FU_TIMEOUT" = 1 ] && FU_COUNT="timeout"
+case "$FU_COUNT" in
+  timeout) echo "follow-ups: skipped (timeout)" ;;
+  '' | *[!0-9]*) echo "follow-ups: not read" ;;
+  0) echo "follow-ups: none waiting 3+ days" ;;
+  *) echo "follow-ups: $FU_COUNT waiting 3+ days (python3 -I \"$SCRIPT_DIR_WT/followups.py\" lists them)" ;;
+esac
 
 # Local branches with commits that origin does not have.
 echo
