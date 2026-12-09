@@ -39,7 +39,8 @@ HEAD is never detached first; when git refuses, the tree stays as it was (a lock
 this run took off is put back) and the KEEP line says so.
 After a removal for a merged or closed PR (or with --done), the local branch is
 deleted only when it still points at the removed tree's HEAD and that commit is
-contained in a remote-tracking ref or in the default branch; else the branch
+contained in a remote-tracking ref or in the default branch, or is exactly the head
+commit of a merged or closed PR (GitHub keeps it in `pull/<n>/head`); else the branch
 stays. A tree removed by --idle keeps its branch.
 
 Folders under .claude/worktrees that git no longer lists are reported as
@@ -47,23 +48,27 @@ orphans, with their file count and size. A folder that contains or is inside a
 registered worktree is never an orphan (its other children are judged instead).
 A symlink is never followed, removed or counted as removed. An orphan is
 removed only with --apply --orphans, only when no process is inside it, and
-only when no file in it was modified in the last 24 hours.
+only when no file or folder in it (the folder itself too) was modified in the last 24 hours.
 
 --done PATH_OR_AGENT_ID [...] is the mode for the orchestrator after a worker report.
 It looks only at the named worktrees (a path, a folder name `<id>` or `agent-<id>`, or
-an id in the lock reason; each must match exactly one linked worktree) and asks no PR.
-A named worktree is removed, and unlocked first if it is locked, only when ALL of
-these hold: it is not the main worktree or on the default branch, it is clean under the same ignored-file rules, its HEAD is contained in a
-remote-tracking ref (after the fetch, unless --no-fetch), and no process has its
-working directory inside. Claude Code locks an agent worktree with the pid of the
-session, so that lock outlives the agent; --done ignores it. --done does not go with
---idle, --orphans or --include-locked.
+an id in the lock reason; each must match exactly one linked worktree; a tree named twice
+counts once). A named worktree is removed, and unlocked first if it is locked, only when
+ALL of these hold: it is not the main worktree or on the default branch, it is clean
+under the same ignored-file rules, its HEAD is contained in a remote-tracking ref (after
+the fetch, unless --no-fetch) or is exactly the head commit of a merged or closed PR (gh
+is asked only in that case, once), and no process has its working directory inside.
+Claude Code locks an agent worktree with the pid of the session (reason `claude agent
+<name> (pid <n> start <ctime in UTC>)`), so that lock outlives the agent; --done ignores
+a lock whose reason starts with `claude agent` and keeps a tree with any other lock.
+--done does not go with --idle, --orphans or --include-locked.
 
 Exit codes: 0 done (also for a dry run), 1 not inside a git repo, 2 bad usage,
 5 the --budget ran out, 6 --done kept at least one named worktree.
 """
 
 import argparse
+import calendar
 import datetime
 import fnmatch
 import json
@@ -83,6 +88,7 @@ PR_LIMIT = 300
 JUNK_DEFAULT = ["node_modules", ".pnpm-store", "dist", "build", "out", "coverage", ".turbo",
                 ".moon/cache", ".next", ".astro", "__pycache__", ".pytest_cache", "*.log", ".DS_Store"]
 NEVER_JUNK = [".env*", "*.db", "*.sqlite*"]
+AGENT_LOCK = "claude agent"  # Claude Code's lock reason for an agent worktree starts so
 START_TOLERANCE = 60  # seconds between a lock's recorded start time and the process start
 ORPHAN_FRESH = 86400  # an orphan with a file modified this recently stays
 
@@ -119,6 +125,32 @@ def real(path):
     return os.path.realpath(path)
 
 
+C_ESCAPES = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}
+
+
+def c_unquote(text):
+    """The text git wrote with quote_c_style ("..." with backslash escapes and octal bytes),
+    as it was before quoting. Text without the quotes is returned as it is."""
+    if len(text) < 2 or text[0] != '"' or text[-1] != '"':
+        return text
+    body, out, i = text[1:-1], bytearray(), 0
+    while i < len(body):
+        c = body[i]
+        if c == "\\" and i + 1 < len(body):
+            nxt = body[i + 1]
+            if re.fullmatch(r"[0-7]{3}", body[i + 1:i + 4]):
+                out.append(int(body[i + 1:i + 4], 8))
+                i += 4
+                continue
+            if nxt in C_ESCAPES:
+                out.append(C_ESCAPES[nxt])
+                i += 2
+                continue
+        out += c.encode()
+        i += 1
+    return out.decode("utf-8", "replace")
+
+
 def list_worktrees(cwd):
     """Parse `git worktree list --porcelain` into dicts. The first is the main one."""
     code, out = git(cwd, "worktree", "list", "--porcelain")
@@ -136,7 +168,7 @@ def list_worktrees(cwd):
             elif key == "branch":
                 wt["branch"] = val.removeprefix("refs/heads/")
             elif key == "locked":
-                wt["locked"] = val or True
+                wt["locked"] = c_unquote(val) or True
             elif key == "bare":
                 wt["bare"] = True
         if wt["path"]:
@@ -235,6 +267,14 @@ def pr_info(prs, owner, branch, head, cwd=None, can_fetch=False):
     return None, "no PR for the branch"
 
 
+def done_pr_heads(prs):
+    """Head commits of merged or closed PRs. GitHub keeps such a commit in the PR's
+    `pull/<n>/head` ref, so a local branch at one of them loses no work."""
+    if not isinstance(prs, list):
+        return frozenset()
+    return frozenset(p["headRefOid"] for p in prs if p.get("state") in DONE_STATES and p.get("headRefOid"))
+
+
 def default_branch(main):
     code, out = git(main, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD")
     if code == 0 and out.strip():
@@ -271,8 +311,9 @@ def last_touched(path, head):
 def parse_start(text):
     """A start time written in a lock reason as epoch seconds, or None when it cannot be read.
 
-    Takes epoch seconds or milliseconds (from 2001 to tomorrow), ISO 8601, or the
-    `ps -o lstart=` form."""
+    Takes epoch seconds or milliseconds (from 2001 to tomorrow), ISO 8601 (UTC when it
+    names no offset), or the ctime form (`Mon Dec  8 10:00:00 2026`) read as UTC: Claude Code
+    writes the lock start time in UTC, and process_start runs ps with TZ=UTC."""
     text = " ".join(text.split())
     if re.fullmatch(r"\d+(\.\d+)?", text):
         # Only a plausible epoch in seconds or milliseconds; any other number is unreadable,
@@ -284,19 +325,23 @@ def parse_start(text):
             return value / 1000
         return None
     try:
-        return datetime.datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+        stamp = datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=datetime.timezone.utc)
+        return stamp.timestamp()
     except ValueError:
         pass
     try:
-        return time.mktime(time.strptime(text, "%a %b %d %H:%M:%S %Y"))
+        return calendar.timegm(time.strptime(text, "%a %b %d %H:%M:%S %Y"))
     except (ValueError, OverflowError):
         return None
 
 
 def process_start(pid):
-    """Start time of a process as epoch seconds, or None when ps cannot say."""
+    """Start time of a process as epoch seconds, or None when ps cannot say. ps prints it
+    in UTC (TZ=UTC), the same zone as the lock reason."""
     code, out = run(["ps", "-o", "lstart=", "-p", str(pid)], timeout=NET_TIMEOUT,
-                    env=dict(os.environ, LC_ALL="C"))
+                    env=dict(os.environ, LC_ALL="C", TZ="UTC"))
     if code != 0 or not out.strip():
         return None
     return parse_start(out)
@@ -457,39 +502,64 @@ def find_named(trees, name):
     return matches[0], None
 
 
-def judge_done(wt, cwds, allow, default):
-    """--done rules: clean, HEAD on a remote-tracking ref, no process inside. Locks and PRs
-    do not count. Return (remove, reason)."""
+def judge_done(wt, cwds, allow, default, pr_heads):
+    """--done rules: clean, HEAD on a remote-tracking ref or the head commit of a merged or
+    closed PR, no process inside, and no lock other than Claude Code's agent lock.
+    `pr_heads` is called only when HEAD is on no remote-tracking ref; it returns the set
+    of merged or closed PR head commits, or None when gh failed. Return (remove, reason)."""
     if wt["bare"]:
         return False, "bare repository"
     if wt["branch"] and wt["branch"] == default:
         return False, "on the default branch (never removed)"
+    if wt["locked"] and not (isinstance(wt["locked"], str) and wt["locked"].startswith(AGENT_LOCK)):
+        shown = f" ({wt['locked']})" if isinstance(wt["locked"], str) else ""
+        return False, f"locked by something other than a Claude Code agent{shown}; unlock it by hand"
     problem = why_not_clean(wt["path"], cwds, allow)
     if problem:
         return False, problem
-    if not wt["head"] or not on_remote_ref(wt["path"], wt["head"]):
-        return False, "HEAD is not on any remote-tracking ref (push it first)"
-    return True, "named with --done, clean, HEAD on a remote-tracking ref"
+    if not wt["head"]:
+        return False, "no HEAD commit"
+    if on_remote_ref(wt["path"], wt["head"]):
+        return True, "named with --done, clean, HEAD on a remote-tracking ref"
+    heads = pr_heads()
+    if heads is None:
+        return False, "HEAD is not on any remote-tracking ref and gh failed (cannot check the PRs)"
+    if wt["head"] not in heads:
+        return False, "HEAD is not on any remote-tracking ref or the head of a merged or closed PR (push it first)"
+    return True, "named with --done, clean, HEAD is the head commit of a merged or closed PR"
 
 
 def run_done(args, trees, main_path, default, cwds, allow):
     """Handle --done: only the named worktrees. Exit 0 when all went (or would go), else 6."""
-    lines, removed, kept = [], 0, 0
+    lines, removed, removable, kept, seen = [], 0, 0, 0, set()
+    loaded = []
+
+    def pr_heads():
+        # Asked from gh once, and only when a named tree's HEAD is on no remote-tracking ref.
+        if not loaded:
+            prs = load_prs(main_path)
+            loaded.append(None if prs is False else done_pr_heads(prs))
+        return loaded[0]
+
     for name in args.done:
         wt, why = find_named(trees, name)
         if wt is None:
             kept += 1
             lines.append(f"KEEP    {name}: {why}")
             continue
+        if real(wt["path"]) in seen:
+            continue  # the same tree named twice
+        seen.add(real(wt["path"]))
         label = wt["branch"] or "(detached)"
-        ok, reason = judge_done(wt, cwds, allow, default)
+        ok, reason = judge_done(wt, cwds, allow, default, pr_heads)
         if not ok:
             kept += 1
             lines.append(f"KEEP    {wt['path']} [{label}]: {reason}")
         elif not args.apply:
+            removable += 1
             lines.append(f"REMOVE  {wt['path']} [{label}]: {reason}")
         else:
-            err, note = remove(main_path, wt, True, default)
+            err, note = remove(main_path, wt, True, default, (loaded and loaded[0]) or frozenset())
             if err:
                 kept += 1
                 lines.append(f"KEEP    {wt['path']} [{label}]: {err}")
@@ -502,22 +572,23 @@ def run_done(args, trees, main_path, default, cwds, allow):
         for line in lines:
             print(line)
     verb = "removed" if args.apply else "removable (dry run)"
-    print(f"worktree sweep --done: {removed if args.apply else len(args.done) - kept} {verb}, {kept} kept")
+    print(f"worktree sweep --done: {removed if args.apply else removable} {verb}, {kept} kept")
     return 6 if kept else 0
 
 
-def branch_safe_to_delete(main, branch, head, default):
+def branch_safe_to_delete(main, branch, head, default, pr_heads=frozenset()):
     """True when deleting the local branch loses no commit: it still points at HEAD of the
-    removed tree, and that commit is contained in a remote-tracking ref or the default branch."""
+    removed tree, and that commit is contained in a remote-tracking ref or the default
+    branch, or is exactly the head commit of a merged or closed PR (`pr_heads`)."""
     code, out = git(main, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}")
     if code != 0 or out.strip() != head:
         return False
-    if on_remote_ref(main, head):
+    if head in pr_heads or on_remote_ref(main, head):
         return True
     return git(main, "merge-base", "--is-ancestor", head, f"refs/heads/{default}")[0] == 0
 
 
-def remove(main, wt, delete_branch, default):
+def remove(main, wt, delete_branch, default, pr_heads=frozenset()):
     """Unlock if needed, run `git worktree remove` (no --force), then delete the branch when
     allowed and safe. HEAD is never touched first. When git refuses, the tree stays exactly
     as it was: a lock this run took off is put back with its reason.
@@ -539,9 +610,9 @@ def remove(main, wt, delete_branch, default):
         return None, ""
     if not delete_branch:
         return None, "; branch kept"
-    if not branch_safe_to_delete(main, branch, head, default):
-        return None, "; branch kept (its head is on no remote-tracking ref or the default branch)"
-    # Checked just above: every commit of the branch is on a remote ref or the default branch.
+    if not branch_safe_to_delete(main, branch, head, default, pr_heads):
+        return None, "; branch kept (its head is on no remote-tracking ref, the default branch or a PR head)"
+    # Checked just above: every commit of the branch is on a remote ref, the default branch or a PR head.
     if git(main, "branch", "-D", branch)[0] != 0:
         return None, "; branch kept (git branch -D refused)"
     return None, "; branch deleted"
@@ -587,11 +658,18 @@ def orphans(main, listed):
 
 
 def folder_facts(path):
-    """(file count, total bytes, newest file mtime or None). Symlinks count as files, never followed."""
+    """(file count, total bytes, newest mtime or None). The mtime is the newest of every file,
+    link and folder (the root too): a deleted or renamed file leaves its mark only on its
+    folder. Symlinks count as files, never followed."""
     count, size, newest = 0, 0, None
     for dirpath, dirnames, filenames in os.walk(path, followlinks=False):
         if _deadline is not None and _deadline - time.monotonic() <= 0:
             raise BudgetExceeded
+        try:
+            mtime = os.lstat(dirpath).st_mtime
+            newest = mtime if newest is None else max(newest, mtime)
+        except OSError:
+            pass
         links = [d for d in dirnames if os.path.islink(os.path.join(dirpath, d))]
         for name in filenames + links:
             try:
@@ -660,6 +738,7 @@ def _main_cli(argv=None):
         return run_done(args, trees, main_path, default, cwds, ignored_ok_list())
     todo = [wt for wt in trees[1:] if not wt["bare"]]
     prs = load_prs(main_path) if todo else []
+    pr_heads = done_pr_heads(prs)
     owner = repo_owner(main_path) if todo else None
     allow = ignored_ok_list()
 
@@ -672,7 +751,7 @@ def _main_cli(argv=None):
         if ok:
             removable += 1
             if args.apply:
-                err, note = remove(main_path, wt, del_branch, default)
+                err, note = remove(main_path, wt, del_branch, default, pr_heads)
                 if err:
                     errors += 1
                     lines.append(f"KEEP    {wt['path']} [{name}]: {err}")
@@ -701,7 +780,7 @@ def _main_cli(argv=None):
         if is_busy(path, cwds) is not False:
             lines.append(f"ORPHAN  {path} ({held}): kept (a process is inside, or the check could not run)")
         elif newest is not None and now - newest < ORPHAN_FRESH:
-            lines.append(f"ORPHAN  {path} ({held}): kept (a file was modified in the last 24 hours)")
+            lines.append(f"ORPHAN  {path} ({held}): kept (a file or folder was modified in the last 24 hours)")
         elif args.apply and args.orphans:
             shutil.rmtree(path, ignore_errors=True)
             if os.path.lexists(path):

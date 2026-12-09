@@ -690,5 +690,104 @@ class SweepTest(unittest.TestCase):
         self.assertFalse(self.lock_reason(path))
 
 
+    # Review round 3.
+
+    def own_start_utc(self):
+        """This process's start time in the ctime form, in UTC, as Claude Code writes it."""
+        return subprocess.run(["ps", "-o", "lstart=", "-p", str(os.getpid())], check=True, capture_output=True,
+                              text=True, env=dict(os.environ, LC_ALL="C", TZ="UTC")).stdout.strip()
+
+    def test_utc_lock_start_is_live_on_a_non_utc_machine(self):
+        old = os.environ.get("TZ")
+        def restore():
+            if old is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old
+            time.tzset()
+        self.addCleanup(restore)
+        os.environ["TZ"] = "America/Denver"
+        time.tzset()
+        reason = f"claude agent agent-t1 (pid {os.getpid()} start {self.own_start_utc()})"
+        self.assertTrue(worktree_sweep.lock_pid_alive(reason))
+        self.assertEqual(worktree_sweep.parse_start("Thu Jan  1 00:00:00 1970"), 0)
+
+    def test_done_accepts_merged_pr_head_after_remote_branch_deleted(self):
+        path, branch = self.worktree("agent-q1", state="MERGED")
+        git(self.main, "push", "-q", "origin", "--delete", branch)
+        git(self.main, "fetch", "-q", "--prune", "origin")
+        code, out = self.run_sweep("--apply", "--done", path)
+        self.assertEqual(code, 0, out)
+        self.assertFalse(os.path.exists(path))
+        self.assertNotIn(branch, self.branches())
+
+    def test_done_keeps_work_on_no_remote_ref_and_in_no_pr_head(self):
+        for state in ("OPEN", None):
+            path, branch = self.worktree(f"agent-q2{state}", state=state, push=False)
+            code, out = self.run_sweep("--apply", "--done", path)
+            self.assertEqual(code, 6, out)
+            self.assertTrue(os.path.isdir(path))
+            self.assertIn(branch, self.branches())
+
+    def test_done_keeps_when_gh_fails_and_head_is_unpushed(self):
+        path, _ = self.worktree("agent-q3", state="MERGED", push=False)
+        open(os.path.join(self.tmp, "gh-fail"), "w").close()
+        code, out = self.run_sweep("--apply", "--done", path)
+        self.assertEqual(code, 6, out)
+        self.assertIn("gh failed", out)
+        self.assertTrue(os.path.isdir(path))
+
+    def test_sweep_deletes_branch_at_a_closed_pr_head(self):
+        path, branch = self.worktree("agent-q4", state="CLOSED")
+        git(self.main, "push", "-q", "origin", "--delete", branch)
+        git(self.main, "fetch", "-q", "--prune", "origin")
+        out = self.sweep("--apply")
+        self.assertFalse(os.path.exists(path), out)
+        self.assertNotIn(branch, self.branches())
+        self.assertIn("branch deleted", out)
+
+    def test_done_keeps_a_lock_that_is_not_claude_codes(self):
+        path, _ = self.worktree("agent-q5", state=None)
+        self.lock(path, "on a USB disk")
+        code, out = self.run_sweep("--apply", "--done", path)
+        self.assertEqual(code, 6, out)
+        self.assertIn("locked by something other than a Claude Code agent (on a USB disk)", out)
+        self.assertTrue(os.path.isdir(path))
+        self.assertEqual(self.lock_reason(path), "on a USB disk")
+
+    def test_refused_removal_restores_the_exact_lock_text(self):
+        path, _ = self.worktree("agent-q6", state=None)
+        reason = f'claude agent agent-q6 (pid {os.getpid()} start 0) "quoted" caf\u00e9'
+        self.lock(path, reason)
+        self.touch(path, "untracked.txt")
+        with mock.patch.object(worktree_sweep, "why_not_clean", return_value=None):
+            code, out = self.run_sweep("--apply", "--done", path)
+        self.assertEqual(code, 6, out)
+        with open(os.path.join(self.main, ".git", "worktrees", "agent-q6", "locked"), encoding="utf-8") as f:
+            self.assertEqual(f.read().rstrip("\n"), reason)
+
+    def test_done_same_tree_named_twice_is_one_target(self):
+        path, _ = self.worktree("agent-q7", state=None)
+        for extra in ([], ["--apply"]):
+            code, out = self.run_sweep(*extra, "--done", path, "agent-q7")
+            self.assertEqual(code, 0, out)
+            self.assertIn("1 remov", out.splitlines()[-1])
+        self.assertFalse(os.path.exists(path))
+
+    def test_orphan_with_fresh_folder_mtime_kept(self):
+        orphan = os.path.join(self.main, ".claude", "worktrees", "agent-q8")
+        self.touch(orphan, "a.txt", "sub/b.txt")
+        self.age(orphan, 3)
+        os.remove(os.path.join(orphan, "sub", "b.txt"))  # only the folder's mtime changes
+        os.utime(os.path.join(orphan, "sub"), None)
+        out = self.sweep("--apply", "--orphans")
+        self.assertTrue(os.path.isdir(orphan), out)
+        self.assertIn("modified in the last 24 hours", out)
+        self.age(orphan, 3)
+        os.utime(orphan, None)  # the root folder alone
+        out = self.sweep("--apply", "--orphans")
+        self.assertTrue(os.path.isdir(orphan), out)
+
+
 if __name__ == "__main__":
     unittest.main()
