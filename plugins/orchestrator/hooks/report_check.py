@@ -6,8 +6,11 @@ It blocks (decision "block", which keeps the subagent running with the reason as
 instruction) when the subagent changed code and its final message
   - has no line that names a check with an exit code, or
   - claims in the first person and past tense that a /code-review ran ("I ran /code-review",
-    "ran /code-review", "code review: done"). Only the orchestrator runs it. A plan such as
-    "the orchestrator will run /code-review" or "please run /code-review" passes.
+    "ran /code-review", "code review: done", "/code-review passed", "/code-review found
+    nothing"). Only the orchestrator runs it. A plan such as "the orchestrator will run
+    /code-review", or a report of fixes for findings that a review found ("fixed the 3
+    problems the code review found"), passes. The verb and the review name must stand in
+    one clause (no ; . ! ? between them).
 "Changed code" is decided from facts, not from text patterns:
   - the `agent_type` must be known and in the `writing_agents` config list (never the
     plugin's scout, Explore, Plan, claude-code-guide or statusline-setup)
@@ -38,15 +41,18 @@ GIT_COMMIT = re.compile(r"(?:^|[\s;&|(])git(?:\s+(?:-[Cc]|--git-dir|--work-tree)
 CHECK_LINE = re.compile(r"(test|check|lint|type|build|unittest|pytest|format|fmt)[^\n]*"
                         r"\b(exit(?:ed)?(?: code| status)?\s*[=:]?\s*\d+|rc\s*=\s*\d+)", re.IGNORECASE)
 REVIEW_NAME = r"/?code[- ]review"
-# Between the verb and the review name no negation may stand ("I ran tests and did not run /code-review").
-NO_NEG = r"(?:(?!\b(?:not|never|without|skipped)\b|n't)[^\n])*?"
+# Between the verb and the review name no negation and no clause end may stand ("I ran tests and
+# did not run /code-review", "I ran lint (exit 0); /code-review is left for the orchestrator").
+NO_NEG = r"(?:(?!\b(?:not|never|without|skipped)\b|n't)[^\n;.!?])*?"
 # A claim fails whatever follows it ("I ran /code-review and it found no issues").
 REVIEW_CLAIMS = [
     re.compile(r"\b(?:I|we)\s+(?:(?:have|had|already|just)\s+)*(?:ran|run|completed|finished|performed)\b"
                + NO_NEG + REVIEW_NAME, re.IGNORECASE),
     re.compile(r"^\W*(?:ran|completed|finished|performed)\s+(?:the\s+)?" + REVIEW_NAME, re.IGNORECASE),
     re.compile(REVIEW_NAME + r"\s*(?:[:=-]|\bis\b|\bwas\b)\s*(?:done|passed|complete[d]?|clean)\b", re.IGNORECASE),
-    re.compile(REVIEW_NAME + r"\s+(?:found|reported|came back|returned|passed|ran)\b", re.IGNORECASE),
+    # A clean verdict only: "the code review found two bugs" reports findings, not a run of one's own.
+    re.compile(REVIEW_NAME + r"\s+(?:(?:found|reported|came back|returned)\s+(?:nothing|no\b|clean)|passed)",
+               re.IGNORECASE),
 ]
 WORKTREE = ".claude/worktrees"
 

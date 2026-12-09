@@ -206,6 +206,33 @@ class AgentGuard(Base):
                                       prompt="Read-only. List files.", **extra))
         self.assertIsNotNone(self.go(subagent_type="general-purpose", model="sonnet", prompt="Fix it."))
 
+    def test_read_only_exemption_only_at_the_start(self):
+        for prompt in ("Fix the bug. Do not touch the read-only config.", "Fix it, then change nothing else."):
+            self.assertIsNotNone(self.go(subagent_type="general-purpose", model="sonnet", prompt=prompt), prompt)
+        for prompt in ("Change nothing. Report the callers.", "  **Read-only**: list files."):
+            self.assertIsNone(self.go(subagent_type="general-purpose", model="sonnet", prompt=prompt), prompt)
+
+    def test_undecodable_agent_file_is_skipped_not_fatal(self):
+        cwd, home = os.path.join(self.state, "proj"), os.path.join(self.state, "home")
+        folder = os.path.join(cwd, ".claude", "agents")
+        self.write_agent(folder, "good", "sonnet")
+        with open(os.path.join(folder, "bad.md"), "wb") as f:
+            f.write(b"---\nname: bad\nmodel: \xff\xfe\n---\n")
+        models = agent_guard.agent_models(self.make_plugin("3.9.0", {"scout": "haiku"}), cwd, home)
+        self.assertEqual(models["good"], "sonnet")
+        self.assertNotIn("bad", models)
+
+    def test_bare_name_follows_project_user_plugin_priority(self):
+        cwd, home = os.path.join(self.state, "proj"), os.path.join(self.state, "home")
+        self.write_agent(os.path.join(cwd, ".claude", "agents"), "scout")  # pins no model
+        self.write_agent(os.path.join(home, ".claude", "agents"), "worker")  # pins no model
+        self.write_agent(os.path.join(home, ".claude", "agents"), "scout", "opus")
+        models = agent_guard.agent_models(self.make_plugin("3.9.0", {"scout": "haiku", "worker": "sonnet"}), cwd, home)
+        self.assertIsNone(models["scout"])  # the project agent, not the user or plugin one
+        self.assertIsNone(models["worker"])  # the user agent, not the plugin one
+        self.assertEqual(models["orchestrator:scout"], "haiku")
+        self.assertEqual(models["orchestrator:worker"], "sonnet")
+
     def write_agent(self, folder, name, model=None):
         os.makedirs(folder, exist_ok=True)
         line = f"model: {model}\n" if model else ""
@@ -319,6 +346,18 @@ class StopWatch(Base):
         self.assertEqual(self.run_with_scripts(pr, None), "")  # same partial content
         self.age_state()
         self.assertIn("removable", self.run_with_scripts(pr, "worktree sweep (dry run): 1 removable, 0 kept"))
+
+    def test_failed_scripts_never_change_the_stored_hash(self):
+        self.mark()
+        pr = "#2 OPEN merge=CONFLICTING checks=SUCCESS review=NONE\n"
+        self.assertIn("PR #2", self.run_with_scripts(pr, ""))
+        path = os.path.join(self.state, "stop_watch.json")
+        stored = json.load(open(path))["s1"]["hash"]
+        self.age_state()
+        self.assertEqual(self.run_with_scripts(None, None), "")  # both scripts failed: no lines
+        self.assertEqual(json.load(open(path))["s1"]["hash"], stored)
+        self.age_state()
+        self.assertEqual(self.run_with_scripts(pr, ""), "")  # the same full alert does not repeat
 
     def test_problem_that_returns_alerts_again(self):
         self.mark()
@@ -447,6 +486,16 @@ class ReportCheck(Base):
                      "Next step: /code-review (not run by me).", "I did not run /code-review; the orchestrator does.", "I didn't run /code-review.",
                      "I ran the tests and did not run /code-review.", "I haven't run /code-review yet."):
             self.assertIsNone(self.worker(self.GOOD + "\n" + plan), plan)
+
+    def test_honest_reports_about_a_review_pass(self):
+        for text in ("I ran lint (exit 0); /code-review is left for the orchestrator.",
+                     "Fixed the 3 problems the code review found.",
+                     "Addressed every finding that /code-review reported on the PR.",
+                     "The orchestrator's code review found two bugs; both are fixed."):
+            self.assertIsNone(self.worker(self.GOOD + "\n" + text), text)
+        for claim in ("I ran /code-review.", "/code-review passed with no findings.",
+                      "I ran lint, tests and /code-review."):
+            self.assertEqual(self.worker(self.GOOD + "\n" + claim)["decision"], "block", claim)
 
     def test_parent_transcript_is_never_read(self):
         parent = self.transcript((("Edit", {}),), "committed everything but no checks are named in this text")

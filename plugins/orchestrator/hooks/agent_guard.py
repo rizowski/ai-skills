@@ -9,7 +9,10 @@ Denies when:
     .claude/agents/*.md (the session cwd), ~/.claude/agents/*.md and the newest installed
     version of every other plugin. An unknown type is allowed.
   - the agent type is in `writing_agents` (config) and `isolation` is not "worktree",
-    unless its prompt says "Read-only" or "Change nothing"
+    unless its prompt starts with "Read-only" or "Change nothing"
+A bare agent name resolves like Claude Code does: a project agent wins over a user agent,
+and both win over a plugin agent of the same name (`<plugin>:<name>` names that plugin's).
+An agent file that cannot be read or decoded is skipped; the others still count.
 Config key to switch it off: "agent_guard": false. Never blocks another tool.
 """
 
@@ -22,7 +25,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import guard_lib  # noqa: E402
 
 PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-READ_ONLY = re.compile(r"read-only|change nothing", re.IGNORECASE)
+READ_ONLY = re.compile(r"\W*(?:read-only|change nothing)\b", re.IGNORECASE)  # at the start only
 
 
 BUILTIN_TYPES = {"general-purpose", "explore", "plan"}
@@ -33,7 +36,7 @@ def read_definition(path):
     try:
         with open(path, encoding="utf-8") as f:
             text = f.read()
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return None
     m = re.match(r"---\r?\n(.*?)\r?\n---", text, re.DOTALL)
     if not m:
@@ -50,11 +53,13 @@ def version_key(folder):
 
 
 def agent_dirs(plugin_root, cwd, home):
-    """(folder, plugin name or None) of every place an agent definition can live."""
-    dirs = [(os.path.join(plugin_root, "agents"), guard_lib.plugin_name(plugin_root))]
+    """(folder, plugin name or None) of every place an agent definition can live, in
+    Claude Code's priority order: project, user, then plugins (this one first)."""
+    dirs = []
     if cwd:
         dirs.append((os.path.join(cwd, ".claude", "agents"), None))
     dirs.append((os.path.join(home, ".claude", "agents"), None))
+    dirs.append((os.path.join(plugin_root, "agents"), guard_lib.plugin_name(plugin_root)))
     cache = os.path.join(home, ".claude", "plugins", "cache")
     own = os.path.realpath(plugin_root)
     for plugin_dir in glob.glob(os.path.join(cache, "*", "*")):
@@ -68,8 +73,10 @@ def agent_dirs(plugin_root, cwd, home):
 
 def agent_models(plugin_root=None, cwd=None, home=None):
     """{agent type: model or None} for every definition found. A plugin agent is listed
-    under its bare name and under `<plugin>:<name>`. The prefix is the `name` in
-    .claude-plugin/plugin.json, because the plugin folder in the cache is a version number."""
+    under `<plugin>:<name>`, and under its bare name only when no place earlier in the
+    priority order (project, user, an earlier plugin) defines that name. The prefix is the
+    `name` in .claude-plugin/plugin.json, because the plugin folder in the cache is a
+    version number. `model: inherit` pins nothing (None)."""
     models = {}
     for folder, plugin in agent_dirs(plugin_root or PLUGIN_ROOT, cwd, home or os.path.expanduser("~")):
         for path in sorted(glob.glob(os.path.join(folder, "*.md"))):
@@ -77,11 +84,9 @@ def agent_models(plugin_root=None, cwd=None, home=None):
             if not found:
                 continue
             name, model = found
-            for key in ({name, plugin + ":" + name} if plugin else {name}):
-                if model and model.lower() != "inherit":
-                    models[key] = model  # a pinned definition wins over an unpinned one
-                else:
-                    models.setdefault(key, None)
+            pinned = model if model and model.lower() != "inherit" else None
+            for key in ([name, plugin + ":" + name] if plugin else [name]):
+                models.setdefault(key, pinned)  # the first place in priority order decides
     return models
 
 
@@ -105,7 +110,7 @@ def decide(data, cfg, models):
     if not ti.get("model") and not models.get(kind) and (kind.lower() in BUILTIN_TYPES or kind in models):
         reasons.append(f'"{kind}" pins no model, so set `model` explicitly (workers and reviews start on sonnet)')
     if kind in guard_lib.writing_agents(cfg) and ti.get("isolation") != "worktree":
-        if not READ_ONLY.search(str(ti.get("prompt") or "")):
+        if not READ_ONLY.match(str(ti.get("prompt") or "")):
             reasons.append(f'"{kind}" can write code: set isolation "worktree" '
                            '(or give it a "Read-only" brief)')
     return reasons

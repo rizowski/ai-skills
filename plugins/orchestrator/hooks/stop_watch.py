@@ -101,12 +101,16 @@ def main():
     lines = problems(pr_text or "", wt_text or "")
     digest = hashlib.sha256("\n".join(lines).encode()).hexdigest()
     entry = state.get(sid, {})
-    block = bool(lines) and entry.get("hash") != digest
-    # An empty list clears the hash, so a problem that returns alerts again. Partial data
-    # (a script failed or timed out) stores the hash of the partial content, so the same
-    # partial alert never repeats; a fuller list later has another hash and alerts.
-    seen = digest if lines else ""
-    state[sid] = {"ts": now, "hash": seen}
+    failed = pr_text is None or wt_text is None
+    block = bool(lines) and digest not in (entry.get("hash"), entry.get("partial"))
+    # A full run stores its hash; an empty list clears it, so a problem that returns alerts
+    # again. A run where a script failed or timed out never changes the stored hash, so it
+    # cannot clear or replace a full alert; it keeps its own hash in "partial", so the same
+    # partial alert never repeats, and a fuller list later has another hash and alerts.
+    if failed:
+        state[sid] = {"ts": now, "hash": entry.get("hash", ""), "partial": digest if lines else ""}
+    else:
+        state[sid] = {"ts": now, "hash": digest if lines else ""}
     guard_lib.write_json_atomic(path, prune_state(state, now))
     if block:
         guard_lib.emit({"decision": "block", "reason": "Needs action before you stop:\n" + "\n".join(lines)})
