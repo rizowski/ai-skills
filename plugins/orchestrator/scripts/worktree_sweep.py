@@ -53,7 +53,7 @@ only when no file in it was modified in the last 24 hours.
 It looks only at the named worktrees (a path, a folder name `<id>` or `agent-<id>`, or
 an id in the lock reason; each must match exactly one linked worktree) and asks no PR.
 A named worktree is removed, and unlocked first if it is locked, only when ALL of
-these hold: it is clean under the same ignored-file rules, its HEAD is contained in a
+these hold: it is not the main worktree or on the default branch, it is clean under the same ignored-file rules, its HEAD is contained in a
 remote-tracking ref (after the fetch, unless --no-fetch), and no process has its
 working directory inside. Claude Code locks an agent worktree with the pid of the
 session, so that lock outlives the agent; --done ignores it. --done does not go with

@@ -6,25 +6,49 @@ Two scripts in the plugin's `scripts/` folder. The skill gives their folder as `
 
 `python3 -I "<scripts>/worktree_sweep.py" [--apply] [--orphans] [--idle DAYS] [--include-locked] [--no-fetch] [--quiet] [--budget SECONDS]`
 
+`python3 -I "<scripts>/worktree_sweep.py" [--apply] --done PATH_OR_AGENT_ID [...] [--no-fetch] [--quiet]`
+
 The default is a dry run. It prints one line per worktree: `REMOVE` with the reason, or `KEEP` with the reason, then a summary line. The launch sweep prints only that summary.
 
-A worktree is removed only when all of these hold:
+### After a worker report: `--done`
 
-- the PR of its branch is merged or closed. `gh` is asked once per run (`gh pr list --state all --limit 300`) and the answer is matched here by head branch, by the same repo owner as the base repo, and by the head commit (the PR whose head commit is the local head wins). When gh fails, times out (20 seconds) or the list is full with no match, the state is unknown and every worktree stays
+Run `python3 -I "<scripts>/worktree_sweep.py" --apply --done <worktree path>` after each worker report, instead of removing the worktree by hand. Claude Code locks an agent worktree with a reason that names the pid of the session, so the lock outlives the agent and the general sweep keeps the tree. `--done` handles exactly the named worktrees and nothing else (no PR lookup, no other worktree, no orphans). A name is a path, a folder name (`<id>` or `agent-<id>`), or an agent id in the lock reason, and it must match exactly one linked worktree.
+
+A named worktree is removed, and unlocked first if it is locked, only when all of these hold:
+
+- it is not the main worktree and its branch is not the default branch
+- it is clean under the ignored-file rules below
+- its HEAD is contained in a remote-tracking ref (the run fetches first unless `--no-fetch`)
+- no process has its working directory inside it (when that check cannot run, it stays)
+
+A PR state is not needed. The local branch is deleted under the branch rule below. `--done` does not go with `--idle`, `--orphans` or `--include-locked`. It exits 6 when it keeps any named worktree, so read the `KEEP` line.
+
+### General sweep
+
+The general sweep cleans the trees of merged or closed PRs. A worktree is removed only when all of these hold:
+
+- it is not the main worktree, and its branch is not the default branch
+- a PR of its branch covers its HEAD, and that PR is merged or closed. A PR covers HEAD only when its head commit is HEAD or HEAD is an ancestor of it; when the PR head commit is missing, the sweep fetches `pull/<n>/head` (not with `--no-fetch`). No other PR of the same branch name counts, so a follow-up commit after a merge, or a branch name reused fresh from the default branch, keeps the tree. When a PR cannot be checked, the tree stays. `gh` is asked once per run (`gh pr list --state all --limit 300`) and the answer is matched here by head branch, by the same repo owner as the base repo, and by the head commit. When gh fails, times out (20 seconds) or the list is full with no match, the state is unknown and every worktree stays
 - it has no uncommitted or untracked files, and no ignored file that is not junk. Ignored files are listed too (`git status --ignored`), because `git worktree remove` deletes them. The junk list is `node_modules`, `.pnpm-store`, `dist`, `build`, `out`, `coverage`, `.turbo`, `.moon/cache`, `.next`, `.astro`, `__pycache__`, `.pytest_cache`, `*.log` and `.DS_Store`; the config key `sweep_ignored_ok` replaces it. A file named `.env*` or a database file (`*.db`, `*.sqlite*`) is never junk. The `KEEP` line names what kept the tree
 - it is not locked (see `--include-locked`)
 - no commit of the branch is missing from the remote or from the PR
 - no process has its working directory inside it (one `lsof` call for all worktrees, 20 seconds; when the check cannot run, the worktree stays)
 
-`--apply` removes: it detaches HEAD, runs `git worktree remove` without `--force`, deletes the local branch only when it is merged or its PR merged, then runs `git worktree prune`. The main worktree is never touched.
+### Removal and branches
 
-- A locked worktree stays by default and the `KEEP` line says so. `--include-locked` opts in, and even then a worktree whose lock reason names a live pid stays; a dead or unnamed lock is unlocked before the removal.
+`--apply` runs `git worktree remove` without `--force` and never detaches HEAD first. When git refuses, the tree stays exactly as it was (a lock that the run took off is put back with its reason) and the `KEEP` line says so. Then it runs `git worktree prune`. The main worktree is never touched.
+
+The local branch is deleted only after a removal for a merged or closed PR or with `--done`, and only when the branch still points at the removed HEAD and that commit is contained in a remote-tracking ref or in the default branch. Otherwise the branch stays and the `REMOVED` line says `branch kept`. An unmerged branch is never force-deleted.
+
+### Other options
+
+- A locked worktree stays in the general sweep and the `KEEP` line says so. `--include-locked` opts in, and even then a worktree whose lock reason names a live pid stays. When the reason also gives the start time of that pid (`pid N start T`) and it differs from the start time of the live process, the pid was reused and counts as dead. A dead or unnamed lock is unlocked before the removal.
 - `--budget SECONDS` stops the whole run after that long with exit 5 (`sweep.sh` and the stop hook use it).
 - `--idle DAYS` also removes a clean, fully pushed worktree that nobody touched for DAYS days. Its branch stays.
-- A folder under `.claude/worktrees` that git no longer lists is an orphan. It is reported. It is deleted only with `--apply --orphans`, and only when no process is inside it.
-- Exit codes: 0 done (also for a dry run), 1 not inside a git repo, 2 bad usage, 5 the budget ran out.
+- A folder under `.claude/worktrees` that git no longer lists is an orphan, reported with its file count and size. A folder that contains or is inside a registered worktree is never an orphan; the scan judges its other children instead. A symlink is never followed, removed or counted as removed. An orphan is deleted only with `--apply --orphans`, only when no process is inside it, and only when no file in it was modified in the last 24 hours.
+- Exit codes: 0 done (also for a dry run), 1 not inside a git repo, 2 bad usage, 5 the budget ran out, 6 `--done` kept at least one named worktree.
 
-Run it with `--apply` after each worker report, instead of removing worktrees by hand. A `KEEP` line names what to look at: a dirty tree or unpushed commits go to a worker or scout to list, never to a delete.
+A `KEEP` line names what to look at: a dirty tree or unpushed commits go to a worker or scout to list, never to a delete.
 
 ## PR watch
 

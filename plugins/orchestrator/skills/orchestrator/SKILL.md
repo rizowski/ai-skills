@@ -109,11 +109,13 @@ answer, use one PR per feature. Read `references/pr-strategy.md` when you brief 
   slices are commits on the same feature branch.
 - **Resume a worker only while its cache is warm** (about 5 minutes) or when you truly
   need its context. Otherwise start a fresh worker that points at the PR or files.
-- **Give each worker its own worktree** (`isolation: "worktree"`). Once its work is
-  pushed and the worktree is clean, run `python3 -I "<scripts>/worktree_sweep.py" --apply`
-  after the worker report instead of cleaning up by hand. Leftover worktrees repeat the
-  project's skills in every agent's starting skill list. A `KEEP` line (dirty tree,
-  unpushed commits) goes to a scout to list; do not delete it. See
+- **Give each worker its own worktree** (`isolation: "worktree"`). After each worker
+  report, run `python3 -I "<scripts>/worktree_sweep.py" --apply --done <worktree path>`
+  instead of cleaning up by hand. It removes that tree only when it is clean, its HEAD is
+  pushed and no process is inside, even though the session still holds its lock. The
+  general sweep (`--apply` alone) cleans the trees of merged or closed PRs. Leftover
+  worktrees repeat the project's skills in every agent's starting skill list. A `KEEP`
+  line (dirty tree, unpushed commits) goes to a scout to list; do not delete it. See
   `references/sweep-and-watch.md`.
 - **Worker pane and PR status line.** Two optional mod parts, both off by default. `references/panes.md`
   says what they show and how to turn each on and off.
