@@ -27,6 +27,9 @@ import sys
 import time
 from datetime import datetime, timezone
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import orch_state  # noqa: E402
+
 DEFAULT_LABELS = ["ready for review"]
 
 QUERY = """
@@ -44,12 +47,8 @@ query($q: String!) {
 """
 
 
-def state_dir():
-    return os.environ.get("ORCHESTRATOR_STATE_DIR") or os.path.expanduser("~/.claude/orchestrator-state")
-
-
 def snooze_path():
-    return os.path.join(state_dir(), "followups.json")
+    return os.path.join(orch_state.state_dir(), "followups.json")
 
 
 def load_snoozes():
@@ -65,9 +64,7 @@ def save_snooze(slug, number, days, now):
     data = load_snoozes()
     repo = data.setdefault(slug, {})
     repo[str(number)] = now + days * 86400
-    os.makedirs(state_dir(), exist_ok=True)
-    with open(snooze_path(), "w", encoding="utf-8") as f:
-        json.dump(data, f)
+    orch_state.write_json_atomic(snooze_path(), data)
 
 
 def gh(args):

@@ -1,20 +1,31 @@
 #!/usr/bin/env python3
 """Remove finished git worktrees safely.
 
-Usage: python3 -I worktree_sweep.py [--apply] [--orphans] [--idle DAYS]
-                                    [--no-fetch] [--quiet] [--repo DIR]
+Usage: python3 -I worktree_sweep.py [--apply] [--orphans] [--idle DAYS] [--include-locked]
+                                    [--no-fetch] [--quiet] [--repo DIR] [--budget SECONDS]
 
 Run it inside any folder of a repo. It needs git and gh. The default is a dry
 run: it prints what it would remove and why every other worktree stays.
 
 A worktree is removed only when ALL of these hold:
   - the PR of its branch is merged or closed (asked from gh),
-  - the tree has no uncommitted or untracked files,
+  - the tree has no uncommitted or untracked files, and no ignored file that is not
+    on the junk list (node_modules, .pnpm-store, dist, build, out, coverage, .turbo,
+    .moon/cache, .next, .astro, __pycache__, .pytest_cache, *.log, .DS_Store). Change the
+    list with the `sweep_ignored_ok` key of config.json in the state folder. A file named
+    .env* or a database file (*.db, *.sqlite*) is never junk, so it keeps the tree,
+  - the worktree is not locked (a locked tree stays; --include-locked opts in, and even
+    then a lock whose reason names a live pid keeps it),
   - no commit of the branch is missing from the remote (or from the PR),
   - no process has its working directory inside the tree. When that check
     cannot run, the worktree stays.
 With --idle DAYS, a clean and fully pushed worktree that nobody touched for
 DAYS days is removed too (its branch stays).
+
+GitHub is asked once per run: one `gh pr list --state all --limit 300`, matched here by
+head branch, the repo owner and the head commit. Every gh and lsof call has a 20 s limit;
+when one runs out, every worktree stays. --budget SECONDS stops the whole run after that
+long (exit 5, nothing removed after that point).
 
 The main worktree is never touched. Nothing is force-deleted: a branch is
 deleted only when it is merged or its PR merged, and `git worktree remove` runs
@@ -24,25 +35,51 @@ Folders under .claude/worktrees that git no longer lists are reported as
 orphans. They are removed only with --apply --orphans, and only when no process
 is inside them.
 
-Exit codes: 0 done (also for a dry run), 1 not inside a git repo, 2 bad usage.
+Exit codes: 0 done (also for a dry run), 1 not inside a git repo, 2 bad usage,
+5 the --budget ran out.
 """
 
 import argparse
+import fnmatch
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import orch_state  # noqa: E402
+
 DONE_STATES = ("MERGED", "CLOSED")
+NET_TIMEOUT = 20  # seconds for every gh and lsof call
+PR_LIMIT = 300
+JUNK_DEFAULT = ["node_modules", ".pnpm-store", "dist", "build", "out", "coverage", ".turbo",
+                ".moon/cache", ".next", ".astro", "__pycache__", ".pytest_cache", "*.log", ".DS_Store"]
+NEVER_JUNK = [".env*", "*.db", "*.sqlite*"]
 
 
-def run(args, cwd=None):
-    """Run a command. Return (exit code, stdout). A missing program is code 127."""
+class BudgetExceeded(Exception):
+    pass
+
+
+_deadline = None  # time.monotonic() value after which no command starts
+
+
+def run(args, cwd=None, timeout=120):
+    """Run a command. Return (exit code, stdout). A missing program or a timeout is code 127."""
+    if _deadline is not None and _deadline - time.monotonic() <= 0:
+        raise BudgetExceeded
+    if _deadline is not None:
+        timeout = min(timeout, _deadline - time.monotonic())
     try:
-        p = subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=120)
-    except (OSError, subprocess.TimeoutExpired):
+        p = subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        if _deadline is not None and _deadline - time.monotonic() <= 0:
+            raise BudgetExceeded
+        return 127, ""
+    except OSError:
         return 127, ""
     return p.returncode, p.stdout
 
@@ -72,7 +109,7 @@ def list_worktrees(cwd):
             elif key == "branch":
                 wt["branch"] = val.removeprefix("refs/heads/")
             elif key == "locked":
-                wt["locked"] = True
+                wt["locked"] = val or True
             elif key == "bare":
                 wt["bare"] = True
         if wt["path"]:
@@ -82,7 +119,7 @@ def list_worktrees(cwd):
 
 def busy_dirs():
     """Working directories of all processes, or None when lsof cannot say."""
-    code, out = run(["lsof", "-a", "-d", "cwd", "-Fn"])
+    code, out = run(["lsof", "-a", "-d", "cwd", "-Fn"], timeout=NET_TIMEOUT)
     if code not in (0, 1) or (code == 1 and not out):
         return None
     return [real(line[1:]) for line in out.splitlines() if line.startswith("n")]
@@ -96,17 +133,39 @@ def is_busy(path, cwds):
     return any(c == root or c.startswith(root + os.sep) for c in cwds)
 
 
-def pr_info(main, branch):
-    """The newest PR of a branch as a dict, None when there is none, False on error."""
-    code, out = run(["gh", "pr", "list", "--head", branch, "--state", "all", "--limit", "10",
-                     "--json", "number,state,headRefOid"], cwd=main)
+def repo_owner(main):
+    """Login of the owner of the base repo, or None when gh cannot say."""
+    code, out = run(["gh", "repo", "view", "--json", "owner", "--jq", ".owner.login"], cwd=main, timeout=NET_TIMEOUT)
+    return out.strip().lower() if code == 0 and out.strip() else None
+
+
+def load_prs(main):
+    """All PRs of the repo from one gh call, newest first, as a list. False on error or timeout."""
+    code, out = run(["gh", "pr", "list", "--state", "all", "--limit", str(PR_LIMIT), "--json",
+                     "number,state,headRefName,headRefOid,headRepositoryOwner"], cwd=main, timeout=NET_TIMEOUT)
     if code != 0:
         return False
     try:
         prs = json.loads(out)
     except ValueError:
         return False
-    return max(prs, key=lambda p: p["number"]) if prs else None
+    return prs if isinstance(prs, list) else False
+
+
+def pr_info(prs, owner, branch, head):
+    """The PR of a branch from the loaded list: a dict, None when there is none, False when unknown.
+
+    Only a PR whose head repo has the base repo's owner counts (a fork's branch of the same
+    name is another branch). The PR whose head commit is the local head wins; else the newest.
+    A full list that shows no PR is not proof, so that case is unknown too."""
+    if prs is False or owner is None:
+        return False
+    mine = [p for p in prs if p.get("headRefName") == branch
+            and str((p.get("headRepositoryOwner") or {}).get("login", "")).lower() == owner]
+    if mine:
+        exact = [p for p in mine if p.get("headRefOid") == head]
+        return max(exact or mine, key=lambda p: p["number"])
+    return False if len(prs) >= PR_LIMIT else None
 
 
 def default_branch(main):
@@ -143,9 +202,68 @@ def last_touched(path, head):
     return max(times) if times else None
 
 
-def judge(main, wt, cwds, idle_days, now):
+def lock_pid_alive(reason):
+    """True when the lock reason names a pid that is alive."""
+    m = re.search(r"pid[^0-9]*(\d+)", reason if isinstance(reason, str) else "", re.IGNORECASE)
+    if not m:
+        return False
+    try:
+        os.kill(int(m.group(1)), 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True  # exists, owned by someone else
+    return True
+
+
+def ignored_ok_list():
+    """Junk allow-list: the `sweep_ignored_ok` config key, else the default."""
+    value = orch_state.load_config().get("sweep_ignored_ok")
+    if isinstance(value, list) and all(isinstance(v, str) for v in value):
+        return value
+    return JUNK_DEFAULT
+
+
+def is_junk(path, allow):
+    """True when an ignored path is on the allow-list. .env* and database files never are."""
+    path = path.strip().strip('"').rstrip("/")
+    base = path.rsplit("/", 1)[-1]
+    if any(fnmatch.fnmatch(base, pat) for pat in NEVER_JUNK):
+        return False
+    for pat in allow:
+        pat = pat.strip("/")
+        if "/" in pat:
+            if path == pat or path.endswith("/" + pat):
+                return True
+        elif fnmatch.fnmatch(base, pat):
+            return True
+    return False
+
+
+def tree_state(path):
+    """(count of uncommitted or untracked paths, list of ignored paths) or None when git failed."""
+    code, out = git(path, "--no-optional-locks", "status", "--porcelain", "--ignored=matching")
+    if code != 0:
+        return None
+    dirty, ignored = 0, []
+    for ln in out.splitlines():
+        if ln.startswith("!! "):
+            ignored.append(ln[3:])
+        elif ln.strip():
+            dirty += 1
+    return dirty, ignored
+
+
+def judge(main, wt, cwds, idle_days, now, prs=False, owner=None, allow=None, include_locked=False):
     """Return (remove, reason, delete_branch)."""
     path, branch, head = wt["path"], wt["branch"], wt["head"]
+    allow = JUNK_DEFAULT if allow is None else allow
+    if wt["locked"]:
+        reason = wt["locked"] if isinstance(wt["locked"], str) else ""
+        if not include_locked:
+            return False, f"locked{': ' + reason if reason else ''} (kept; --include-locked opts in)", False
+        if lock_pid_alive(reason):
+            return False, f"locked by a live process ({reason})", False
     if not os.path.isdir(path):
         return False, "folder is missing (git worktree prune clears it)", False
     busy = is_busy(path, cwds)
@@ -153,15 +271,20 @@ def judge(main, wt, cwds, idle_days, now):
         return False, "cannot tell whether a process is inside (lsof failed)", False
     if busy:
         return False, "a process has its working directory inside", False
-    code, out = git(path, "--no-optional-locks", "status", "--porcelain")
-    if code != 0:
+    st = tree_state(path)
+    if st is None:
         return False, "git status failed", False
-    if out.strip():
-        return False, f"{len(out.splitlines())} uncommitted or untracked file(s)", False
+    dirty, ignored = st
+    if dirty:
+        return False, f"{dirty} uncommitted or untracked file(s)", False
+    keepers = [p for p in ignored if not is_junk(p, allow)]
+    if keepers:
+        shown = ", ".join(p.strip().strip('"') for p in keepers[:3]) + (" ..." if len(keepers) > 3 else "")
+        return False, f"{len(keepers)} ignored path(s) not on the junk list: {shown}", False
 
-    pr = pr_info(main, branch) if branch else None
+    pr = pr_info(prs, owner, branch, head) if branch else None
     if pr is False:
-        pr_note = "PR state unknown (gh failed)"
+        pr_note = "PR state unknown (gh failed, timed out, or too many PRs)"
     elif branch is None:
         pr_note = "detached HEAD"
     elif pr is None:
@@ -195,7 +318,7 @@ def remove(main, wt, delete_branch, default):
     path, branch = wt["path"], wt["branch"]
     if branch:
         git(path, "checkout", "--quiet", "--detach")
-    if wt["locked"]:
+    if wt["locked"]:  # only reached with --include-locked and a dead or unnamed lock
         git(main, "worktree", "unlock", path)
     code, _ = git(main, "worktree", "remove", path)
     if code != 0:
@@ -223,16 +346,35 @@ def orphans(main, listed):
 
 
 def main_cli(argv=None):
+    """Run the sweep. Exit code 5 when --budget ran out."""
+    global _deadline
+    _deadline = None
+    try:
+        return _main_cli(argv)
+    except BudgetExceeded:
+        print("worktree_sweep: timeout (budget ran out)", file=sys.stderr)
+        return 5
+    finally:
+        _deadline = None
+
+
+def _main_cli(argv=None):
+    global _deadline
     ap = argparse.ArgumentParser(description="Remove finished git worktrees safely.")
     ap.add_argument("--apply", action="store_true", help="remove (default is a dry run)")
     ap.add_argument("--orphans", action="store_true", help="with --apply: delete orphan folders")
     ap.add_argument("--idle", type=float, metavar="DAYS", help="also remove clean, pushed worktrees untouched for DAYS")
+    ap.add_argument("--include-locked", action="store_true",
+                    help="also consider locked worktrees (one whose lock names a live pid still stays)")
+    ap.add_argument("--budget", type=float, metavar="SECONDS", help="stop after SECONDS with exit 5")
     ap.add_argument("--no-fetch", action="store_true", help="do not run git fetch first")
     ap.add_argument("--quiet", action="store_true", help="print only the summary line")
     ap.add_argument("--repo", default=".", help="folder inside the repo (default: current)")
     args = ap.parse_args(argv)
     if args.orphans and not args.apply:
         ap.error("--orphans needs --apply")
+    if args.budget:
+        _deadline = time.monotonic() + args.budget
 
     trees = list_worktrees(args.repo)
     if not trees:
@@ -244,12 +386,15 @@ def main_cli(argv=None):
     default = default_branch(main_path)
     cwds = busy_dirs()
     now = time.time()
+    todo = [wt for wt in trees[1:] if not wt["bare"]]
+    prs = load_prs(main_path) if todo else []
+    owner = repo_owner(main_path) if todo else None
+    allow = ignored_ok_list()
 
     lines, removable, kept, removed, errors = [], 0, 0, 0, 0
-    for wt in trees[1:]:
-        if wt["bare"]:
-            continue
-        ok, reason, del_branch = judge(main_path, wt, cwds, args.idle, now)
+    for wt in todo:
+        ok, reason, del_branch = judge(main_path, wt, cwds, args.idle, now, prs=prs, owner=owner,
+                                       allow=allow, include_locked=args.include_locked)
         name = wt["branch"] or "(detached)"
         if ok:
             removable += 1

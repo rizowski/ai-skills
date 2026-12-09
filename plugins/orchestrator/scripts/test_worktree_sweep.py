@@ -1,7 +1,8 @@
 """Tests for worktree_sweep.py. Run with `python3 -m unittest` in this folder.
 
 They build temp git repos with a bare remote and put a fake `gh` on PATH. The
-fake answers `gh pr list --head BRANCH` from a JSON file.
+fake answers `gh pr list` (one call, all PRs) and `gh repo view` from a JSON file, logs
+every call, and can be told to fail or to hang.
 """
 
 import contextlib
@@ -22,14 +23,26 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import worktree_sweep  # noqa: E402
 
 FAKE_GH = """#!{python}
-import json, os, sys
+import json, os, sys, time
 args = sys.argv[1:]
-data = json.load(open(os.path.join(os.environ["FAKE_GH_DIR"], "prs.json")))
+d = os.environ["FAKE_GH_DIR"]
+with open(os.path.join(d, "calls.log"), "a") as f:
+    f.write(" ".join(args) + "\\n")
+if os.path.exists(os.path.join(d, "gh-fail")):
+    sys.exit(1)
+if os.path.exists(os.path.join(d, "gh-hang")):
+    time.sleep(5)
+if args[:2] == ["repo", "view"]:
+    print("acme")
+    sys.exit(0)
 if args[:2] == ["pr", "list"]:
-    branch = args[args.index("--head") + 1]
-    if branch == "gh-fails":
-        sys.exit(1)
-    print(json.dumps(data.get(branch, [])))
+    data = json.load(open(os.path.join(d, "prs.json")))
+    out = []
+    for branch, prs in data.items():
+        for p in prs:
+            owner = p.get("owner", "acme")
+            out.append(dict(p, headRefName=branch, headRepositoryOwner={{"login": owner}}))
+    print(json.dumps(out))
     sys.exit(0)
 sys.exit(1)
 """
@@ -65,10 +78,28 @@ class SweepTest(unittest.TestCase):
         self.commit(self.main, "base.txt")
         git(self.main, "push", "-q", "origin", "main")
         git(self.main, "remote", "set-head", "origin", "main")
-        env = {"PATH": self.bin + os.pathsep + os.environ["PATH"], "FAKE_GH_DIR": self.tmp}
+        self.state = os.path.join(self.tmp, "state")
+        env = {"PATH": self.bin + os.pathsep + os.environ["PATH"], "FAKE_GH_DIR": self.tmp,
+               "ORCHESTRATOR_STATE_DIR": self.state}
         patcher = mock.patch.dict(os.environ, env)
         patcher.start()
         self.addCleanup(patcher.stop)
+
+    def ignore(self, *patterns):
+        """Ignore patterns in every worktree (the shared info/exclude file)."""
+        with open(os.path.join(self.main, ".git", "info", "exclude"), "a") as f:
+            f.write("\n".join(patterns) + "\n")
+
+    def touch(self, path, *names):
+        for name in names:
+            full = os.path.join(path, name)
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            with open(full, "w") as f:
+                f.write("x")
+
+    def gh_calls(self, prefix):
+        with open(os.path.join(self.tmp, "calls.log")) as f:
+            return [ln for ln in f.read().splitlines() if ln.startswith(prefix)]
 
     def commit(self, cwd, name):
         with open(os.path.join(cwd, name), "w") as f:
@@ -119,11 +150,105 @@ class SweepTest(unittest.TestCase):
         self.assertFalse(os.path.exists(path))
         self.assertNotIn(branch, self.branches())
 
-    def test_closed_pr_and_locked_tree_removed(self):
+    def test_closed_pr_removed(self):
         path, _ = self.worktree("agent-a2", state="CLOSED")
-        git(self.main, "worktree", "lock", path)
         self.sweep("--apply")
         self.assertFalse(os.path.exists(path))
+
+    def test_locked_tree_kept_by_default(self):
+        path, _ = self.worktree("agent-l1", state="CLOSED")
+        git(self.main, "worktree", "lock", "--reason", "claude agent pid 999999", path)
+        out = self.sweep("--apply")
+        self.assertIn("locked", out)
+        self.assertIn("--include-locked", out)
+        self.assertTrue(os.path.isdir(path))
+
+    def test_include_locked_removes_dead_lock(self):
+        path, _ = self.worktree("agent-l2", state="CLOSED")
+        git(self.main, "worktree", "lock", "--reason", "claude agent pid 999999", path)
+        self.sweep("--apply", "--include-locked")
+        self.assertFalse(os.path.exists(path))
+
+    def test_include_locked_keeps_live_pid_lock(self):
+        path, _ = self.worktree("agent-l3", state="CLOSED")
+        git(self.main, "worktree", "lock", "--reason", f"claude agent pid {os.getpid()}", path)
+        out = self.sweep("--apply", "--include-locked")
+        self.assertIn("live process", out)
+        self.assertTrue(os.path.isdir(path))
+
+    def test_ignored_env_keeps_tree_only_node_modules_removes(self):
+        self.ignore("node_modules", ".env", "*.sqlite3", "dist", "*.log")
+        path, _ = self.worktree("agent-i1")
+        self.touch(path, "node_modules/pkg/index.js", "app/node_modules/x.js", "dist/a.js", "run.log")
+        out = self.sweep("--apply")
+        self.assertFalse(os.path.exists(path), out)  # only junk is ignored here
+        path, _ = self.worktree("agent-i2")
+        self.touch(path, "node_modules/pkg/index.js", ".env")
+        out = self.sweep("--apply")
+        self.assertTrue(os.path.isdir(path))
+        self.assertIn("ignored path(s) not on the junk list: .env", out)
+        self.assertTrue(os.path.exists(os.path.join(path, ".env")))
+
+    def test_ignored_database_and_unknown_ignored_keep_tree(self):
+        self.ignore("*.sqlite3", "secrets.txt", "dist")
+        path, _ = self.worktree("agent-i3")
+        self.touch(path, "dist/a.js", "local.sqlite3")
+        self.assertIn("local.sqlite3", self.sweep("--apply"))
+        os.remove(os.path.join(path, "local.sqlite3"))
+        self.touch(path, "secrets.txt")
+        self.assertIn("secrets.txt", self.sweep("--apply"))
+        self.assertTrue(os.path.isdir(path))
+
+    def test_junk_list_is_configurable_but_env_never_junk(self):
+        self.ignore("cache-dir", ".env.local")
+        os.makedirs(self.state)
+        with open(os.path.join(self.state, "config.json"), "w") as f:
+            json.dump({"sweep_ignored_ok": ["cache-dir", ".env*"]}, f)
+        path, _ = self.worktree("agent-i4")
+        self.touch(path, "cache-dir/a", ".env.local")
+        self.assertIn(".env.local", self.sweep("--apply"))
+        os.remove(os.path.join(path, ".env.local"))
+        self.sweep("--apply")
+        self.assertFalse(os.path.exists(path))
+
+    def test_pr_list_runs_once_for_all_worktrees(self):
+        for n in ("agent-o1", "agent-o2", "agent-o3"):
+            self.worktree(n)
+        self.sweep()
+        calls = self.gh_calls("pr list")
+        self.assertEqual(len(calls), 1)
+        self.assertIn("--state all --limit 300", calls[0])
+        self.assertIn("headRepositoryOwner", calls[0])
+
+    def test_pr_from_another_owner_does_not_count(self):
+        path, branch = self.worktree("agent-f1")
+        self.prs[branch][0]["owner"] = "someone-else"
+        out = self.sweep("--apply")
+        self.assertIn("no PR for the branch", out)
+        self.assertTrue(os.path.isdir(path))
+
+    def test_pr_with_matching_head_commit_wins(self):
+        path, branch = self.worktree("agent-f2")
+        head = head_of(path)
+        self.prs[branch] = [{"number": 9, "state": "OPEN", "headRefOid": "1" * 40},
+                            {"number": 3, "state": "MERGED", "headRefOid": head}]
+        out = self.sweep("--apply")
+        self.assertIn("PR #3 merged", out)
+        self.assertFalse(os.path.exists(path))
+
+    def test_gh_timeout_keeps_everything(self):
+        path, _ = self.worktree("agent-t1")
+        open(os.path.join(self.tmp, "gh-hang"), "w").close()
+        with mock.patch.object(worktree_sweep, "NET_TIMEOUT", 0.5):
+            out = self.sweep("--apply")
+        self.assertIn("PR state unknown", out)
+        self.assertTrue(os.path.isdir(path))
+
+    def test_budget_ran_out_exits_5(self):
+        self.worktree("agent-t2")
+        with contextlib.redirect_stderr(io.StringIO()):
+            code = worktree_sweep.main_cli(["--repo", self.main, "--no-fetch", "--budget", "0.000001"])
+        self.assertEqual(code, 5)
 
     def test_squash_merged_branch_deleted_when_remote_branch_gone(self):
         path, branch = self.worktree("agent-a3")
@@ -146,8 +271,8 @@ class SweepTest(unittest.TestCase):
         self.assertTrue(os.path.isdir(path))
 
     def test_gh_failure_kept(self):
-        path = os.path.join(self.main, ".claude", "worktrees", "agent-a6")
-        git(self.main, "worktree", "add", "-q", "-b", "gh-fails", path)
+        path, _ = self.worktree("agent-a6")
+        open(os.path.join(self.tmp, "gh-fail"), "w").close()
         out = self.sweep("--apply")
         self.assertIn("gh failed", out)
         self.assertTrue(os.path.isdir(path))
