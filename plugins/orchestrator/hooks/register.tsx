@@ -32,6 +32,8 @@ const TITLE = 'Orchestrator tasks'
 const REFRESH_MS = 2 * 60 * 1000
 /** The longest one `gh` or shell call may run. A timeout is a failed read (it backs off); only the engine's own abort is not. */
 const GH_TIMEOUT_MS = 20000
+/** The most a draw waits for a refresh. The engine skips a `ui.render` hook held past 30 s, and a refresh runs several `gh` steps in turn. */
+const DRAW_BUDGET_MS = 20000
 /** What the pane says when its own drawing failed. */
 const DRAW_ERROR = 'The task list could not be drawn. It will try again at the next refresh.'
 /** Every MCP tool: a hook below keeps the calls to a configured tracker's server. */
@@ -430,8 +432,19 @@ export const register: Register = (on, options) => {
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Button, Markdown, Text } = $.ui.resolve(e)
-    // Awaited, so the read ends before this draw's dispatch does. Each `gh` call is bounded by GH_TIMEOUT_MS.
-    if ((await $.clock.now()) - lastReadAt >= REFRESH_MS * 0.9) await refresh($, false, true, true)
+    // Awaited, so a read that ends in time is drawn. Past DRAW_BUDGET_MS the draw shows what is stored; the read is
+    // cut short with this dispatch, sets no back-off, and the next draw (or a caller that joined it) reads again.
+    if ((await $.clock.now()) - lastReadAt >= REFRESH_MS * 0.9) {
+      let timer: { cancel: () => void } | undefined
+      const budget = new Promise<void>(resolve => {
+        timer = $.clock.after(DRAW_BUDGET_MS, resolve)
+      })
+      try {
+        await Promise.race([refresh($, false, true, true), budget])
+      } finally {
+        timer?.cancel()
+      }
+    }
     const { loaded, refreshedAt, error } = drawn ?? (await read($, view))
     const asked = [...(await read($, questions))].reverse()
     const width = Math.max(12, e.props.bodyColumns ?? 40)

@@ -34,6 +34,8 @@ type Shell = {
   ghTimeouts?: (number | undefined)[]
   /** When set, every gh call is refused with this message. */
   ghError?: string
+  /** When set, every gh call that is not `gh api` never answers. */
+  isHanging?: boolean
 }
 
 /** Stands for a shell and `gh`. The first `abortsLeft` gh calls reject as the engine does when a dispatch ends. */
@@ -72,6 +74,7 @@ const shell = (on: Parameters<TestBody>[1], state: Shell) => {
     if (rest[0] === 'api') return done(JSON.stringify({ remaining: 4000, reset: Date.UTC(2026, 10, 16, 13, 0) / 1000 }))
     state.ghCalls.push(e.argv.join(' '))
     state.ghTimeouts?.push(e.init?.timeoutMs)
+    if (state.isHanging) return new Promise<never>(() => undefined)
     if (state.ghError !== undefined) return { deny: state.ghError }
     if (state.abortsLeft > 0) {
       state.abortsLeft -= 1
@@ -169,4 +172,27 @@ test('an error that only says aborted, as gh may, still backs off; only the engi
   expect(isAbortError('orchestrator: $.process.run(gh) aborted')).toBe(true)
   expect(isAbortError('gh: connection aborted')).toBe(false)
   expect(isAbortError('request aborted by the server')).toBe(false)
+})
+
+test('a draw whose refresh never ends returns within its budget and still shows the header', async ($, on) => {
+  const state = fresh()
+  const clock = await start($, on, state)
+  await clock.settle()
+  state.isHanging = true
+  // Past the shared read's 10 minute cache, so the next draw runs gh.
+  await clock.advance(11 * 60 * 1000)
+
+  let isDone = false
+  const drawing = $.ui.mount({ ...PANE, props: { ...PANE.props, bodyColumns: 61 }, surface: 'terminal' }).then(ui => {
+    isDone = true
+
+    return ui
+  })
+  await clock.advance(19 * 1000)
+  expect(isDone).toBe(false)
+  await clock.advance(2 * 1000)
+  const ui = await drawing
+  expect(isDone).toBe(true)
+  expect((await ui.find({ type: 'Text', text: /GitHub/ }))?.text).toMatch(/^1 in Doing or Review · GitHub/)
+  await ui.unmount()
 })
