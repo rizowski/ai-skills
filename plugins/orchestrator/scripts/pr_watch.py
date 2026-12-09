@@ -10,8 +10,10 @@ the repo of the current folder. One `gh api graphql` call reads them all.
 --snapshot prints one compact line per PR and exits 0.
 
 Watch mode takes a first snapshot as the baseline, then polls every
---interval seconds (default 60). It prints a one-line reason and exits when a
-PR changes against the baseline. Start it with run_in_background so the
+--interval seconds (default 60). When a poll finds changes against the baseline it
+prints one line per change found in that poll (highest priority first) and exits with
+the code of the first line. Read every line after a wake: a green-checks line (18)
+may stand under a higher one. Start it with run_in_background so the
 session wakes only on a change.
 
 Exit codes:
@@ -31,12 +33,14 @@ Exit codes:
   17  a new head commit (a push)
   18  every check passes on the current head (the rollup became SUCCESS)
 Every code compares a poll with the poll before it (the baseline rolls forward on each
-poll), so a failure that recovers and fails again is seen twice.
+poll), so a failure that recovers and fails again is seen twice. A `mergeable` of UNKNOWN
+(GitHub is still computing it) is no news: the last known value stays in the baseline, so
+a standing conflict does not fire 12 again.
 When every watched PR is already merged or closed at the baseline, it exits at once with
 13 (a PR merged) or 14, and says so. Every failure goes to stderr. When the search of
 open PRs hits its cap of 50, it warns on stderr (pass numbers to watch more).
-When several things change at once, the first code of this list wins:
-13, 14, 12, 10, 11, 15, 16, 17, 18.
+When several things change at once, every one is printed, in this order, and the first
+code of this list is the exit code: 13, 14, 12, 10, 11, 15, 16, 17, 18.
 """
 
 import argparse
@@ -134,44 +138,52 @@ def line(p):
             f"labels={','.join(p['labels']) or '-'} sha={p['sha'][:7]}")
 
 
-# (exit code, check) in priority order.
+PRIORITY = (13, 14, 12, 10, 11, 15, 16, 17, 18)
+
+
+def keep_known_mergeable(old, new):
+    """UNKNOWN means GitHub has not computed it yet: keep the last known value."""
+    for num, b in new.items():
+        a = old.get(num)
+        if a is not None and b["mergeable"] == "UNKNOWN":
+            b["mergeable"] = a["mergeable"]
+
+
 def diff(old, new):
-    """Compare two snapshots. Return (exit code, reason) or None for no change."""
-    found = {}
+    """Compare two snapshots. Return every (exit code, reason) found, in priority order;
+    an empty list means no change."""
+    found = []
     for num, b in new.items():
         a = old.get(num)
         if a is None:
             continue
         if b["state"] == "MERGED" and a["state"] != "MERGED":
-            found.setdefault(13, f"#{num} merged")
+            found.append((13, f"#{num} merged"))
         elif b["state"] == "CLOSED" and a["state"] != "CLOSED":
-            found.setdefault(14, f"#{num} closed without merging")
+            found.append((14, f"#{num} closed without merging"))
         if b["state"] != "OPEN":
             continue
         if b["mergeable"] == "CONFLICTING" and a["mergeable"] != "CONFLICTING":
-            found.setdefault(12, f"#{num} has a merge conflict")
+            found.append((12, f"#{num} has a merge conflict"))
         if b["checks"] in ("FAILURE", "ERROR") and a["checks"] not in ("FAILURE", "ERROR"):
-            found.setdefault(10, f"#{num} check failed")
+            found.append((10, f"#{num} check failed"))
         if b["reviews"] > a["reviews"]:
-            found.setdefault(11, f"#{num} new review")
+            found.append((11, f"#{num} new review"))
         elif b["comments"] > a["comments"]:
-            found.setdefault(11, f"#{num} new comment")
+            found.append((11, f"#{num} new comment"))
         elif b["threads"] > a["threads"]:
-            found.setdefault(11, f"#{num} new unresolved thread")
+            found.append((11, f"#{num} new unresolved thread"))
         elif b["review"] != a["review"] and b["review"] in ("CHANGES_REQUESTED", "APPROVED"):
-            found.setdefault(11, f"#{num} review decision is now {b['review']}")
+            found.append((11, f"#{num} review decision is now {b['review']}"))
         if b["review"] != a["review"] and b["review"] not in ("CHANGES_REQUESTED", "APPROVED"):
-            found.setdefault(15, f"#{num} review decision changed from {a['review']} to {b['review']}")
+            found.append((15, f"#{num} review decision changed from {a['review']} to {b['review']}"))
         if a["draft"] and not b["draft"]:
-            found.setdefault(16, f"#{num} is ready for review")
+            found.append((16, f"#{num} is ready for review"))
         if b["sha"] != a["sha"]:
-            found.setdefault(17, f"#{num} has a new head commit {b['sha'][:7]}")
+            found.append((17, f"#{num} has a new head commit {b['sha'][:7]}"))
         if b["checks"] == "SUCCESS" and a["checks"] != "SUCCESS":
-            found.setdefault(18, f"#{num} all checks pass")
-    for code in (13, 14, 12, 10, 11, 15, 16, 17, 18):
-        if code in found:
-            return code, found[code]
-    return None
+            found.append((18, f"#{num} all checks pass"))
+    return sorted(found, key=lambda hit: PRIORITY.index(hit[0]))
 
 
 def main_cli(argv=None, sleep=time.sleep):
@@ -236,10 +248,12 @@ def main_cli(argv=None, sleep=time.sleep):
                 print("pr_watch: gh failed 3 times in a row", file=sys.stderr)
                 return 4
             continue
-        hit = diff(base, cur)
-        if hit:
-            print(hit[1])
-            return hit[0]
+        keep_known_mergeable(base, cur)
+        hits = diff(base, cur)
+        if hits:
+            for _, reason in hits:
+                print(reason)
+            return hits[0][0]
         # Roll the baseline forward: the next poll is compared with this one.
         base.update(cur)
 

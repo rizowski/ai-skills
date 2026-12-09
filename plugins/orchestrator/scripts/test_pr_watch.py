@@ -1,7 +1,9 @@
 """Tests for pr_watch.py. Run with `python3 -m unittest` in this folder.
 
 A fake `gh` on PATH answers `repo view` and `api graphql`. Each graphql call
-returns the next canned frame from a folder, and the last frame repeats.
+returns the next canned frame from a folder. The last frame repeats at most
+REPEATS times; after that gh fails, so a watch that never ends exits 4 instead
+of hanging the suite.
 """
 
 import contextlib
@@ -19,6 +21,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import pr_watch  # noqa: E402
 
+REPEATS = 200
+
 FAKE_GH = """#!{python}
 import os, sys
 d = os.environ["FAKE_GH_DIR"]
@@ -30,6 +34,9 @@ if a[:2] == ["api", "graphql"]:
     n = int(open(os.path.join(d, "count")).read())
     open(os.path.join(d, "count"), "w").write(str(n + 1))
     frames = sorted(f for f in os.listdir(d) if f.startswith("frame"))
+    if n >= len(frames) + {repeats}:
+        sys.stderr.write("fake gh: no more frames\\n")
+        sys.exit(1)
     name = frames[min(n, len(frames) - 1)]
     body = open(os.path.join(d, name)).read()
     if body.strip() == "FAIL":
@@ -67,7 +74,7 @@ class WatchTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, True)
         gh = os.path.join(self.tmp, "gh")
         with open(gh, "w") as f:
-            f.write(FAKE_GH.format(python=sys.executable))
+            f.write(FAKE_GH.format(python=sys.executable, repeats=REPEATS))
         os.chmod(gh, os.stat(gh).st_mode | stat.S_IXUSR)
         with open(os.path.join(self.tmp, "count"), "w") as f:
             f.write("0")
@@ -258,6 +265,25 @@ class WatchTest(unittest.TestCase):
     def test_gh_failing_at_start_exit_4(self):
         self.frames("FAIL")
         self.assertEqual(self.run_cli("--snapshot", "1")[0], 4)
+
+    def test_every_change_of_one_poll_is_printed_and_green_is_not_lost(self):
+        self.frames(by_number(node(1, checks="PENDING"), node(2, checks="PENDING")),
+                    by_number(node(1, checks="FAILURE"), node(2, checks="SUCCESS", sha="fedcba98765432")))
+        code, out = self.run_cli("--timeout", "100000", "1", "2")
+        self.assertEqual(code, 10)
+        self.assertEqual(out.splitlines(), ["#1 check failed", "#2 has a new head commit fedcba9", "#2 all checks pass"])
+
+    def test_unknown_mergeable_keeps_a_standing_conflict_quiet(self):
+        self.frames(by_number(node(1, mergeable="CONFLICTING")), by_number(node(1, mergeable="UNKNOWN")),
+                    by_number(node(1, mergeable="CONFLICTING")))
+        code, out = self.run_cli("--timeout", "0.5", "1")
+        self.assertEqual((code, out), (3, "no change after 0s"))
+
+    def test_fake_gh_runs_out_instead_of_hanging(self):
+        self.frames(by_number(node(1)))
+        code, _ = self.run_cli("--timeout", "100000", "1")
+        self.assertEqual(code, 4)
+        self.assertIn("no more frames", self.err)
 
 
 if __name__ == "__main__":

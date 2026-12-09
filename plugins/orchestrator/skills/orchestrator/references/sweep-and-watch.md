@@ -12,16 +12,17 @@ The default is a dry run. It prints one line per worktree: `REMOVE` with the rea
 
 ### After a worker report: `--done`
 
-Run `python3 -I "<scripts>/worktree_sweep.py" --apply --done <worktree path>` after each worker report, instead of removing the worktree by hand. Claude Code locks an agent worktree with a reason that names the pid of the session, so the lock outlives the agent and the general sweep keeps the tree. `--done` handles exactly the named worktrees and nothing else (no PR lookup, no other worktree, no orphans). A name is a path, a folder name (`<id>` or `agent-<id>`), or the agent id that follows `agent ` in the lock reason, and it must match exactly one linked worktree.
+Run `python3 -I "<scripts>/worktree_sweep.py" --apply --done <worktree path>` after each worker report, instead of removing the worktree by hand. Claude Code locks an agent worktree with a reason that names the pid of the session, so the lock outlives the agent and the general sweep keeps the tree. `--done` handles exactly the named worktrees and nothing else (no other worktree, no orphans). A tree named twice counts once. A name is a path, a folder name (`<id>` or `agent-<id>`), or the agent id that follows `agent ` in the lock reason, and it must match exactly one linked worktree.
 
 A named worktree is removed, and unlocked first if it is locked, only when all of these hold:
 
 - it is not the main worktree and its branch is not the default branch
 - it is clean under the ignored-file rules below
-- its HEAD is contained in a remote-tracking ref (the run fetches first unless `--no-fetch`)
+- its HEAD is contained in a remote-tracking ref (the run fetches first unless `--no-fetch`), or it is exactly the head commit of a merged or closed PR. That second case covers a squash-merged or closed PR whose remote branch was deleted. `gh` is asked only then, once per run; when gh fails, the tree stays
+- it has no lock, or a lock whose reason starts with `claude agent` (Claude Code writes `claude agent <name> (pid <n> start <ctime in UTC>)`). Any other lock keeps the tree, and the `KEEP` line says to unlock it by hand
 - no process has its working directory inside it (when that check cannot run, it stays)
 
-A PR state is not needed. The local branch is deleted under the branch rule below. `--done` does not go with `--idle`, `--orphans` or `--include-locked`. It exits 6 when it keeps any named worktree, so read the `KEEP` line.
+Work that is on no remote-tracking ref and in no PR head is never removed. The local branch is deleted under the branch rule below. `--done` does not go with `--idle`, `--orphans` or `--include-locked`. It exits 6 when it keeps any named worktree, so read the `KEEP` line.
 
 ### General sweep
 
@@ -38,15 +39,15 @@ The general sweep cleans the trees of merged or closed PRs. A worktree is remove
 
 `--apply` runs `git worktree remove` without `--force` and never detaches HEAD first. When git refuses, the tree stays exactly as it was (a lock that the run took off is put back with its reason) and the `KEEP` line says so. Then it runs `git worktree prune`. The main worktree is never touched.
 
-The local branch is deleted only after a removal for a merged or closed PR or with `--done`, and only when the branch still points at the removed HEAD and that commit is contained in a remote-tracking ref or in the default branch. Otherwise the branch stays and the `REMOVED` line says `branch kept`. An unmerged branch is never force-deleted.
+The local branch is deleted only after a removal for a merged or closed PR or with `--done`, and only when the branch still points at the removed HEAD and that commit is contained in a remote-tracking ref or in the default branch, or is exactly the head commit of a merged or closed PR (GitHub keeps it in `pull/<n>/head`). Otherwise the branch stays and the `REMOVED` line says `branch kept`. A commit that is on no remote ref, not in the default branch and in no PR head is never force-deleted.
 
 ### Other options
 
-- A locked worktree stays in the general sweep and the `KEEP` line says so. `--include-locked` opts in, and even then a worktree whose lock reason names a live pid stays. When the reason also gives the start time of that pid (`pid N start T`, as a plausible epoch in seconds or milliseconds, ISO 8601, or the `ps -o lstart=` form) and it differs by more than 60 seconds from the start time of the live process, the pid was reused and counts as dead. A dead or unnamed lock is unlocked before the removal.
+- A locked worktree stays in the general sweep and the `KEEP` line says so. `--include-locked` opts in, and even then a worktree whose lock reason names a live pid stays. When the reason also gives the start time of that pid (`pid N start T`, as a plausible epoch in seconds or milliseconds, ISO 8601, or the ctime form `Mon Dec  8 10:00:00 2026` in UTC, as Claude Code writes it; `ps` is read in UTC too) and it differs by more than 60 seconds from the start time of the live process, the pid was reused and counts as dead. A dead or unnamed lock is unlocked before the removal.
 - The fetch uses `--prune`, so a remote branch that was deleted no longer counts as pushed (unless `--no-fetch`).
 - `--budget SECONDS` stops the whole run after that long with exit 5 (`sweep.sh` and the stop hook use it).
 - `--idle DAYS` also removes a clean, fully pushed worktree that nobody touched for DAYS days. Its branch stays.
-- A folder under `.claude/worktrees` that git no longer lists is an orphan, reported with its file count and size. A folder that contains or is inside a registered worktree is never an orphan; the scan judges its other children instead. A symlink is never followed, removed or counted as removed; when `.claude` or `.claude/worktrees` is itself a symlink, the scan stops there. An orphan is deleted only with `--apply --orphans`, only when no process is inside it, and only when no file in it was modified in the last 24 hours.
+- A folder under `.claude/worktrees` that git no longer lists is an orphan, reported with its file count and size. A folder that contains or is inside a registered worktree is never an orphan; the scan judges its other children instead. A symlink is never followed, removed or counted as removed; when `.claude` or `.claude/worktrees` is itself a symlink, the scan stops there. An orphan is deleted only with `--apply --orphans`, only when no process is inside it, and only when no file or folder in it (the folder itself too) was modified in the last 24 hours.
 - Exit codes: 0 done (also for a dry run), 1 not inside a git repo, 2 bad usage, 5 the budget ran out, 6 `--done` kept at least one named worktree.
 
 A `KEEP` line names what to look at: a dirty tree or unpushed commits go to a worker or scout to list, never to a delete.
@@ -58,7 +59,7 @@ A `KEEP` line names what to look at: a dirty tree or unpushed commits go to a wo
 One `gh api graphql` call reads many PRs: state, mergeable, check rollup, review decision, unresolved review threads, comment and review counts, labels and the head sha. With no numbers it reads all open PRs of the current user.
 
 - `--snapshot` prints one line per PR and exits 0.
-- Without it, the script takes a first snapshot as the baseline, polls every `--interval` seconds (default 60), and exits with a one-line reason when a PR changes. Each poll is compared with the poll before it (the baseline rolls forward), so a check that fails, recovers and fails again is seen each time.
+- Without it, the script takes a first snapshot as the baseline, polls every `--interval` seconds (default 60), and exits when a PR changes. It prints one line per change found in that poll, highest priority first. Each poll is compared with the poll before it (the baseline rolls forward), so a check that fails, recovers and fails again is seen each time.
 
 | Exit | Meaning |
 |---|---|
@@ -76,11 +77,11 @@ One `gh api graphql` call reads many PRs: state, mergeable, check rollup, review
 | 17 | a new head commit (a push) |
 | 18 | every check passes on the current head |
 
-When several things change at once, the first code of this order wins: 13, 14, 12, 10, 11, 15, 16, 17, 18.
+When several things change at once, every change gets its own line in this order, and the first code of this order is the exit code: 13, 14, 12, 10, 11, 15, 16, 17, 18. A `mergeable` of UNKNOWN (GitHub is still computing it) is no news: the last known value stays, so a standing conflict does not fire 12 again.
 
 Every failure goes to stderr. When the search of open PRs hits its cap of 50, it warns on stderr; pass numbers to watch more.
 
-Start it with `run_in_background` for the `ready for review` PRs, so the session wakes only on a change. When it exits, act on the reason (fix worker for 10, 11 and 12; record the merge for 13; 18 means the PR can go to review or to the user for a merge; 15 to 17 need a look, not a fix) and start it again. Use `--snapshot` for a status report instead of repeated `gh pr view` calls.
+Start it with `run_in_background` for the `ready for review` PRs, so the session wakes only on a change. When it exits, read every line it printed, not only the first: a green-checks line (18) can stand under a higher code. Act on each line (fix worker for 10, 11 and 12; record the merge for 13; 18 means the PR can go to review or to the user for a merge; 15 to 17 need a look, not a fix) and start it again. Use `--snapshot` for a status report instead of repeated `gh pr view` calls.
 
 ## Follow-ups
 
