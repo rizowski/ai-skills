@@ -37,6 +37,8 @@ The advisor is experimental. It is attached only when it ranks at or above the m
 Both are in `plugins/orchestrator/scripts/`. The skill runs them; you can also run them by hand inside a repo.
 
 - `sweep.sh`: one digest of at most about 60 lines. It shows the default branch against `origin`, each worktree (branch, ahead and behind, uncommitted files, lock and whether the lock's process is alive), local branches that `origin` does not have, open pull requests with CI state, the last 5 merged pull requests, open issues by Project Status, the size of the priorities file, and a `STALLED` list. It needs git and gh, works on macOS bash 3.2, and spends two GitHub API calls. Options: `--no-fetch`, `--no-projects`, `--priorities FILE`.
+- `worktree_sweep.py`: removes finished git worktrees. The default is a dry run; `--apply` removes. A worktree goes only when its PR is merged or closed, it is clean, fully pushed, and no process is inside it. `--idle DAYS` and `--orphans` widen it. `sweep.sh` prints its dry-run count.
+- `pr_watch.py`: one GraphQL call for many PRs. `--snapshot` prints one line per PR; watch mode exits with a distinct code and a one-line reason on a failed check, a review or comment, a conflict, a merge or a close. See `references/sweep-and-watch.md`.
 - `spend.py`: estimates cost from Claude Code transcripts. Run it with `python3 -I`. See "Measuring".
 - `score.py`: scores each subagent run into a SQLite ledger. See "Scoring workers". `transcripts.py` holds the transcript parsing that `spend.py` and `score.py` share.
 - `judge.py`: a small model labels the quality of a sample of runs. See "Judging quality".

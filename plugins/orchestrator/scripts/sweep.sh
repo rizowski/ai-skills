@@ -6,7 +6,8 @@
 # Run it inside any folder of a git repo. It needs git, and gh for the GitHub
 # parts. It writes nothing except the remote-tracking refs that `git fetch`
 # updates (skip that with --no-fetch). It spends two GitHub API calls: one for
-# pull requests, one for issues and their Project Status. The cost per merged
+# pull requests, one for issues and their Project Status, plus one `gh pr list`
+# per worktree for the one-line worktree_sweep.py dry run count. The cost per merged
 # pull request reads the local score ledger and adds no call. A failed API call
 # prints "not read" and the sweep goes on; only "not a git repo" exits non-zero.
 #
@@ -152,6 +153,13 @@ $(printf '%s\n' "$WTLIST" | awk '
   END          { if (p != "") print p "\t" b "\t" l }')
 EOF
 [ "$n" -gt "$MAX_WT" ] && echo "  ... $((n - MAX_WT)) more"
+
+# Finished worktrees that worktree_sweep.py could remove. Dry run only; fail soft.
+SCRIPT_DIR_WT=$(cd "$(dirname "$0")" && pwd)
+if [ "$HAVE_GH" = 1 ] && command -v python3 >/dev/null 2>&1; then
+  WT_SWEEP=$(python3 -I "$SCRIPT_DIR_WT/worktree_sweep.py" --repo "$MAIN" --no-fetch --quiet 2>/dev/null | tail -1)
+fi
+echo "  ${WT_SWEEP:-worktree sweep: not run (needs gh and python3)}"
 
 # Local branches with commits that origin does not have.
 echo

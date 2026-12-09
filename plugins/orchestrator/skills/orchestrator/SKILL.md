@@ -110,10 +110,11 @@ answer, use one PR per feature. Read `references/pr-strategy.md` when you brief 
 - **Resume a worker only while its cache is warm** (about 5 minutes) or when you truly
   need its context. Otherwise start a fresh worker that points at the PR or files.
 - **Give each worker its own worktree** (`isolation: "worktree"`). Once its work is
-  pushed and the worktree is clean, remove it with `git worktree remove <path>` (never
-  `--force`), then run `git worktree prune`. Leftover worktrees repeat the project's
-  skills in every agent's starting skill list. A worktree with uncommitted changes goes
-  to a scout to list; do not delete it.
+  pushed and the worktree is clean, run `python3 -I "<scripts>/worktree_sweep.py" --apply`
+  after the worker report instead of cleaning up by hand. Leftover worktrees repeat the
+  project's skills in every agent's starting skill list. A `KEEP` line (dirty tree,
+  unpushed commits) goes to a scout to list; do not delete it. See
+  `references/sweep-and-watch.md`.
 - **Keep 2 to 3 PRs or features in flight** and queue the rest. Every background notice
   is a full main-thread turn that re-reads the whole context, so fewer streams mean fewer
   turns. Do not reply to a notice that changes nothing.
@@ -275,6 +276,10 @@ Tasks live in a tracker, not in your head and not in the priorities file.
 - Keep watching a `ready for review` PR until it merges or closes. On a merge conflict or
   a failed check, send a fix worker at once, set a `step:` label, and ask for review again
   when it is fixed. Details are in `references/pr-rules.md`.
+- Watch those PRs with `python3 -I "<scripts>/pr_watch.py" <numbers>` under
+  `run_in_background`, not with repeated `gh pr view` calls. It exits only on a change;
+  restart it after you act. `--snapshot` gives one line per PR for a report. See
+  `references/sweep-and-watch.md`.
 - When I change the priorities, update the file and its date.
 - Anything not in the file is a side quest. Take it only when every priority waits on me.
 
