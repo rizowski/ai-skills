@@ -1,5 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { TestBody } from 'claude-code/testing'
+import { isAbortError } from './cache'
 
 const PANE = {
   plugin: 'orchestrator',
@@ -24,7 +25,16 @@ const ITEMS = {
   items: [{ status: 'Doing', title: 'Issue 7', content: { number: 7, title: 'Issue 7', repository: 'acme/shop', type: 'Issue' } }],
 }
 
-type Shell = { files: Map<string, string>; ghCalls: string[]; abortsLeft: number; isDrawBroken?: boolean }
+type Shell = {
+  files: Map<string, string>
+  ghCalls: string[]
+  abortsLeft: number
+  isDrawBroken?: boolean
+  /** The `timeoutMs` of each gh call. */
+  ghTimeouts?: (number | undefined)[]
+  /** When set, every gh call is refused with this message. */
+  ghError?: string
+}
 
 /** Stands for a shell and `gh`. The first `abortsLeft` gh calls reject as the engine does when a dispatch ends. */
 const shell = (on: Parameters<TestBody>[1], state: Shell) => {
@@ -61,6 +71,8 @@ const shell = (on: Parameters<TestBody>[1], state: Shell) => {
     }
     if (rest[0] === 'api') return done(JSON.stringify({ remaining: 4000, reset: Date.UTC(2026, 10, 16, 13, 0) / 1000 }))
     state.ghCalls.push(e.argv.join(' '))
+    state.ghTimeouts?.push(e.init?.timeoutMs)
+    if (state.ghError !== undefined) return { deny: state.ghError }
     if (state.abortsLeft > 0) {
       state.abortsLeft -= 1
       return { deny: ABORTED }
@@ -134,4 +146,27 @@ test('the pane draws no prop that the Box does not take', async ($, on) => {
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(JSON.stringify(await ui.find({ type: 'Box' }))).not.toContain('overflowY')
   await ui.unmount()
+})
+
+const backoffs = (state: Shell) => [...state.files.values()].filter(text => text.includes('backoffUntil'))
+
+test('every gh call has a 20 second limit, and a call that times out is a failed read that backs off', async ($, on) => {
+  const state: Shell = { ...fresh(), ghTimeouts: [], ghError: 'orchestrator: $.process.run(gh) timed out after 20000 ms' }
+  await start($, on, state)
+
+  expect(state.ghTimeouts).toEqual([20000])
+  expect(backoffs(state)).toHaveLength(1)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /Could not read tasks/ }))?.text).toMatch(/timed out/)
+  await ui.unmount()
+})
+
+test('an error that only says aborted, as gh may, still backs off; only the engine abort does not', async ($, on) => {
+  const state: Shell = { ...fresh(), ghError: 'gh: connection aborted' }
+  await start($, on, state)
+  expect(backoffs(state)).toHaveLength(1)
+
+  expect(isAbortError('orchestrator: $.process.run(gh) aborted')).toBe(true)
+  expect(isAbortError('gh: connection aborted')).toBe(false)
+  expect(isAbortError('request aborted by the server')).toBe(false)
 })

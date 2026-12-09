@@ -30,6 +30,8 @@ const PANE = 'orchestrator-tasks'
 const COMMAND = 'orchestrator-tasks'
 const TITLE = 'Orchestrator tasks'
 const REFRESH_MS = 2 * 60 * 1000
+/** The longest one `gh` or shell call may run. A timeout is a failed read (it backs off); only the engine's own abort is not. */
+const GH_TIMEOUT_MS = 20000
 /** What the pane says when its own drawing failed. */
 const DRAW_ERROR = 'The task list could not be drawn. It will try again at the next refresh.'
 /** Every MCP tool: a hook below keeps the calls to a configured tracker's server. */
@@ -132,7 +134,7 @@ const githubCache = async ($: EngineInterface, now: number): Promise<GithubCache
   try {
     const home = await $.env.get('HOME')
 
-    return home ? { dir: cacheDir(home), now, isForced: isReadForced, run: argv => $.process.run(argv) } : undefined
+    return home ? { dir: cacheDir(home), now, isForced: isReadForced, run: argv => $.process.run(argv, { timeoutMs: GH_TIMEOUT_MS }) } : undefined
   } catch {
     return undefined
   }
@@ -141,7 +143,7 @@ const githubCache = async ($: EngineInterface, now: number): Promise<GithubCache
 type Project = { remote: string | null; root: string }
 
 const loadSource = async ($: EngineInterface, source: Source, project: Project, now: number): Promise<Loaded> => {
-  if (source.type === 'github') return loadGithub(source, project.remote, argv => $.process.run(argv), await githubCache($, now))
+  if (source.type === 'github') return loadGithub(source, project.remote, argv => $.process.run(argv, { timeoutMs: GH_TIMEOUT_MS }), await githubCache($, now))
   if (source.type === 'markdown') {
     return loadMarkdown(source, project.root, async path => ((await $.fs.exists(path)) ? $.fs.read(path) : undefined))
   }
@@ -206,18 +208,30 @@ const readTasks = async (
  * when the engine cut the read short (the `$` it ran on lost its dispatch):
  * the view is left as it was, and the caller may read again on a live `$`.
  */
-const refreshOnce = async ($: EngineInterface): Promise<boolean> => {
+const refreshOnce = async ($: EngineInterface, isDrawing: boolean): Promise<boolean> => {
   try {
     const now = await $.clock.now()
+    lastReadAt = now
     const { loaded, error, isAborted } = await readTasks($, now)
     if (isAborted) return true
-    await update($, view, prev => (loaded ? { loaded, refreshedAt: now, error: null } : { ...(prev ?? EMPTY), error }))
+    const next = (prev: OrchView | undefined): OrchView =>
+      loaded ? { loaded, refreshedAt: now, error: null } : { ...(prev ?? EMPTY), error }
+    if (isDrawing) {
+      // The engine refuses a state write while a `ui.render` hook draws: keep the view here, for this draw and the next.
+      drawn = next(drawn ?? (await read($, view)))
+    } else {
+      drawn = undefined
+      await update($, view, next)
+    }
   } catch {
     // The view could not be written either; the next tick tries again.
   }
 
   return false
 }
+
+/** The view a read made while a draw held it (a draw may not write state); a later state write replaces it. */
+let drawn: OrchView | undefined
 
 /** The read in progress; it resolves true when its last read was cut short. */
 let running: Promise<boolean> | undefined
@@ -240,12 +254,12 @@ const pruneWorkers = async ($: EngineInterface) => trackAgents(await $.agent.lis
  * therefore reads again on its own `$`, once, so it never ends with a doomed
  * answer.
  */
-const refresh = async ($: EngineInterface, isAfterWrite = false, canRetry = true): Promise<void> => {
+const refresh = async ($: EngineInterface, isAfterWrite = false, canRetry = true, isDrawing = false): Promise<void> => {
   if (isAfterWrite) isForced = true
   if (running) {
     isStale = true
     const isAborted = await running
-    if (isAborted && canRetry) await refresh($, isAfterWrite, false)
+    if (isAborted && canRetry) await refresh($, isAfterWrite, false, isDrawing)
 
     return
   }
@@ -255,7 +269,7 @@ const refresh = async ($: EngineInterface, isAfterWrite = false, canRetry = true
       isStale = false
       isReadForced = isForced
       isForced = false
-      isAborted = await refreshOnce($)
+      isAborted = await refreshOnce($, isDrawing)
     } while (isStale && !isAborted)
 
     return isAborted
@@ -278,6 +292,14 @@ const refreshLater = ($: EngineInterface, isAfterWrite: boolean) => {
   }
 }
 
+/**
+ * When the last read began. A timer callback gets no `$`, and the `$` of session.start
+ * dies with that dispatch, so the timer reads nothing itself: it only redraws the
+ * pane (`$.ui.invalidate`). The pane's `ui.render` hook is given a live `$`, and it
+ * starts the read when this says a period has passed.
+ */
+let lastReadAt = Number.NEGATIVE_INFINITY
+
 let tick: Timer | undefined
 let workersTick: Timer | undefined
 
@@ -294,7 +316,7 @@ export const register: Register = (on, options) => {
     })
     tick?.cancel()
     try {
-      tick = $.clock.every(REFRESH_MS, () => void refresh($))
+      tick = $.clock.every(REFRESH_MS, () => $.ui.invalidate('ui.render'))
     } catch {
       tick = undefined
     }
@@ -408,7 +430,9 @@ export const register: Register = (on, options) => {
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Button, Markdown, Text } = $.ui.resolve(e)
-    const { loaded, refreshedAt, error } = await read($, view)
+    // Awaited, so the read ends before this draw's dispatch does. Each `gh` call is bounded by GH_TIMEOUT_MS.
+    if ((await $.clock.now()) - lastReadAt >= REFRESH_MS * 0.9) await refresh($, false, true, true)
+    const { loaded, refreshedAt, error } = drawn ?? (await read($, view))
     const asked = [...(await read($, questions))].reverse()
     const width = Math.max(12, e.props.bodyColumns ?? 40)
     const groups = loaded?.groups ?? []

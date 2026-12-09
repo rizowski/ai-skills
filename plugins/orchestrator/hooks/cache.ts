@@ -60,10 +60,10 @@ export type Fetch = (
 ) => Promise<{ loaded: Loaded; relevant: number[]; seen: number[]; isFull: boolean }>
 
 /**
- * Whether an error says the engine cut the call short (its dispatch ended). That is
+ * Whether an error is the engine's own abort of a call (its dispatch ended), which reads `<plugin>: $.process.run(<cmd>) aborted`. A gh message such as "connection aborted" is not one. That is
  * not an answer from GitHub, so it never counts as a failed read.
  */
-export const isAbortError = (message: string) => /\baborted\b/i.test(message)
+export const isAbortError = (message: string) => /\$\.process\.run\([^)]*\) aborted$/.test(message.trim())
 
 export const isRateLimitError = (message: string) => /rate limit|unknown owner type|\b50[23]\b/i.test(message)
 
