@@ -299,7 +299,7 @@ export const register: Register = (on, options) => {
   on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
     const result = await next(e)
     if (typeof e.command === 'string' && GH_WRITE.test(e.command)) void refresh($, true)
-    if (isPrStatus) refreshAfterCommand($, e.command)
+    if (isPrStatus) void refreshAfterCommand($, e.command, e.agentId).catch(() => undefined)
 
     return result
   }).catch(($, e, next) => next(e))

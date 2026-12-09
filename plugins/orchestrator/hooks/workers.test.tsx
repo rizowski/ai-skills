@@ -1,5 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { TestBody } from 'claude-code/testing'
+import { buildRows, countToolCall, trackedAgents } from './workers'
 
 const PANE = {
   plugin: 'orchestrator',
@@ -85,6 +86,16 @@ test('a main-loop tool call is not counted for any worker', { options: { workerP
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(await texts(ui, /running/)).toMatch(/0 tools/)
   await ui.unmount()
+})
+
+test('counts and end times of agents that finished over an hour ago are dropped', async () => {
+  const mk = (id: string, status: string, startMinutesAgo: number) => ({ id, status, type: 'x', model: 'claude-sonnet-5-5', startTime: NOW - startMinutesAgo * MIN }) as never
+  countToolCall('gone')
+  countToolCall('live')
+  buildRows([mk('gone', 'completed', 10), mk('live', 'running', 10)], NOW, 60)
+  expect(trackedAgents()).toEqual({ counts: 2, ended: 1 })
+  buildRows([mk('gone', 'completed', 10), mk('live', 'running', 10)], NOW + 61 * MIN, 60)
+  expect(trackedAgents()).toEqual({ counts: 1, ended: 0 })
 })
 
 test('with no subagents the pane says so', { options: { workerPane: true } }, async ($, on) => {

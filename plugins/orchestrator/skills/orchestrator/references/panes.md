@@ -6,7 +6,7 @@ Two optional parts of the orchestrator mod. Both are off by default. Turn each o
 
 Option `workerPane` (boolean, default off). When on, a pane titled Workers opens at session start, and the `/orchestrator-workers` command opens it again.
 
-It lists the session's subagents that are running, plus the ones that finished in the last hour. Each line shows the type, the model, the state, the tool-use count and the run time. A line starts with `!` and turns to the warning color when the tool count is over the threshold. The threshold is the option `toolThreshold` (number, default 60, the slice rule).
+It lists the session's subagents that are running, plus the ones that finished in the last hour. Each line shows the type, the model, the state, the tool-use count and the run time. The mod forgets the tool count and end time of an agent that finished more than an hour ago. A line starts with `!` and turns to the warning color when the tool count is over the threshold. The threshold is the option `toolThreshold` (number, default 60, the slice rule).
 
 What the mod API gives, and what it does not:
 
@@ -22,10 +22,10 @@ Option `prStatusLine` (boolean, default off). When on, the status line shows the
 How it refreshes:
 
 - Every 60 seconds, and once at session start.
-- After a Bash command that runs `git` or `gh` finishes.
+- After a Bash command of the main session that runs `git` or `gh` finishes, at most once per 60 seconds. A subagent's command never refreshes it.
 - One read runs at a time. A request during a read asks for one more read after it.
 
-The mod finds the PR number with `gh pr view`, then runs `python3 -I scripts/pr_watch.py --snapshot <number>`. The rules for the state, the check rollup and the review state live only in `pr_watch.py`. The mod only words one line of its output.
+The mod reads the branch checked out in the session's current folder, finds the PR number with `gh pr view <branch>`, then runs `python3 -I scripts/pr_watch.py --snapshot <number>`. The rules for the state, the check rollup and the review state live only in `pr_watch.py`. The mod only words one line of its output.
 
 ## Tests
 

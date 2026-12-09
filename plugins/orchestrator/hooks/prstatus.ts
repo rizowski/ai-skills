@@ -35,11 +35,14 @@ export const formatSnapshot = (line: string): string | undefined => {
   return parts.join(' · ')
 }
 
-type Run = EngineInterface['process']['run']
+type Run = (argv: string[], cwd?: string) => ReturnType<EngineInterface['process']['run']>
 
-/** The status text for the current branch's PR, or undefined when it has none or gh fails. */
-export const readStatus = async (run: Run, root: string): Promise<string | undefined> => {
-  const view = await run(['gh', 'pr', 'view', '--json', 'number', '--jq', '.number'])
+/** The status text for the PR of the branch checked out in `cwd`, or undefined when it has none or gh fails. */
+export const readStatus = async (run: Run, root: string, cwd?: string): Promise<string | undefined> => {
+  const head = await run(['git', ...(cwd ? ['-C', cwd] : []), 'branch', '--show-current'])
+  const branch = head.exitCode === 0 ? head.stdout.trim() : ''
+  if (!branch) return undefined
+  const view = await run(['gh', 'pr', 'view', branch, '--json', 'number', '--jq', '.number'], cwd)
   const number = view.exitCode === 0 ? view.stdout.trim() : ''
   if (!/^\d+$/.test(number)) return undefined
   const snap = await run(['python3', '-I', `${root}/scripts/pr_watch.py`, '--snapshot', number])
@@ -50,11 +53,13 @@ export const readStatus = async (run: Run, root: string): Promise<string | undef
 
 let running: Promise<void> | undefined
 let isStale = false
+let lastCommandRefresh: number | undefined
 let tick: { cancel: () => void } | undefined
 
 async function refreshOnce($: EngineInterface) {
   try {
-    $.ui.status(await readStatus(argv => $.process.run(argv, { timeoutMs: 20000 }), $.plugin.root))
+    const cwd = await $.session.cwd().catch(() => undefined)
+    $.ui.status(await readStatus((argv, dir) => $.process.run(argv, { timeoutMs: 20000, ...(dir ? { cwd: dir } : {}) }), $.plugin.root, cwd))
   } catch {
     $.ui.status(undefined)
   }
@@ -81,6 +86,7 @@ export function refresh($: EngineInterface): Promise<void> {
 
 /** Starts the 60 second refresh and reads once now. */
 export function startPrStatus($: EngineInterface) {
+  lastCommandRefresh = undefined
   tick?.cancel()
   try {
     tick = $.clock.every(REFRESH_MS, () => void refresh($))
@@ -90,7 +96,14 @@ export function startPrStatus($: EngineInterface) {
   void refresh($)
 }
 
-/** Refreshes after a Bash command that ran git or gh. */
-export function refreshAfterCommand($: EngineInterface, command: unknown) {
-  if (typeof command === 'string' && GIT_OR_GH.test(command)) void refresh($)
+/**
+ * Refreshes after a Bash command of the main session that ran git or gh: never for a
+ * subagent's command (agentId set), and at most once per 60 seconds.
+ */
+export async function refreshAfterCommand($: EngineInterface, command: unknown, agentId?: unknown) {
+  if (typeof agentId === 'string' || typeof command !== 'string' || !GIT_OR_GH.test(command)) return
+  const now = await $.clock.now()
+  if (lastCommandRefresh !== undefined && now - lastCommandRefresh < REFRESH_MS) return
+  lastCommandRefresh = now
+  void refresh($)
 }

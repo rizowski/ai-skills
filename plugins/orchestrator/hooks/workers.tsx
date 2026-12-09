@@ -73,6 +73,15 @@ export const buildRows = (agents: readonly AgentInfo[], now: number, threshold: 
     })
   }
 
+  // Forget agents that finished more than an hour ago, or that the list no longer has.
+  const present = new Set(agents.map(a => a.id))
+  for (const [id, ended] of endedAt) {
+    if (now - ended > KEEP_MS || !present.has(id)) {
+      endedAt.delete(id)
+      counts.delete(id)
+    }
+  }
+
   return rows
     .sort((x, y) => (x.ended === null ? 0 : 1) - (y.ended === null ? 0 : 1) || (y.ended ?? 0) - (x.ended ?? 0))
     .map(({ ended: _ended, ...row }) => row)
@@ -87,6 +96,9 @@ export const readThreshold = (value: unknown) => {
 
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : DEFAULT_THRESHOLD
 }
+
+/** How many agents the two maps hold; for tests. */
+export const trackedAgents = () => ({ counts: counts.size, ended: endedAt.size })
 
 /** Counts one tool call by a subagent. */
 export const countToolCall = (agentId: string) => counts.set(agentId, (counts.get(agentId) ?? 0) + 1)

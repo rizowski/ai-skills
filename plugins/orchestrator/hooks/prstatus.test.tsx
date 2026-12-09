@@ -26,6 +26,7 @@ const start = async ($: Parameters<TestBody>[0], on: Parameters<TestBody>[1], st
   })
   on('process.run', (_, e) => {
     state.calls.push(e.argv.join(' '))
+    if (e.argv[0] === 'git') return state.pr === undefined ? ok('\n') : ok('feature\n')
     if (e.argv[0] === 'gh') return state.pr === undefined ? fail() : ok('12\n')
 
     return ok(`${state.pr ?? ''}\n`)
@@ -83,7 +84,31 @@ test('refreshes after a git or gh Bash command, not after another', { options: {
   const afterGit = state.calls.length
   await $.tool.call({ tool: 'Bash', command: 'gh pr ready' })
   await clock.settle()
-  expect(state.calls.length).toBeGreaterThan(afterGit)
+  expect(state.calls.length).toBe(afterGit) // within 60 seconds of the last one
+  await clock.advance(61 * 1000)
+  await clock.settle()
+  const afterTick = state.calls.length
+  await $.tool.call({ tool: 'Bash', command: 'gh pr ready' })
+  await clock.settle()
+  expect(state.calls.length).toBeGreaterThan(afterTick)
+})
+
+test('a subagent Bash command never refreshes the status line', { options: { prStatusLine: true } }, async ($, on) => {
+  const state = { pr: LINES.draft, calls: [] as string[], status: [] as Array<string | undefined> }
+  on('tool.call', () => ({ result: {} }))
+  const clock = await start($, on, state)
+  const base = state.calls.length
+  await $.tool.call({ tool: 'Bash', command: 'git push origin b', agentId: 'a1' })
+  await clock.settle()
+  expect(state.calls.length).toBe(base)
+})
+
+test('the branch is read from the session folder', { options: { prStatusLine: true } }, async ($, on) => {
+  const state = { pr: LINES.draft, calls: [] as string[], status: [] as Array<string | undefined> }
+  on('session.cwd', () => ({ value: '/work/tree' }))
+  await start($, on, state)
+  expect(state.calls).toContain('git -C /work/tree branch --show-current')
+  expect(state.calls).toContain('gh pr view feature --json number --jq .number')
 })
 
 test('the status line is off by default: nothing is run or shown', async ($, on) => {
