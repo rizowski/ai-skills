@@ -25,18 +25,29 @@ Exit codes:
   12  a merge conflict appeared
   13  a PR merged
   14  a PR closed without merging
+  15  the review decision changed in another way: an approval was dismissed, or the
+      decision fell back to REVIEW_REQUIRED or none
+  16  a draft PR became ready for review
+  17  a new head commit (a push)
+  18  every check passes on the current head (the rollup became SUCCESS)
+Every code compares a poll with the poll before it (the baseline rolls forward on each
+poll), so a failure that recovers and fails again is seen twice.
 When every watched PR is already merged or closed at the baseline, it exits at once with
 13 (a PR merged) or 14, and says so. Every failure goes to stderr. When the search of
 open PRs hits its cap of 50, it warns on stderr (pass numbers to watch more).
 When several things change at once, the first code of this list wins:
-13, 14, 12, 10, 11.
+13, 14, 12, 10, 11, 15, 16, 17, 18.
 """
 
 import argparse
 import json
 import subprocess
 import sys
+import os
 import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import orch_state  # noqa: E402
 
 FIELDS = """
 number state isDraft mergeable reviewDecision headRefOid
@@ -63,16 +74,11 @@ def query_numbers(numbers):
 
 
 def gh(args, timeout=None):
-    p = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=timeout or GH_TIMEOUT)
-    if p.returncode != 0:
-        raise RuntimeError(p.stderr.strip().splitlines()[0] if p.stderr.strip() else "gh failed")
-    return p.stdout
+    return orch_state.gh(args, timeout or GH_TIMEOUT)
 
 
 def repo_slug(explicit):
-    if explicit:
-        return explicit
-    return gh(["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"]).strip()
+    return orch_state.repo_slug(explicit, gh)
 
 
 def fetch(slug, numbers, timeout=None):
@@ -154,7 +160,15 @@ def diff(old, new):
             found.setdefault(11, f"#{num} new unresolved thread")
         elif b["review"] != a["review"] and b["review"] in ("CHANGES_REQUESTED", "APPROVED"):
             found.setdefault(11, f"#{num} review decision is now {b['review']}")
-    for code in (13, 14, 12, 10, 11):
+        if b["review"] != a["review"] and b["review"] not in ("CHANGES_REQUESTED", "APPROVED"):
+            found.setdefault(15, f"#{num} review decision changed from {a['review']} to {b['review']}")
+        if a["draft"] and not b["draft"]:
+            found.setdefault(16, f"#{num} is ready for review")
+        if b["sha"] != a["sha"]:
+            found.setdefault(17, f"#{num} has a new head commit {b['sha'][:7]}")
+        if b["checks"] == "SUCCESS" and a["checks"] != "SUCCESS":
+            found.setdefault(18, f"#{num} all checks pass")
+    for code in (13, 14, 12, 10, 11, 15, 16, 17, 18):
         if code in found:
             return code, found[code]
     return None
@@ -226,7 +240,8 @@ def main_cli(argv=None, sleep=time.sleep):
         if hit:
             print(hit[1])
             return hit[0]
-        base.update({n: p for n, p in cur.items() if n not in base})
+        # Roll the baseline forward: the next poll is compared with this one.
+        base.update(cur)
 
 
 if __name__ == "__main__":

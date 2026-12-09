@@ -68,16 +68,11 @@ def save_snooze(slug, number, days, now):
 
 
 def gh(args):
-    p = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=120)
-    if p.returncode != 0:
-        raise RuntimeError(p.stderr.strip().splitlines()[0] if p.stderr.strip() else "gh failed")
-    return p.stdout
+    return orch_state.gh(args, 120)
 
 
 def repo_slug(explicit):
-    if explicit:
-        return explicit
-    return gh(["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"]).strip()
+    return orch_state.repo_slug(explicit, gh)
 
 
 def fetch(slug):

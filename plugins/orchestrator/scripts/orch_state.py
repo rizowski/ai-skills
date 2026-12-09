@@ -7,6 +7,7 @@ default ~/.claude/orchestrator-state.
 
 import json
 import os
+import subprocess
 import tempfile
 
 
@@ -22,6 +23,21 @@ def load_config():
         return cfg if isinstance(cfg, dict) else {}
     except (OSError, ValueError):
         return {}
+
+
+def gh(args, timeout=30):
+    """Run `gh` and return stdout. A failure raises RuntimeError with the first stderr line."""
+    p = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=timeout)
+    if p.returncode != 0:
+        raise RuntimeError(p.stderr.strip().splitlines()[0] if p.stderr.strip() else "gh failed")
+    return p.stdout
+
+
+def repo_slug(explicit, run=None):
+    """OWNER/NAME: the explicit value, else the repo of the current folder."""
+    if explicit:
+        return explicit
+    return (run or gh)(["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"]).strip()
 
 
 def write_json_atomic(path, obj):

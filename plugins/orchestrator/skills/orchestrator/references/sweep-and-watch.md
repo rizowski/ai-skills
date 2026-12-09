@@ -57,7 +57,7 @@ A `KEEP` line names what to look at: a dirty tree or unpushed commits go to a wo
 One `gh api graphql` call reads many PRs: state, mergeable, check rollup, review decision, unresolved review threads, comment and review counts, labels and the head sha. With no numbers it reads all open PRs of the current user.
 
 - `--snapshot` prints one line per PR and exits 0.
-- Without it, the script takes a first snapshot as the baseline, polls every `--interval` seconds (default 60), and exits with a one-line reason when a PR changes against the baseline.
+- Without it, the script takes a first snapshot as the baseline, polls every `--interval` seconds (default 60), and exits with a one-line reason when a PR changes. Each poll is compared with the poll before it (the baseline rolls forward), so a check that fails, recovers and fails again is seen each time.
 
 | Exit | Meaning |
 |---|---|
@@ -70,10 +70,16 @@ One `gh api graphql` call reads many PRs: state, mergeable, check rollup, review
 | 12 | a merge conflict appeared |
 | 13 | a PR merged (also at once, when every watched PR is already merged at the start) |
 | 14 | a PR closed without merging (also at once, when every watched PR is already closed at the start) |
+| 15 | the review decision changed in another way: an approval was dismissed, or it fell back to review required or none |
+| 16 | a draft PR became ready for review |
+| 17 | a new head commit (a push) |
+| 18 | every check passes on the current head |
+
+When several things change at once, the first code of this order wins: 13, 14, 12, 10, 11, 15, 16, 17, 18.
 
 Every failure goes to stderr. When the search of open PRs hits its cap of 50, it warns on stderr; pass numbers to watch more.
 
-Start it with `run_in_background` for the `ready for review` PRs, so the session wakes only on a change. When it exits, act on the reason (fix worker for 10, 11 and 12; record the merge for 13) and start it again. Use `--snapshot` for a status report instead of repeated `gh pr view` calls.
+Start it with `run_in_background` for the `ready for review` PRs, so the session wakes only on a change. When it exits, act on the reason (fix worker for 10, 11 and 12; record the merge for 13; 18 means the PR can go to review or to the user for a merge; 15 to 17 need a look, not a fix) and start it again. Use `--snapshot` for a status report instead of repeated `gh pr view` calls.
 
 ## Follow-ups
 

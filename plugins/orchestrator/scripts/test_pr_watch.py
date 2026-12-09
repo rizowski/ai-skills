@@ -139,6 +139,46 @@ class WatchTest(unittest.TestCase):
         code, out = self.run_cli("--timeout", "0.001", "1")
         self.assertEqual(code, 3)
 
+    def test_failure_recovery_failure_again_is_seen(self):
+        # The baseline is already failing; a rerun goes pending and fails again.
+        self.frames(by_number(node(1, checks="FAILURE")), by_number(node(1, checks="PENDING")),
+                    by_number(node(1, checks="FAILURE")))
+        code, out = self.run_cli("--timeout", "100000", "1")
+        self.assertEqual((code, out), (10, "#1 check failed"))
+
+    def test_conflict_cleared_and_back_is_seen(self):
+        self.frames(by_number(node(1, mergeable="CONFLICTING")), by_number(node(1, mergeable="UNKNOWN")),
+                    by_number(node(1, mergeable="CONFLICTING")))
+        self.assertEqual(self.run_cli("--timeout", "100000", "1")[0], 12)
+
+    def test_thread_resolved_and_new_one_is_seen(self):
+        self.frames(by_number(node(1, threads=(False,))), by_number(node(1, threads=(True,))),
+                    by_number(node(1, threads=(True, False))))
+        self.assertEqual(self.run_cli("--timeout", "100000", "1")[0], 11)
+
+    def test_checks_green_exit_18(self):
+        code, out = self.watch(node(1, checks="PENDING"), node(1, checks="SUCCESS"))
+        self.assertEqual((code, out), (18, "#1 all checks pass"))
+
+    def test_approval_dismissed_exit_15(self):
+        code, out = self.watch(node(1, review="APPROVED"), node(1, review="REVIEW_REQUIRED"))
+        self.assertEqual(code, 15)
+        self.assertIn("APPROVED to REVIEW_REQUIRED", out)
+
+    def test_draft_to_ready_exit_16(self):
+        before = node(1)
+        before["isDraft"] = True
+        code, out = self.watch(before, node(1))
+        self.assertEqual((code, out), (16, "#1 is ready for review"))
+
+    def test_new_head_sha_exit_17(self):
+        code, out = self.watch(node(1), node(1, sha="fedcba98765432"))
+        self.assertEqual((code, out), (17, "#1 has a new head commit fedcba9"))
+
+    def test_precedence_failure_beats_new_sha(self):
+        code, _ = self.watch(node(1), node(1, sha="fedcba98765432", checks="FAILURE"))
+        self.assertEqual(code, 10)
+
     def test_no_change_times_out_exit_3(self):
         self.frames(by_number(node(1)))
         code, out = self.run_cli("--timeout", "0.001", "1")
