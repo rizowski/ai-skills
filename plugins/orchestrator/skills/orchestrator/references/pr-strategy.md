@@ -18,15 +18,16 @@ Write the answer as the `PR strategy:` header line. With no answer, use one PR p
 2. Workers build the tasks one after another on that branch. Each commits, pushes the
    branch, comments on its task and opens no PR. Only one worker edits the branch at a time.
 3. When the last task is done, start a `general-purpose` agent with `model: "sonnet"` that
-   runs `/code-review high <last reviewed commit>..<head>` and returns the findings. Do
+   runs `/code-review high <last reviewed head>..<full head sha>` and `/simplify` on the same range, and returns the findings. Do
    not run it in your own session (its reviewer agents inherit your model), and do not
    hand it to a worker. Review covers only unreviewed commits; record the last reviewed
    commit (for example in a PR comment).
 4. Send the confirmed findings to a fix worker, `sonnet` unless a failure signal or a
    one-way door says `opus` (the brief names it with a one-line reason). The worker clears
-   them and runs `/simplify`. Review only the new fix commits at `medium` effort, and only
-   after a fix for an important finding (skip nits, docs and evidence). At most 2 rounds;
-   then the PR goes to me with the remaining findings listed.
+   them and runs `/simplify`. Run both skills again on the new fix commits at `medium` effort,
+   with the range ending at the new head (every later commit moves it). At most 2 rounds;
+   then the PR goes to me with the remaining findings listed. The runner range always ends at
+   the feature branch head that becomes the PR head (`references/pr-rules.md`, "Review gate").
 5. A worker opens a draft PR. The draft rule, the evidence rules and the step labels
    (`references/pr-rules.md`) apply from here.
 

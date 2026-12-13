@@ -42,28 +42,28 @@ Create a missing label with `gh label create "<name>" --force`. Change the label
 transition (worker start, review start, fix start, done):
 `gh pr edit <n> --remove-label "<old>" --add-label "<new>"`.
 
-## Review gate record
+## Review gate
 
-Run `/code-review high <range>` and `/simplify` when the PR is code complete, before it
-reaches me. Never wait for me to ask. The runner must call both with the Skill tool. The "do
-not start helper agents" rule in the worker brief does not apply to these two skills, and the
-runner brief says so. `/simplify` is report-only for the runner.
+The proof that a PR was reviewed is a record of both skills on the PR head, not a comment.
 
-The runner reports, for each skill, `ran` or `did not run`, with the range. A hand review, or
-a runner that did not call the skills, counts as `did not run`. Run the gate again.
-
-When both ran on the code-complete head and the fixes landed (or are listed as remaining),
-post this exact comment, with the full 40-character head sha:
-
-`review-gate: code-review=ran simplify=ran head=<sha>`
-
-A commit after the comment needs a new gate run and a new record for the new head. Only when
-the record matches the current head, run `gh pr ready` and set the `ready for review` label,
-or ask me to review or merge. Check:
-
-`gh pr view <n> --json headRefOid,comments --jq '.headRefOid as $h | [.comments[].body | select(contains("review-gate: code-review=ran simplify=ran head=" + $h))] | length'`
-
-The answer must be 1 or more. If it is 0, the gate is not done.
+- The runner calls `/code-review <effort> <range>` and `/simplify <range>` with the Skill
+  tool. Both get a commit range in the args. The range ends at the exact PR head, as the full
+  40-character sha, never a branch name. The "no helper agents" rule does not apply to these
+  two skills. The runner brief says so. This text is a rule for the orchestrator. Do not paste
+  it into worker briefs.
+- A hand review counts as `did not run`. The runner reports `ran` or `did not run` for each
+  skill, with the range. If either did not run, run the gate again.
+- Any commit after a review moves the head. That includes fix commits, nit fixes, conflict
+  merges, CI fixes and duplication pass fixes. Run both skills again on
+  `<last reviewed head>..<new head>`. Medium effort is fine for a small fix range. Do this
+  before the PR goes to me.
+- Run the skills when the PR is code complete, before I am asked, never after. With one PR per
+  feature, the range ends at the feature branch head, which becomes the PR head.
+- A repo may have a review-record hook. Then the hook writes the record when the runner calls a
+  skill, and its Stop hook blocks a merge or review ask unless both skills have a record whose
+  range ends at the PR head. The orchestrator posts no comment.
+- A repo with no such hook: in the report to me, state for each PR the range and that each
+  skill ran, as the runner reported.
 
 ## Ask for review
 

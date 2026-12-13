@@ -135,8 +135,7 @@ Each brief is the only context the worker gets. Include:
 - "Do not deploy, apply, run migrations, or force push. If one of those is needed, stop
   and report the exact command.";
 - "Do not start helper agents for small searches. Any helper gets an explicit model
-  chosen for its job, never above your own." (A review runner brief says the opposite for
-  `/code-review` and `/simplify`: see Review gate.);
+  chosen for its job, never above your own.";
 - "Search only inside the worktree; never run `find /` or `find ~`, and do not read
   outside the repo.";
 - "If `git push` over SSH fails, stop and report; do not push over HTTPS or change the
@@ -249,34 +248,26 @@ Tasks live in a tracker, not in your head and not in the priorities file.
   `/code-review high <range>` and returns the findings. Use an Opus runner only for a
   one-way door or after a failure signal. Never hand the review to a worker: its
   `/code-review` forks and returns too late, so never take its claim.
-  Review and `/simplify` run on commits, not on the PR as a whole. Every round, the first
-  one included, covers only the commits not yet reviewed: `<last reviewed commit>..<new head>`
-  (with one PR per feature, the worker's new commits on the feature branch, once its last
-  task is done and before the PR opens). Record the last reviewed commit, for example in a
-  PR comment, so the next range starts there. Skip the review when the new commits are only
-  nits, docs or evidence.
-  The runner also runs `/simplify` on the same range. Tell both to compare the new code
-  against the whole repo, not only the diff (search for similar functions, components,
-  queries and tests), and to flag duplication and bloat (dead code, unused exports,
-  needless layers, oversized files) as findings.
+  Review and `/simplify` run on commits, not on the PR as a whole. Every round covers only
+  the commits not yet reviewed: `<last reviewed head>..<new head>`, where the end is the full
+  sha of the PR head (never a branch name). Any later commit moves the head and needs a new
+  run. The exact runner rules are in `references/pr-rules.md` ("Review gate"). Tell both
+  skills to compare the new code against the whole repo, not only the diff (search for
+  similar functions, components, queries and tests), and to flag duplication and bloat (dead
+  code, unused exports, needless layers, oversized files) as findings.
   Send the confirmed findings to a fix worker, `sonnet` unless a failure signal or a
   one-way door says `opus`. The fix brief names the model with a one-line reason. The fix
   worker clears the findings and runs `/simplify` on its own commits (the pass itself, if the
   skill forks and does not return, and says so).
-  Run the gate when the PR is code complete, before it reaches me, never after I ask. The
-  runner brief says: "The no-helper-agents rule does not apply to `/code-review` and
-  `/simplify`. Call both with the Skill tool (`/simplify` report-only), then report `ran` or
-  `did not run` for each, with the range." A hand review counts as `did not run`: run the gate
-  again. When both ran on the head and the fixes landed (or are listed as remaining), post the
-  record comment and apply the check in `references/pr-rules.md` ("Review gate record").
-  Before a PR goes to me, run one duplication pass over the whole PR diff (not the full
-  review): a `sonnet` runner that looks only for copies and dead code.
-  Later rounds run at `medium` effort, with no re-review after nit-only fixes, and at most
-  2 rounds. After that, the PR goes to me with the remaining findings listed. Then a worker
-  opens the draft PR, and the step label rules apply. A one-way-door part has its own
+  Run the gate when the PR is code complete, before it reaches me, never after I ask.
+  Before that, run one duplication pass over the whole PR diff (not the full review): a
+  `sonnet` runner that looks only for copies and dead code. Send its fixes to a worker, then
+  run the gate on the final head. Fix rounds run at `medium` effort on the new commits only,
+  at most 2 rounds. After that, the PR goes to me with the remaining findings listed. Then a
+  worker opens the draft PR, and the step label rules apply. A one-way-door part has its own
   branch and PR and gets the same gate. With one PR per task, run the gate after a worker
   reports an open PR (several PRs in parallel is fine). Report a PR as ready, or ask me to
-  review or merge it, only after the record comment exists for its head.
+  review or merge it, only after both skills ran on its current head.
 - Before you report a UI PR as ready or as waiting on merge, confirm that the PR diff
   has no evidence files (`gh pr diff <n> --name-only`), that the PR body embeds both the
   before and the after recording or image, and that the worker described what each shows. You do not open them. If one is missing, send the work back to the worker.
