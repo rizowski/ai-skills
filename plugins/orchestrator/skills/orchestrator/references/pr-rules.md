@@ -47,9 +47,13 @@ transition (worker start, review start, fix start, done):
 The proof that a PR was reviewed is a record of both skills on the PR head, not a comment.
 
 - The runner calls `/code-review <effort> <range>` and `/simplify <range>` with the Skill
-  tool. Both get a commit range in the args. The range ends at the exact PR head, as the full
-  40-character sha, never a branch name. The "no helper agents" rule does not apply to these
-  two skills. The runner brief says so. This text is a rule for the orchestrator. Do not paste
+  tool. Both get a commit range `A..B` in the args. B is the exact PR head. The runner passes
+  full 40-character shas, never a branch name. The first round starts A at the sha of
+  origin/<base> (after `git fetch`). Each later round starts A exactly at the last reviewed
+  head sha. After a rebase or force-pushed history, the next round starts again at
+  origin/<base>. The "no helper agents" rule does not apply to these
+  two skills. The runner's `/simplify` is report-only: the runner applies nothing, and a fix worker applies
+  the findings, so the head does not move during review. The runner brief says so. This text is a rule for the orchestrator. Do not paste
   it into worker briefs.
 - A hand review counts as `did not run`. The runner reports `ran` or `did not run` for each
   skill, with the range. If either did not run, run the gate again.
@@ -60,8 +64,9 @@ The proof that a PR was reviewed is a record of both skills on the PR head, not 
 - Run the skills when the PR is code complete, before I am asked, never after. With one PR per
   feature, the range ends at the feature branch head, which becomes the PR head.
 - A repo may have a review-record hook. Then the hook writes the record when the runner calls a
-  skill, and its Stop hook blocks a merge or review ask unless both skills have a record whose
-  range ends at the PR head. The orchestrator posts no comment.
+  skill. It stores start = merge-base(A, B) and head = B, and an empty range records nothing.
+  Records are valid on this machine only. The PR ready gate needs, for each skill, a chain of
+  records from the PR head back to a start on origin/<base>. Its Stop hook blocks a merge or review ask unless both skills have that chain. The orchestrator posts no comment.
 - A repo with no such hook: in the report to me, state for each PR the range and that each
   skill ran, as the runner reported.
 
