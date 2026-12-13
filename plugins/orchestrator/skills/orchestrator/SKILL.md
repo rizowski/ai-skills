@@ -68,7 +68,8 @@ answer, use one PR per feature. Read `references/pr-strategy.md` when you brief 
 
 - **One PR per feature (Recommended).** A feature may hold many small tasks. Workers build
   them one after another on one feature branch and push it, but open no PR per task. At
-  the end a Sonnet runner runs `/code-review <effort>` and `/simplify` on the branch commits, a fix worker clears the
+  the end a Sonnet runner runs `/code-review <effort>` and `/simplify` on the branch
+  commits (`high` for the first round on the whole branch), a fix worker clears the
   findings, and then the PR opens. A one-way door (dropping a column or table, deleting or
   rewriting data, a destructive production migration) gets its own PR, so that merging it
   is a deliberate commitment.
@@ -248,11 +249,9 @@ Tasks live in a tracker, not in your head and not in the priorities file.
   `/code-review high <range>` and returns the findings. Use an Opus runner only for a
   one-way door or after a failure signal. Never hand the review to a worker: its
   `/code-review` forks and returns too late, so never take its claim.
-  Review and `/simplify` run on commits, not on the PR as a whole. The first round range is
-  `<origin/<base> sha>..<full head sha>` (run `git fetch` first). Each later round starts
-  exactly at the last reviewed head sha. After a rebase or force-pushed history, the next
-  round starts again at origin/<base>. Any later commit moves the head and needs a new run.
-  The range rules are in `references/pr-rules.md` ("Review gate"). Tell both
+  Review and `/simplify` run on commits, not on the PR as a whole. Effort is `high` for the
+  first round on the whole branch and `medium` for later rounds on small fix ranges. The
+  range rules are in `references/pr-rules.md` ("Review gate"). Tell both
   skills to compare the new code against the whole repo, not only the diff (search for
   similar functions, components, queries and tests), and to flag duplication and bloat (dead
   code, unused exports, needless layers, oversized files) as findings.
@@ -263,14 +262,16 @@ Tasks live in a tracker, not in your head and not in the priorities file.
   Run the gate when the PR is code complete, before it reaches me, never after I ask.
   Before that, run one duplication pass over the whole PR diff (not the full review): a
   `sonnet` runner that looks only for copies and dead code. Send its fixes to a worker, then
-  run the gate on the final head. Fix rounds run at `medium` effort on the new commits only.
-  The cap of 2 rounds applies to fixing findings. Any new head still gets a skill run on
-  the new commits before I am asked (medium effort for a small range). After the cap, the PR
-  goes to me with the remaining findings listed. Then a
+  run the gate on the final head. There are at most 2 fix rounds. Each fix round ends with
+  one skill run on its new commits (`medium` effort). After the second round, no more fixes
+  are made, so no more heads are made, and the PR goes to me with the remaining findings
+  listed. Then a
   worker opens the draft PR, and the step label rules apply. A one-way-door part has its own
   branch and PR and gets the same gate. With one PR per task, run the gate after a worker
   reports an open PR (several PRs in parallel is fine). Report a PR as ready, or ask me to
-  review or merge it, only after both skills have an unbroken chain of records from its current head back to origin/<base>.
+  review or merge it, only after both skills have run on its current head. In the report to
+  me, state for each PR the ranges and that each skill ran, as the runner reported. If the repo
+  has a hook that enforces the review gate, follow its block messages.
 - Before you report a UI PR as ready or as waiting on merge, confirm that the PR diff
   has no evidence files (`gh pr diff <n> --name-only`), that the PR body embeds both the
   before and the after recording or image, and that the worker described what each shows. You do not open them. If one is missing, send the work back to the worker.

@@ -81,7 +81,7 @@ When several things change at once, every change gets its own line in this order
 
 Every failure goes to stderr. When the search of open PRs hits its cap of 50, it warns on stderr; pass numbers to watch more.
 
-Start it with `run_in_background` for the `ready for review` PRs, so the session wakes only on a change. When it exits, read every line it printed, not only the first: a green-checks line (18) can stand under a higher code. Act on each line (fix worker for 10, 11 and 12; record the merge for 13; 17 means the head moved, so run both review skills on `<last reviewed head>..<new head>` before the PR goes to the user; 18 means checks are green, and the PR still needs the review records for its current head before it goes to review or to the user for a merge; 15 and 16 need a look, not a fix) and start it again. Use `--snapshot` for a status report instead of repeated `gh pr view` calls.
+Start it with `run_in_background` for the `ready for review` PRs, so the session wakes only on a change. When it exits, read every line it printed, not only the first: a green-checks line (18) can stand under a higher code. Act on each line (fix worker for 10, 11 and 12; record the merge for 13; 17 means the head moved, so run both review skills on `<last reviewed head>..<new head>` before the PR goes to the user; 18 means checks are green, and the PR still needs both review skills to have run on its current head before it goes to review or to the user for a merge; 15 and 16 need a look, not a fix) and start it again. Use `--snapshot` for a status report instead of repeated `gh pr view` calls.
 
 ## Follow-ups
 
