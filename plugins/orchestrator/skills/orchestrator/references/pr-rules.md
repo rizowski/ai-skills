@@ -42,6 +42,34 @@ Create a missing label with `gh label create "<name>" --force`. Change the label
 transition (worker start, review start, fix start, done):
 `gh pr edit <n> --remove-label "<old>" --add-label "<new>"`.
 
+## Review gate
+
+The proof that a PR was reviewed is a runner report that both skills ran on the PR head, not a comment.
+
+- The runner calls `/code-review <effort> <range>` and `/simplify <range> report only, do not
+  edit files` with the Skill tool. Both get a commit range `A..B` in the args. B is the exact
+  PR head. The runner passes full 40-character shas, never a branch name. Effort is `high`
+  for the first round on the whole branch and `medium` for later rounds on small fix ranges.
+- Range start A. The first round starts A at the sha of `origin/<base>` (after `git fetch`). Each
+  later round starts A exactly at the last reviewed head sha. After a rebase, the next round
+  starts again at `origin/<base>` with `high`.
+- The "no helper agents" rule does not apply to these two skills. The runner's `/simplify`
+  is report-only: the runner applies nothing, and a fix worker applies the findings, so the
+  head does not move during review. After `/simplify`, the runner checks that `git status`
+  is clean and the head is unchanged. If the skill edited files, the runner discards
+  nothing itself and reports it. The runner brief says so. This text is a rule for the
+  orchestrator. Do not paste it into worker briefs.
+- A hand review counts as `did not run`. The runner reports `ran` or `did not run` for each
+  skill, with the range. If either did not run, run the gate again.
+- Any commit after a review moves the head. That includes fix commits, nit fixes, conflict
+  merges, CI fixes and duplication pass fixes. Run both skills again on
+  `<last reviewed head>..<new head>`. Medium effort is fine for a small fix range. Do this
+  before the PR goes to me.
+- Run the skills when the PR is code complete, before I am asked, never after. With one PR per
+  feature, the range ends at the feature branch head, which becomes the PR head.
+- In the report to me, state for each PR the ranges and that each skill ran, as the runner
+  reported. If the repo has a hook that enforces the review gate, follow its block messages.
+
 ## Ask for review
 
 When nothing is left to do on a PR, swap its step label for `ready for review`.
