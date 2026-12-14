@@ -12,7 +12,9 @@ import { loadMarkdown } from './markdown'
 import type { TrackedQuestion } from '../types'
 import { firstLine, MAX_QUESTIONS, notePrompt, takePending, toEntry } from './questions'
 import { refreshAfterCommand, startPrStatus } from './prstatus'
-import { clockTime, loadMcp, truncate } from './tasks'
+import { EMPTY_TEXT, ERROR_TEXT, lineText, readLabel, refresh as refreshReview, refreshReviewAfterCommand, REVIEW_PANE, REVIEW_TITLE, startReview, view as reviewView } from './review'
+import { clockTime, loadMcp } from './tasks'
+import { GH_TIMEOUT_MS, truncate } from './util'
 import {
   buildRows,
   countToolCall,
@@ -30,8 +32,6 @@ const PANE = 'orchestrator-tasks'
 const COMMAND = 'orchestrator-tasks'
 const TITLE = 'Orchestrator tasks'
 const REFRESH_MS = 2 * 60 * 1000
-/** The longest one `gh` or shell call may run. A timeout is a failed read (it backs off); only the engine's own abort is not. */
-const GH_TIMEOUT_MS = 20000
 /** The most a draw waits for a refresh. The engine skips a `ui.render` hook held past 30 s, and a refresh runs several `gh` steps in turn. */
 const DRAW_BUDGET_MS = 20000
 /** What the pane says when its own drawing failed. */
@@ -309,6 +309,8 @@ export const register: Register = (on, options) => {
   // The worker pane and the PR status line are off until turned on in the plugin options.
   const isWorkerPane = options.workerPane === true
   const isPrStatus = options.prStatusLine === true
+  const isReviewPane = options.reviewPane === true
+  const reviewLabel = readLabel(options.reviewLabel)
   const threshold = readThreshold(options.toolThreshold)
 
   on('session.start', async ($, e, next) => {
@@ -336,6 +338,15 @@ export const register: Register = (on, options) => {
       }
     }
     if (isPrStatus) startPrStatus($)
+    if (isReviewPane) {
+      try {
+        await $.command.register({ name: REVIEW_PANE, description: 'Show the pull requests that are ready for your review in a pane' })
+        startReview($, reviewLabel)
+        void $.ui.open({ id: REVIEW_PANE, title: REVIEW_TITLE }).catch(() => undefined)
+      } catch {
+        // The pane is optional: a failure here never stops the session.
+      }
+    }
 
     return next(e)
   })
@@ -366,6 +377,7 @@ export const register: Register = (on, options) => {
     const result = await next(e)
     if (typeof e.command === 'string' && GH_WRITE.test(e.command)) refreshLater($, true)
     if (isPrStatus) void refreshAfterCommand($, e.command, e.agentId).catch(() => undefined)
+    if (isReviewPane) void refreshReviewAfterCommand($, e.command, e.agentId).catch(() => undefined)
 
     return result
   }).catch(($, e, next) => next(e))
@@ -401,6 +413,31 @@ export const register: Register = (on, options) => {
           </Text>
         ))}
         <Text dimColor>Tool counts start when the mod loads.</Text>
+      </Box>
+    )
+  })
+
+  on('command.run', { command: REVIEW_PANE }, async $ => {
+    await $.ui.open({ id: REVIEW_PANE, title: REVIEW_TITLE })
+    void refreshReview($)
+
+    return { text: 'Ready for review pane opened.' }
+  })
+
+  on('ui.render', { component: 'Pane', requestId: REVIEW_PANE }, async ($, e) => {
+    const { Box, Text, Link } = $.ui.resolve(e)
+    const width = Math.max(20, e.props.bodyColumns ?? 40)
+    const { prs, failed } = reviewView
+
+    return (
+      <Box flexDirection="column">
+        {failed && <Text color="warning">{ERROR_TEXT}</Text>}
+        {prs?.length === 0 && !failed && <Text dimColor>{EMPTY_TEXT}</Text>}
+        {prs?.map(pr => (
+          <Text key={pr.number}>
+            <Link href={pr.url}>{lineText(pr, width)}</Link>
+          </Text>
+        ))}
       </Box>
     )
   })

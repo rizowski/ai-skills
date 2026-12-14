@@ -1,6 +1,6 @@
-# Worker pane and PR status line
+# Worker pane, PR status line and review pane
 
-Two optional parts of the orchestrator mod. Both are off by default. Turn each on or off in the plugin options (the `/config` menu, or `pluginConfigs` in settings under `orchestrator`). A change reloads the mod.
+Three optional parts of the orchestrator mod. All are off by default. Turn each on or off in the plugin options (the `/config` menu, or `pluginConfigs` in settings under `orchestrator`). A change reloads the mod.
 
 ## Worker pane
 
@@ -27,6 +27,19 @@ How it refreshes:
 
 The mod reads the branch checked out in the session's current folder, finds the PR number with `gh pr view <branch>`, then runs `python3 -I scripts/pr_watch.py --snapshot <number>`. The rules for the state, the check rollup and the review state live only in `pr_watch.py`. The mod only words one line of its output.
 
+## Ready for review pane
+
+Option `reviewPane` (boolean, default off). When on, a pane titled Ready for review opens at session start, and the `/orchestrator-review` command opens it again. Option `reviewLabel` (string, default `ready for review`) names the PR label that marks a PR as waiting for you.
+
+The pane lists the open PRs of the repository of the session's folder that carry the label. Drafts are skipped. The newest PR is first. Each line is `#<number> <title>` and nothing else. The whole line is a link to the PR. On the terminal it is an OSC 8 hyperlink, and the desktop app draws an anchor. A title that is longer than the pane is cut with an ellipsis.
+
+What the pane shows when something is off:
+
+- With no PR, it shows `Nothing waits for your review.`
+- When `gh` fails, it shows `Could not read pull requests.` and keeps the last good list below it.
+
+How it refreshes: the same way as the PR status line. Every 60 seconds, once at session start, and after a Bash command of the main session that runs `git` or `gh`, at most once per 60 seconds. One read runs at a time. The read is one call: `gh pr list --label <label> --state open --json number,title,url,isDraft`.
+
 ## Tests
 
-`claude plugin test plugins/orchestrator` runs `hooks/workers.test.tsx` and `hooks/prstatus.test.tsx` with the other mod tests.
+`claude plugin test plugins/orchestrator` runs `hooks/workers.test.tsx`, `hooks/prstatus.test.tsx` and `hooks/review.test.tsx` with the other mod tests.
