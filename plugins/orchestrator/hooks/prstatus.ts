@@ -1,8 +1,9 @@
 import type { EngineInterface } from 'claude-code'
 
-const REFRESH_MS = 60 * 1000
-/** A git or gh command: its end may have changed the branch, the PR or its checks. */
-export const GIT_OR_GH = /(?:^|[\s;&|(])(?:git|gh)\s/
+import { allowsCommand, REFRESH_MS, runner, runSerial } from './refresh'
+import type { CommandGate, Run, Serial } from './refresh'
+
+export { GIT_OR_GH } from './refresh'
 
 const CHECKS: Record<string, string> = {
   SUCCESS: 'checks pass',
@@ -35,8 +36,6 @@ export const formatSnapshot = (line: string): string | undefined => {
   return parts.join(' · ')
 }
 
-type Run = (argv: string[], cwd?: string) => ReturnType<EngineInterface['process']['run']>
-
 /** The status text for the PR of the branch checked out in `cwd`, or undefined when it has none or gh fails. */
 export const readStatus = async (run: Run, root: string, cwd?: string): Promise<string | undefined> => {
   const head = await run(['git', ...(cwd ? ['-C', cwd] : []), 'branch', '--show-current'])
@@ -51,15 +50,14 @@ export const readStatus = async (run: Run, root: string, cwd?: string): Promise<
   return formatSnapshot(snap.stdout.split('\n')[0] ?? '')
 }
 
-let running: Promise<void> | undefined
-let isStale = false
-let lastCommandRefresh: number | undefined
 let tick: { cancel: () => void } | undefined
+const gate: CommandGate = { last: undefined }
+const reads: Serial = { running: undefined, isStale: false }
 
 async function refreshOnce($: EngineInterface) {
   try {
     const cwd = await $.session.cwd().catch(() => undefined)
-    $.ui.status(await readStatus((argv, dir) => $.process.run(argv, { timeoutMs: 20000, ...(dir ? { cwd: dir } : {}) }), $.plugin.root, cwd))
+    $.ui.status(await readStatus(runner($), $.plugin.root, cwd))
   } catch {
     $.ui.status(undefined)
   }
@@ -67,26 +65,12 @@ async function refreshOnce($: EngineInterface) {
 
 /** One read at a time: a call during a read asks for one more after it. Never throws. */
 export function refresh($: EngineInterface): Promise<void> {
-  if (running) {
-    isStale = true
-
-    return running
-  }
-  running = (async () => {
-    do {
-      isStale = false
-      await refreshOnce($)
-    } while (isStale)
-  })().finally(() => {
-    running = undefined
-  })
-
-  return running
+  return runSerial(reads, () => refreshOnce($))
 }
 
 /** Starts the 60 second refresh and reads once now. */
 export function startPrStatus($: EngineInterface) {
-  lastCommandRefresh = undefined
+  gate.last = undefined
   tick?.cancel()
   try {
     tick = $.clock.every(REFRESH_MS, () => void refresh($))
@@ -101,9 +85,5 @@ export function startPrStatus($: EngineInterface) {
  * subagent's command (agentId set), and at most once per 60 seconds.
  */
 export async function refreshAfterCommand($: EngineInterface, command: unknown, agentId?: unknown) {
-  if (typeof agentId === 'string' || typeof command !== 'string' || !GIT_OR_GH.test(command)) return
-  const now = await $.clock.now()
-  if (lastCommandRefresh !== undefined && now - lastCommandRefresh < REFRESH_MS) return
-  lastCommandRefresh = now
-  void refresh($)
+  if (await allowsCommand($, gate, command, agentId)) void refresh($)
 }

@@ -1,0 +1,51 @@
+import type { EngineInterface } from 'claude-code'
+
+export const REFRESH_MS = 60 * 1000
+/** A git or gh command: its end may have changed the branch, the PR or its checks. */
+export const GIT_OR_GH = /(?:^|[\s;&|(])(?:git|gh)\s/
+
+export type Run = (argv: string[], cwd?: string) => ReturnType<EngineInterface['process']['run']>
+
+/** Runs a command with the 20 second limit every gh and git read of the mod uses. */
+export function runner($: EngineInterface): Run {
+  return (argv, dir) => $.process.run(argv, { timeoutMs: 20000, ...(dir ? { cwd: dir } : {}) })
+}
+
+/** The state of one serial reader. */
+export type Serial = { running: Promise<void> | undefined; isStale: boolean }
+
+/** One read at a time: a call during a read asks for one more after it. */
+export function runSerial(state: Serial, read: () => Promise<void>): Promise<void> {
+  if (state.running) {
+    state.isStale = true
+
+    return state.running
+  }
+  state.running = (async () => {
+    do {
+      state.isStale = false
+      await read()
+    } while (state.isStale)
+  })().finally(() => {
+    state.running = undefined
+  })
+
+  return state.running
+}
+
+/** When the last command-driven refresh began; one per module that refreshes after a command. */
+export type CommandGate = { last: number | undefined }
+
+/**
+ * The rule for a refresh after a command: only a Bash command of the main session (no
+ * agentId) that runs git or gh, and at most once per 60 seconds. True when this command
+ * should refresh; it then records the time in `gate`.
+ */
+export async function allowsCommand($: EngineInterface, gate: CommandGate, command: unknown, agentId?: unknown): Promise<boolean> {
+  if (typeof agentId === 'string' || typeof command !== 'string' || !GIT_OR_GH.test(command)) return false
+  const now = await $.clock.now()
+  if (gate.last !== undefined && now - gate.last < REFRESH_MS) return false
+  gate.last = now
+
+  return true
+}
