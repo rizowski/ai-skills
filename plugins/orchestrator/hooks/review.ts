@@ -1,5 +1,7 @@
 import type { EngineInterface } from 'claude-code'
 
+import { isRecord } from './json'
+import { truncate } from './tasks'
 import { allowsCommand, REFRESH_MS, runner, runSerial } from './refresh'
 import type { CommandGate, Run, Serial } from './refresh'
 
@@ -15,11 +17,7 @@ export type ReviewPr = { number: number; title: string; url: string }
 export const readLabel = (value: unknown) => (typeof value === 'string' && value.trim() ? value.trim() : DEFAULT_LABEL)
 
 /** The line's text, cut to the pane width with an ellipsis. */
-export const lineText = (pr: ReviewPr, width: number) => {
-  const text = `#${pr.number} ${pr.title.replace(/\s+/g, ' ')}`
-
-  return text.length > width ? `${text.slice(0, Math.max(1, width - 1))}…` : text
-}
+export const lineText = (pr: ReviewPr, width: number) => truncate(`#${pr.number} ${pr.title.replace(/\s+/g, ' ')}`, width)
 
 /** The open, non-draft PRs that carry the label, newest first. Undefined when gh fails or answers badly. */
 export const readReviewPrs = async (run: Run, label: string, cwd?: string): Promise<ReviewPr[] | undefined> => {
@@ -32,7 +30,7 @@ export const readReviewPrs = async (run: Run, label: string, cwd?: string): Prom
     return rows
       .filter(
         (r): r is ReviewPr & { isDraft?: boolean } =>
-          typeof r === 'object' && r !== null && typeof r.number === 'number' && typeof r.title === 'string' && typeof r.url === 'string' && r.isDraft !== true,
+          isRecord(r) && typeof r.number === 'number' && typeof r.title === 'string' && typeof r.url === 'string' && r.isDraft !== true,
       )
       .map(({ number, title, url }) => ({ number, title, url }))
       .sort((a, b) => b.number - a.number)
