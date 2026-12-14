@@ -1,12 +1,12 @@
 import type { EngineInterface } from 'claude-code'
 
-import { isRecord } from './json'
-import { truncate } from './tasks'
-import { allowsCommand, REFRESH_MS, runner, runSerial } from './refresh'
+import { isRecord, tryJson } from './json'
+import { truncate } from './util'
+import { allowsCommand, PR_REFRESH_MS, runner, runSerial } from './refresh'
 import type { CommandGate, Run, Serial } from './refresh'
 
+/** Names both the pane and its slash command. */
 export const REVIEW_PANE = 'orchestrator-review'
-export const REVIEW_COMMAND = 'orchestrator-review'
 export const REVIEW_TITLE = 'Ready for review'
 export const DEFAULT_LABEL = 'ready for review'
 export const EMPTY_TEXT = 'Nothing waits for your review.'
@@ -21,22 +21,18 @@ export const lineText = (pr: ReviewPr, width: number) => truncate(`#${pr.number}
 
 /** The open, non-draft PRs that carry the label, newest first. Undefined when gh fails or answers badly. */
 export const readReviewPrs = async (run: Run, label: string, cwd?: string): Promise<ReviewPr[] | undefined> => {
-  const res = await run(['gh', 'pr', 'list', '--label', label, '--state', 'open', '--json', 'number,title,url,isDraft'], cwd)
+  const res = await run(['gh', 'pr', 'list', '--label', label, '--state', 'open', '--limit', '100', '--json', 'number,title,url,isDraft'], cwd)
   if (res.exitCode !== 0) return undefined
-  try {
-    const rows: unknown = JSON.parse(res.stdout)
-    if (!Array.isArray(rows)) return undefined
+  const parsed = tryJson(res.stdout)
+  if (!parsed.ok || !Array.isArray(parsed.value)) return undefined
 
-    return rows
-      .filter(
-        (r): r is ReviewPr & { isDraft?: boolean } =>
-          isRecord(r) && typeof r.number === 'number' && typeof r.title === 'string' && typeof r.url === 'string' && r.isDraft !== true,
-      )
-      .map(({ number, title, url }) => ({ number, title, url }))
-      .sort((a, b) => b.number - a.number)
-  } catch {
-    return undefined
-  }
+  return parsed.value
+    .filter(
+      (r): r is ReviewPr & { isDraft?: boolean } =>
+        isRecord(r) && typeof r.number === 'number' && typeof r.title === 'string' && typeof r.url === 'string' && r.isDraft !== true,
+    )
+    .map(({ number, title, url }) => ({ number, title, url }))
+    .sort((a, b) => b.number - a.number)
 }
 
 /** What the pane draws: the last good list (undefined before the first read) and whether the latest read failed. */
@@ -51,8 +47,10 @@ async function readOnce($: EngineInterface) {
   try {
     const cwd = await $.session.cwd().catch(() => undefined)
     const prs = await readReviewPrs(runner($), label, cwd)
+    const before = JSON.stringify([view.prs, view.failed])
     if (prs) view.prs = prs
     view.failed = prs === undefined
+    if (JSON.stringify([view.prs, view.failed]) === before) return
   } catch {
     view.failed = true
   }
@@ -72,7 +70,7 @@ export function startReview($: EngineInterface, newLabel: string) {
   gate.last = undefined
   tick?.cancel()
   try {
-    tick = $.clock.every(REFRESH_MS, () => void refresh($))
+    tick = $.clock.every(PR_REFRESH_MS, () => void refresh($))
   } catch {
     tick = undefined
   }

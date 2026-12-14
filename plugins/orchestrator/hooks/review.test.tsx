@@ -43,7 +43,7 @@ const options = { reviewPane: true }
 test('lists the PRs newest first, as links, and skips drafts', { options }, async ($, on) => {
   const state: State = { calls: [], answer: () => done(0, JSON.stringify([pr(3, 'Old one'), pr(9, 'New one'), pr(5, 'A draft', true)])) }
   await start($, on, state)
-  expect(state.calls).toContain('gh pr list --label ready for review --state open --json number,title,url,isDraft')
+  expect(state.calls).toContain('gh pr list --label ready for review --state open --limit 100 --json number,title,url,isDraft')
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(await body(ui, /#9/)).toContain('https://github.com/o/r/pull/9')
   expect(words(await body(ui, /#9/))).toBe('#9 New one')
@@ -57,7 +57,7 @@ test('lists the PRs newest first, as links, and skips drafts', { options }, asyn
 test('the label is configurable', { options: { reviewPane: true, reviewLabel: 'needs me' } }, async ($, on) => {
   const state: State = { calls: [], answer: () => done(0, '[]') }
   await start($, on, state)
-  expect(state.calls).toContain('gh pr list --label needs me --state open --json number,title,url,isDraft')
+  expect(state.calls).toContain('gh pr list --label needs me --state open --limit 100 --json number,title,url,isDraft')
 })
 
 test('a long title is cut to the pane width', { options }, async ($, on) => {

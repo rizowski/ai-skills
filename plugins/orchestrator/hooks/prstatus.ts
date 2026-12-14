@@ -1,6 +1,6 @@
 import type { EngineInterface } from 'claude-code'
 
-import { allowsCommand, REFRESH_MS, runner, runSerial } from './refresh'
+import { allowsCommand, PR_REFRESH_MS, runner, runSerial } from './refresh'
 import type { CommandGate, Run, Serial } from './refresh'
 
 export { GIT_OR_GH } from './refresh'
@@ -73,7 +73,7 @@ export function startPrStatus($: EngineInterface) {
   gate.last = undefined
   tick?.cancel()
   try {
-    tick = $.clock.every(REFRESH_MS, () => void refresh($))
+    tick = $.clock.every(PR_REFRESH_MS, () => void refresh($))
   } catch {
     tick = undefined
   }

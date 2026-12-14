@@ -1,14 +1,16 @@
 import type { EngineInterface } from 'claude-code'
 
-export const REFRESH_MS = 60 * 1000
+import { GH_TIMEOUT_MS } from './util'
+
+export const PR_REFRESH_MS = 60 * 1000
 /** A git or gh command: its end may have changed the branch, the PR or its checks. */
 export const GIT_OR_GH = /(?:^|[\s;&|(])(?:git|gh)\s/
 
 export type Run = (argv: string[], cwd?: string) => ReturnType<EngineInterface['process']['run']>
 
-/** Runs a command with the 20 second limit every gh and git read of the mod uses. */
+/** Runs a command with the shared time limit every gh and git read of the mod uses. */
 export function runner($: EngineInterface): Run {
-  return (argv, dir) => $.process.run(argv, { timeoutMs: 20000, ...(dir ? { cwd: dir } : {}) })
+  return (argv, dir) => $.process.run(argv, { timeoutMs: GH_TIMEOUT_MS, ...(dir ? { cwd: dir } : {}) })
 }
 
 /** The state of one serial reader. */
@@ -44,7 +46,7 @@ export type CommandGate = { last: number | undefined }
 export async function allowsCommand($: EngineInterface, gate: CommandGate, command: unknown, agentId?: unknown): Promise<boolean> {
   if (typeof agentId === 'string' || typeof command !== 'string' || !GIT_OR_GH.test(command)) return false
   const now = await $.clock.now()
-  if (gate.last !== undefined && now - gate.last < REFRESH_MS) return false
+  if (gate.last !== undefined && now - gate.last < PR_REFRESH_MS) return false
   gate.last = now
 
   return true

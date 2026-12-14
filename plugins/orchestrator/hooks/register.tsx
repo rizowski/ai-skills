@@ -12,8 +12,9 @@ import { loadMarkdown } from './markdown'
 import type { TrackedQuestion } from '../types'
 import { firstLine, MAX_QUESTIONS, notePrompt, takePending, toEntry } from './questions'
 import { refreshAfterCommand, startPrStatus } from './prstatus'
-import { EMPTY_TEXT, ERROR_TEXT, lineText, readLabel, refresh as refreshReview, refreshReviewAfterCommand, REVIEW_COMMAND, REVIEW_PANE, REVIEW_TITLE, startReview, view as reviewView } from './review'
-import { clockTime, loadMcp, truncate } from './tasks'
+import { EMPTY_TEXT, ERROR_TEXT, lineText, readLabel, refresh as refreshReview, refreshReviewAfterCommand, REVIEW_PANE, REVIEW_TITLE, startReview, view as reviewView } from './review'
+import { clockTime, loadMcp } from './tasks'
+import { GH_TIMEOUT_MS, truncate } from './util'
 import {
   buildRows,
   countToolCall,
@@ -31,8 +32,6 @@ const PANE = 'orchestrator-tasks'
 const COMMAND = 'orchestrator-tasks'
 const TITLE = 'Orchestrator tasks'
 const REFRESH_MS = 2 * 60 * 1000
-/** The longest one `gh` or shell call may run. A timeout is a failed read (it backs off); only the engine's own abort is not. */
-const GH_TIMEOUT_MS = 20000
 /** The most a draw waits for a refresh. The engine skips a `ui.render` hook held past 30 s, and a refresh runs several `gh` steps in turn. */
 const DRAW_BUDGET_MS = 20000
 /** What the pane says when its own drawing failed. */
@@ -341,7 +340,7 @@ export const register: Register = (on, options) => {
     if (isPrStatus) startPrStatus($)
     if (isReviewPane) {
       try {
-        await $.command.register({ name: REVIEW_COMMAND, description: 'Show the pull requests that are ready for your review in a pane' })
+        await $.command.register({ name: REVIEW_PANE, description: 'Show the pull requests that are ready for your review in a pane' })
         startReview($, reviewLabel)
         void $.ui.open({ id: REVIEW_PANE, title: REVIEW_TITLE }).catch(() => undefined)
       } catch {
@@ -418,7 +417,7 @@ export const register: Register = (on, options) => {
     )
   })
 
-  on('command.run', { command: REVIEW_COMMAND }, async $ => {
+  on('command.run', { command: REVIEW_PANE }, async $ => {
     await $.ui.open({ id: REVIEW_PANE, title: REVIEW_TITLE })
     void refreshReview($)
 
@@ -435,7 +434,7 @@ export const register: Register = (on, options) => {
         {failed && <Text color="warning">{ERROR_TEXT}</Text>}
         {prs?.length === 0 && !failed && <Text dimColor>{EMPTY_TEXT}</Text>}
         {prs?.map(pr => (
-          <Text>
+          <Text key={pr.number}>
             <Link href={pr.url}>{lineText(pr, width)}</Link>
           </Text>
         ))}
