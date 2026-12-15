@@ -25,6 +25,20 @@ push guard can allow only `git push origin <branch>`.
 
 Check: `gh pr diff <n> --name-only` lists no image or video file.
 
+## Model attribution
+
+Every PR that an agent opens or adds commits to names the model, in two places. This is not
+a Co-Authored-By line; commits stay free of attribution trailers. Reviews are not listed.
+
+- A body line `Models: <model id> (<role>)`, for example
+  `Models: claude-sonnet-5-5 (worker), claude-opus-5-5 (fix)`. Each agent that pushes
+  commits appends itself if missing:
+  `body=$(gh pr view <n> --json body -q .body)`, then add the line, or append
+  `, <model id> (<role>)` to the existing one, and run `gh pr edit <n> --body "$body"`.
+- A label `model: <short name>`, for example `model: sonnet`, `model: opus`, `model: qwen`:
+  `gh label create "model: <short name>" --force`, then
+  `gh pr edit <n> --add-label "model: <short name>"`.
+
 ## Step labels
 
 An open PR that the orchestrator or a worker still works on carries exactly one `step:`
