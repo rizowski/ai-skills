@@ -100,13 +100,15 @@ answer, use one PR per feature. Read `references/pr-strategy.md` when you brief 
 - **Always set `model`** on every Agent call, `general-purpose` included, so the agent never
   silently inherits your model. The brief names the model with a one-line reason. Never use
   `subagent_type: "fork"`: a fork always runs on your model.
-- **Slice large tasks.** A worker's context grows with every tool call, and every call
-  re-reads it, so one long run costs far more than several short ones. A brief that needs
-  more than about 60 tool calls is two briefs: split before launch. A worker that hits
-  its turn limit means the brief was too big. Prefer a fresh worker over resuming one with
-  a large context. Each step ends in a commit, and the next
-  worker starts fresh from the branch and the task comment. With one PR per feature, the
-  slices are commits on the same feature branch.
+- **Budget every worker.** A worker's context grows with every tool call, and every call
+  re-reads it, so one long run costs far more than several short ones. Every brief states a
+  budget: 45 minutes of wall-clock time and 60 tool calls, unless the task needs a different
+  number. A brief that needs more than the budget is two briefs: split before launch. A
+  worker that reaches either limit, or runs out of turns, stops new work, commits what it has
+  (a `WIP:` commit if not done), pushes, writes a handoff note on the task or PR (done, left,
+  next step, branch and head) and ends. Never resume it: start a fresh worker from the branch
+  and that note. Each step ends in a commit. With one PR per feature, the slices are commits
+  on the same feature branch.
 - **Resume a worker only while its cache is warm** (about 5 minutes) or when you truly
   need its context. Otherwise start a fresh worker that points at the PR or files.
 - **Give each worker its own worktree** (`isolation: "worktree"`). After each worker
@@ -119,7 +121,7 @@ answer, use one PR per feature. Read `references/pr-strategy.md` when you brief 
   `references/sweep-and-watch.md`.
 - **Worker pane and PR status line.** Two optional mod parts, both off by default. `references/panes.md`
   says what they show and how to turn each on and off.
-- **Hooks.** Three opt-in guard hooks (agent start rules, a stop check, a report check) run only
+- **Hooks.** Four opt-in guard hooks (agent start rules, a stop check, a report check, a worker limit) run only
   in a session that `sweep.sh --orchestrator` marked. See `references/hooks.md` for the rules and how to turn each off.
 - **Keep 2 to 3 PRs or features in flight** and queue the rest. Every background notice
   is a full main-thread turn that re-reads the whole context, so fewer streams mean fewer
@@ -180,6 +182,9 @@ Each brief is the only context the worker gets. Include:
   whole-repo check; CI runs the full check), the branch pushed and a PR open (with one PR per feature: the
   branch pushed and no PR opened until I say so, after the review), a comment on the task, and my
   steps with exact commands that start with `cd <absolute path>`;
+- the budget: "You have 45 minutes and 60 tool calls (or the numbers I set). At either limit,
+  stop new work, commit (a `WIP:` commit if not done), push, write a handoff note on the task
+  or PR (done, left, next step, branch and head) and end. A hook tells you at the limit.";
 - a word cap for the report (for example 250 words).
 
 Workers push their own feature branch and, under one PR per task, open a PR without

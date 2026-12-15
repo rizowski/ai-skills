@@ -1,6 +1,6 @@
 # Orchestrator hooks
 
-Three command hooks guard an orchestrator session. They live in the plugin's `hooks/` folder and are wired in `hooks/hooks.json`. They are Python 3 scripts that read the hook JSON from stdin. Any error or timeout makes a hook exit 0 and print nothing, so a hook bug never blocks work.
+Four command hooks guard an orchestrator session. They live in the plugin's `hooks/` folder and are wired in `hooks/hooks.json`. They are Python 3 scripts that read the hook JSON from stdin. Any error or timeout makes a hook exit 0 and print nothing, so a hook bug never blocks work.
 
 ## Scope: the session marker
 
@@ -17,12 +17,15 @@ Set `ORCHESTRATOR_STATE_DIR` to use another state folder. One module, `scripts/o
   "agent_guard": true,
   "stop_watch": true,
   "report_check": true,
+  "worker_limits": true,
+  "worker_max_calls": 60,
+  "worker_max_minutes": 45,
   "writing_agents": ["orchestrator:worker", "general-purpose"],
   "sweep_ignored_ok": ["node_modules", ".pnpm-store", "dist", "build", "out", "coverage", ".turbo", ".moon/cache", ".next", ".astro", "__pycache__", ".pytest_cache", "*.log", ".DS_Store"]
 }
 ```
 
-Set a hook key to `false` to turn that hook off. Delete a session marker to turn all three off for one session.
+Set a hook key to `false` to turn that hook off. Delete a session marker to turn all of them off for one session.
 
 ## 1. Agent guard (PreToolUse on Agent), key `agent_guard`
 
@@ -53,6 +56,12 @@ Both checks run only for a writing agent that changed code; any other subagent i
 Fields used: `agent_type`, `agent_transcript_path` (the last assistant message, and the message of a `SubagentHandback` call, which carries the report, plus the tool calls as evidence), else `last_assistant_message`, else the hook exits 0; also `stop_hook_active` and `cwd`. The hook never reads `transcript_path`, which is the parent transcript. The `session_id` of a SubagentStop input is the parent session id, so the marker check works; when it does not match, the hook also tries the file name of `transcript_path` (the name only).
 
 There is no PostToolUse copy: SubagentStop covers foreground agents too.
+
+## 4. Worker limits (PostToolUse), key `worker_limits`
+
+Every tool call of a writing subagent (an `agent_id` in the input and an `agent_type` in `writing_agents`) counts for that agent. The first call starts its clock. When the agent has made `worker_max_calls` calls (default 60) or has run `worker_max_minutes` minutes (default 45), the hook adds a message to the tool result: stop new work, commit (a `WIP:` commit if not done), push, write a handoff note (done, left, next step, branch and head) and end. It repeats the message every 5 calls after that, never on each call. The orchestrator then starts a fresh worker from the branch and the note; it never resumes the old one. The hook only tells the agent; it blocks nothing.
+
+The environment variables `ORCHESTRATOR_WORKER_MAX_CALLS` and `ORCHESTRATOR_WORKER_MAX_MINUTES` win over the config keys, which win over the defaults. A value that is not a positive number is ignored. The main thread, read-only agents and an agent without a type are never counted. State is `worker_limits.json` in the state folder; an agent idle for a day is dropped.
 
 ## Hook file format
 

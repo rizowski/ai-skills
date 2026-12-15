@@ -70,12 +70,7 @@ def should_run(state, sid, now):
 
 
 def load_state(path):
-    try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    return guard_lib.read_json(path)
 
 
 def prune_state(state, now):

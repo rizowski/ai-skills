@@ -86,6 +86,16 @@ def gate(name, stdin=None, require_marker=True):
     return data
 
 
+def read_json(path):
+    """A JSON object from path. A missing or broken file gives {}."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
 def run_safely(main):
     """Run main(); any error exits 0 so a hook bug never blocks the session."""
     try:
