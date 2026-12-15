@@ -13,6 +13,7 @@ scripts/orch_state.py, the one module that knows the folder):
   stop_watch.json         per session: time and hash of the last Stop notice
 """
 
+import contextlib
 import json
 import os
 import re
@@ -86,14 +87,63 @@ def gate(name, stdin=None, require_marker=True):
     return data
 
 
+def warn(message):
+    """One line on stderr. Claude Code shows it only in debug mode; it never blocks."""
+    sys.stderr.write("orchestrator hook: %s\n" % message)
+
+
 def read_json(path):
-    """A JSON object from path. A missing or broken file gives {}."""
+    """A JSON object from path. A missing file gives {}; a broken one gives {} and a line on stderr."""
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return {}
+    except (OSError, ValueError) as e:
+        warn("%s is unreadable (%s), starting it fresh" % (os.path.basename(path), type(e).__name__))
+        return {}
+    if not isinstance(data, dict):
+        warn("%s is not a JSON object, starting it fresh" % os.path.basename(path))
+        return {}
+    return data
+
+
+def is_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def prune_state(state, now, max_age, key):
+    """Keep the dict entries whose timestamp entry[key] is at most max_age seconds old."""
+    return {k: v for k, v in state.items()
+            if isinstance(v, dict) and is_number(v.get(key)) and now - v[key] <= max_age}
+
+
+@contextlib.contextmanager
+def file_lock(path, timeout):
+    """Hold an exclusive flock on the file at path (created if missing).
+
+    Yields True with the lock held, or False when the lock is not free within timeout seconds."""
+    import fcntl  # POSIX only; imported here so the other helpers still load elsewhere
+
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    yield False
+                    return
+                time.sleep(0.01)
+        try:
+            yield True
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
 
 
 def run_safely(main):

@@ -15,6 +15,11 @@ Config key to switch it off: "worker_limits": false.
 Only an agent whose `agent_type` is in `writing_agents` is counted. The main thread (no
 `agent_id`) and read-only agents never are. Input fields used: session_id, agent_id,
 agent_type, tool_name. State: worker_limits.json in the state folder, agents idle for a day dropped.
+
+Each call reads, changes and writes the state under an exclusive lock (worker_limits.json.lock),
+so parallel calls never lose a count. When the lock is not free within LOCK_TIMEOUT seconds, the
+call is not counted rather than holding up the agent. A broken file starts fresh and a broken
+entry resets only that agent; both write one line to stderr and never raise.
 """
 
 import os
@@ -28,6 +33,8 @@ DEFAULT_CALLS = 60
 DEFAULT_MINUTES = 45
 REPEAT_EVERY = 5
 STATE_TTL = 24 * 3600
+LOCK_TIMEOUT = 1.0
+FIELDS = ("start", "calls", "notified", "seen")
 
 
 def positive(value):
@@ -70,6 +77,27 @@ def update(state, agent_id, now, max_calls, max_minutes):
     return wrap_up_message(entry["calls"], minutes, max_calls, max_minutes)
 
 
+def clean(state, now):
+    """Drop entries of the wrong shape (one stderr line) and agents idle for STATE_TTL."""
+    bad = [k for k, v in state.items() if not (isinstance(v, dict) and all(guard_lib.is_number(v.get(f)) for f in FIELDS))]
+    if bad:
+        guard_lib.warn("worker_limits.json: reset %d bad entries: %s" % (len(bad), ", ".join(sorted(bad))[:200]))
+    good = {k: v for k, v in state.items() if k not in bad}
+    return guard_lib.prune_state(good, now, STATE_TTL, "seen")
+
+
+def count_call(path, agent_id, max_calls, max_minutes, timeout=LOCK_TIMEOUT):
+    """Count one call of agent_id in the state file at path. Returns the message to send, or None."""
+    with guard_lib.file_lock(path + ".lock", timeout) as locked:
+        if not locked:
+            return None
+        now = time.time()
+        state = clean(guard_lib.read_json(path), now)
+        message = update(state, agent_id, now, max_calls, max_minutes)
+        guard_lib.write_json_atomic(path, state)
+    return message
+
+
 def main():
     data = guard_lib.gate("worker_limits")
     agent_id = guard_lib.safe_id(data.get("agent_id")) if data else ""
@@ -81,11 +109,7 @@ def main():
         return
     max_calls, max_minutes = limits(cfg)
     path = os.path.join(guard_lib.state_dir(), "worker_limits.json")
-    state = guard_lib.read_json(path)
-    now = time.time()
-    state = {k: v for k, v in state.items() if isinstance(v, dict) and now - v.get("seen", now) < STATE_TTL}
-    message = update(state, agent_id, now, max_calls, max_minutes)
-    guard_lib.write_json_atomic(path, state)
+    message = count_call(path, agent_id, max_calls, max_minutes)
     if message:
         guard_lib.emit({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": message}})
 

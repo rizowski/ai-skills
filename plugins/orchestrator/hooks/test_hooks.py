@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -637,6 +638,75 @@ class WorkerLimits(Base):
         with open(self.state_file(), "w") as f:
             f.write("not json")
         self.assertIsNone(self.call())
+
+    def run_hook_err(self, payload):
+        out = subprocess.run([sys.executable, os.path.join(HERE, "worker_limits.py")], input=json.dumps(payload),
+                             capture_output=True, text=True, env=self.env, timeout=30)
+        self.assertEqual(out.returncode, 0)
+        return out.stderr
+
+    def load(self):
+        with open(self.state_file()) as f:
+            return json.load(f)
+
+    def test_corrupt_file_starts_fresh_with_one_warning(self):
+        self.mark()
+        with open(self.state_file(), "w") as f:
+            f.write("{broken")
+        payload = {"session_id": "s1", "tool_name": "Bash", "agent_id": "a1", "agent_type": "orchestrator:worker"}
+        self.assertIn("unreadable", self.run_hook_err(payload))
+        self.assertEqual(self.load()["a1"]["calls"], 1)
+        self.assertEqual(self.run_hook_err(payload), "")  # the file is whole again: no second warning
+        self.assertEqual(self.load()["a1"]["calls"], 2)
+
+    def test_wrong_shape_entry_resets_only_that_entry(self):
+        self.mark()
+        now = time.time()
+        good = {"start": now, "calls": 7, "notified": 0, "seen": now}
+        with open(self.state_file(), "w") as f:
+            json.dump({"a1": {"start": now, "calls": "7", "notified": 0, "seen": now}, "a2": good,
+                       "a3": {"start": now, "calls": 1, "notified": 0, "seen": "x"}}, f)
+        payload = {"session_id": "s1", "tool_name": "Bash", "agent_id": "a1", "agent_type": "orchestrator:worker"}
+        err = self.run_hook_err(payload)
+        self.assertIn("reset 2 bad entries: a1, a3", err)
+        state = self.load()
+        self.assertEqual(state["a1"]["calls"], 1)
+        self.assertEqual(state["a2"], good)
+        self.assertNotIn("a3", state)
+
+    def test_two_writers_lose_no_counts(self):
+        path = self.state_file()
+        n = 40
+
+        def writer():
+            for _ in range(n):
+                worker_limits.count_call(path, "a1", 10 ** 6, 10 ** 6, timeout=30)
+
+        threads = [threading.Thread(target=writer) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(self.load()["a1"]["calls"], 2 * n)
+
+    def test_two_processes_lose_no_counts(self):
+        n = 25
+        code = ("import sys; sys.path.insert(0, %r); import worker_limits\n"
+                "for _ in range(%d): worker_limits.count_call(%r, 'a1', 10 ** 6, 10 ** 6, timeout=30)"
+                % (HERE, n, self.state_file()))
+        procs = [subprocess.Popen([sys.executable, "-c", code], env=self.env) for _ in range(2)]
+        for p in procs:
+            self.assertEqual(p.wait(timeout=60), 0)
+        self.assertEqual(self.load()["a1"]["calls"], 2 * n)
+
+    def test_lock_timeout_skips_the_call(self):
+        path = self.state_file()
+        with guard_lib.file_lock(path + ".lock", 1) as held:
+            self.assertTrue(held)
+            self.assertIsNone(worker_limits.count_call(path, "a1", 1, 1, timeout=0.05))
+        self.assertFalse(os.path.exists(path))
+        self.assertIsNone(worker_limits.count_call(path, "a1", 2, 100))
+        self.assertEqual(self.load()["a1"]["calls"], 1)
 
 
 if __name__ == "__main__":

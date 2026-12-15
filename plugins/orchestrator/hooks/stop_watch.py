@@ -73,12 +73,6 @@ def load_state(path):
     return guard_lib.read_json(path)
 
 
-def prune_state(state, now):
-    """Drop sessions whose last notice is older than seven days."""
-    return {k: v for k, v in state.items()
-            if isinstance(v, dict) and now - v.get("ts", 0) <= STATE_MAX_AGE}
-
-
 def main():
     data = guard_lib.gate("stop_watch")
     if not data or data.get("stop_hook_active"):
@@ -106,7 +100,7 @@ def main():
         state[sid] = {"ts": now, "hash": entry.get("hash", ""), "partial": digest if lines else ""}
     else:
         state[sid] = {"ts": now, "hash": digest if lines else ""}
-    guard_lib.write_json_atomic(path, prune_state(state, now))
+    guard_lib.write_json_atomic(path, guard_lib.prune_state(state, now, STATE_MAX_AGE, "ts"))
     if block:
         guard_lib.emit({"decision": "block", "reason": "Needs action before you stop:\n" + "\n".join(lines)})
 
