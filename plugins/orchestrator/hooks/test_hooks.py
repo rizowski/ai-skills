@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -16,6 +17,7 @@ import agent_guard  # noqa: E402
 import guard_lib  # noqa: E402
 import report_check  # noqa: E402
 import stop_watch  # noqa: E402
+import worker_limits  # noqa: E402
 
 SWEEP_SH = os.path.join(os.path.dirname(HERE), "scripts", "sweep.sh")
 
@@ -553,6 +555,158 @@ class ReportCheck(Base):
         text = "Updated the parser as asked, everything is in place and ready now."
         self.assertEqual(self.go(text, agent_type="orchestrator:worker", cwd=repo)["decision"], "block")
         self.assertIsNone(self.go(text, agent_type="orchestrator:worker", cwd=self.state))
+
+
+class WorkerLimits(Base):
+    def call(self, agent_id="a1", agent_type="orchestrator:worker", sid="s1", **extra):
+        payload = {"session_id": sid, "tool_name": "Bash", "agent_id": agent_id, "agent_type": agent_type}
+        payload.update(extra)
+        rc, out = self.run_hook("worker_limits.py", payload)
+        self.assertEqual(rc, 0)
+        return json.loads(out)["hookSpecificOutput"]["additionalContext"] if out else None
+
+    def state_file(self):
+        return os.path.join(self.state, "worker_limits.json")
+
+    def test_limits_defaults_env_and_config(self):
+        self.assertEqual(worker_limits.limits({}, {}), (60, 45))
+        self.assertEqual(worker_limits.limits({"worker_max_calls": 10, "worker_max_minutes": 5}, {}), (10, 5))
+        env = {"ORCHESTRATOR_WORKER_MAX_CALLS": "7", "ORCHESTRATOR_WORKER_MAX_MINUTES": "x"}
+        self.assertEqual(worker_limits.limits({"worker_max_calls": 10, "worker_max_minutes": 5}, env), (7, 5))
+        self.assertEqual(worker_limits.limits({"worker_max_calls": -3}, {}), (60, 45))
+
+    def test_silent_below_limit_then_warns_at_call_limit(self):
+        self.mark()
+        self.config(worker_max_calls=3)
+        self.assertIsNone(self.call())
+        self.assertIsNone(self.call())
+        msg = self.call()
+        self.assertIn("Worker limit reached (3 tool calls of 3", msg)
+        self.assertIn("WIP:", msg)
+        self.assertIn("handoff note", msg)
+
+    def test_repeats_every_five_calls_only(self):
+        self.mark()
+        self.config(worker_max_calls=1)
+        self.assertIsNotNone(self.call())
+        for _ in range(4):
+            self.assertIsNone(self.call())
+        self.assertIsNotNone(self.call())
+
+    def test_time_limit(self):
+        self.mark()
+        self.config(worker_max_minutes=10)
+        self.assertIsNone(self.call())
+        with open(self.state_file()) as f:
+            state = json.load(f)
+        state["a1"]["start"] -= 11 * 60
+        with open(self.state_file(), "w") as f:
+            json.dump(state, f)
+        self.assertIn("Worker limit reached", self.call())
+
+    def test_agents_count_separately(self):
+        self.mark()
+        self.config(worker_max_calls=2)
+        self.assertIsNone(self.call("a1"))
+        self.assertIsNone(self.call("a2"))
+        self.assertIsNotNone(self.call("a1"))
+
+    def test_env_overrides_config(self):
+        self.mark()
+        self.config(worker_max_calls=50)
+        self.env["ORCHESTRATOR_WORKER_MAX_CALLS"] = "1"
+        self.assertIsNotNone(self.call())
+
+    def test_skips_main_thread_read_only_unmarked_and_switched_off(self):
+        self.config(worker_max_calls=1)
+        self.assertIsNone(self.call())  # no marker
+        self.mark()
+        self.assertIsNone(self.call(agent_id=""))  # main thread
+        self.assertIsNone(self.call(agent_type="orchestrator:scout"))
+        self.assertIsNone(self.call(agent_type=None))
+        self.assertFalse(os.path.exists(self.state_file()))
+        self.config(worker_max_calls=1, worker_limits=False)
+        self.assertIsNone(self.call())
+
+    def test_old_agents_dropped_and_bad_state_tolerated(self):
+        self.mark()
+        with open(self.state_file(), "w") as f:
+            json.dump({"old": {"start": 1, "calls": 99, "notified": 0, "seen": 1}, "junk": 5}, f)
+        self.call()
+        with open(self.state_file()) as f:
+            self.assertEqual(list(json.load(f)), ["a1"])
+        with open(self.state_file(), "w") as f:
+            f.write("not json")
+        self.assertIsNone(self.call())
+
+    def run_hook_err(self, payload):
+        out = subprocess.run([sys.executable, os.path.join(HERE, "worker_limits.py")], input=json.dumps(payload),
+                             capture_output=True, text=True, env=self.env, timeout=30)
+        self.assertEqual(out.returncode, 0)
+        return out.stderr
+
+    def load(self):
+        with open(self.state_file()) as f:
+            return json.load(f)
+
+    def test_corrupt_file_starts_fresh_with_one_warning(self):
+        self.mark()
+        with open(self.state_file(), "w") as f:
+            f.write("{broken")
+        payload = {"session_id": "s1", "tool_name": "Bash", "agent_id": "a1", "agent_type": "orchestrator:worker"}
+        self.assertIn("unreadable", self.run_hook_err(payload))
+        self.assertEqual(self.load()["a1"]["calls"], 1)
+        self.assertEqual(self.run_hook_err(payload), "")  # the file is whole again: no second warning
+        self.assertEqual(self.load()["a1"]["calls"], 2)
+
+    def test_wrong_shape_entry_resets_only_that_entry(self):
+        self.mark()
+        now = time.time()
+        good = {"start": now, "calls": 7, "notified": 0, "seen": now}
+        with open(self.state_file(), "w") as f:
+            json.dump({"a1": {"start": now, "calls": "7", "notified": 0, "seen": now}, "a2": good,
+                       "a3": {"start": now, "calls": 1, "notified": 0, "seen": "x"}}, f)
+        payload = {"session_id": "s1", "tool_name": "Bash", "agent_id": "a1", "agent_type": "orchestrator:worker"}
+        err = self.run_hook_err(payload)
+        self.assertIn("reset 2 bad entries: a1, a3", err)
+        state = self.load()
+        self.assertEqual(state["a1"]["calls"], 1)
+        self.assertEqual(state["a2"], good)
+        self.assertNotIn("a3", state)
+
+    def test_two_writers_lose_no_counts(self):
+        path = self.state_file()
+        n = 40
+
+        def writer():
+            for _ in range(n):
+                worker_limits.count_call(path, "a1", 10 ** 6, 10 ** 6, timeout=30)
+
+        threads = [threading.Thread(target=writer) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(self.load()["a1"]["calls"], 2 * n)
+
+    def test_two_processes_lose_no_counts(self):
+        n = 25
+        code = ("import sys; sys.path.insert(0, %r); import worker_limits\n"
+                "for _ in range(%d): worker_limits.count_call(%r, 'a1', 10 ** 6, 10 ** 6, timeout=30)"
+                % (HERE, n, self.state_file()))
+        procs = [subprocess.Popen([sys.executable, "-c", code], env=self.env) for _ in range(2)]
+        for p in procs:
+            self.assertEqual(p.wait(timeout=60), 0)
+        self.assertEqual(self.load()["a1"]["calls"], 2 * n)
+
+    def test_lock_timeout_skips_the_call(self):
+        path = self.state_file()
+        with guard_lib.file_lock(path + ".lock", 1) as held:
+            self.assertTrue(held)
+            self.assertIsNone(worker_limits.count_call(path, "a1", 1, 1, timeout=0.05))
+        self.assertFalse(os.path.exists(path))
+        self.assertIsNone(worker_limits.count_call(path, "a1", 2, 100))
+        self.assertEqual(self.load()["a1"]["calls"], 1)
 
 
 if __name__ == "__main__":
