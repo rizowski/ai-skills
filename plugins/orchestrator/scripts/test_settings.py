@@ -1,0 +1,131 @@
+"""Tests for settings.py. Run with `python3 -m unittest` in this folder."""
+
+import contextlib
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import settings  # noqa: E402
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = os.path.join(self.tmp.name, "home")
+        self.project = os.path.join(self.tmp.name, "project")
+        os.makedirs(self.home)
+        os.makedirs(self.project)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write(self, level, content):
+        base = self.home if level == "user" else self.project
+        os.makedirs(os.path.join(base, ".claude"), exist_ok=True)
+        with open(os.path.join(base, ".claude", settings.FILE_NAME), "w") as f:
+            f.write(content if isinstance(content, str) else json.dumps(content))
+
+    def model(self, role):
+        return settings.load(self.project, self.home)["models"][role]
+
+
+class Merge(Base):
+    def test_no_files_gives_the_defaults(self):
+        for role, value in settings.DEFAULTS["models"].items():
+            self.assertEqual(self.model(role), (value, "default"))
+        self.assertEqual(settings.load(self.project, self.home)["handoff"]["skill"], (None, "default"))
+
+    def test_user_overrides_default(self):
+        self.write("user", {"models": {"worker": "athena"}})
+        self.assertEqual(self.model("worker"), ("athena", "user"))
+        self.assertEqual(self.model("review"), ("sonnet", "default"))
+
+    def test_project_overrides_user(self):
+        self.write("user", {"models": {"worker": "haiku", "fix": "opus"}})
+        self.write("project", {"models": {"worker": "opus"}})
+        self.assertEqual(self.model("worker"), ("opus", "project"))
+        self.assertEqual(self.model("fix"), ("opus", "user"))
+
+    def test_handoff_merges_per_key(self):
+        self.write("user", {"handoff": {"skill": "athena-handoff", "roles": ["worker"]}})
+        self.write("project", {"handoff": {"roles": ["worker", "lookup"]}})
+        h = settings.load(self.project, self.home)["handoff"]
+        self.assertEqual(h["skill"], ("athena-handoff", "user"))
+        self.assertEqual(h["roles"], (["worker", "lookup"], "project"))
+
+    def test_project_file_is_read_from_the_main_checkout(self):
+        subprocess.run(["git", "init", "-q", self.project], check=True)
+        sub = os.path.join(self.project, "sub")
+        os.makedirs(sub)
+        self.write("project", {"models": {"lookup": "sonnet"}})
+        self.assertEqual(settings.load(sub, self.home)["models"]["lookup"], ("sonnet", "project"))
+
+    def test_model_for(self):
+        self.assertEqual(settings.model_for("escalation", self.project, self.home), "opus")
+        with self.assertRaises(settings.SettingsError):
+            settings.model_for("nope", self.project, self.home)
+
+
+class BadInput(Base):
+    def fails(self, content, text):
+        self.write("user", content)
+        with self.assertRaises(settings.SettingsError) as cm:
+            settings.load(self.project, self.home)
+        self.assertIn(text, str(cm.exception))
+        self.assertIn(settings.FILE_NAME, str(cm.exception))
+
+    def test_invalid_json(self):
+        self.fails("{not json", "JSON")
+
+    def test_top_level_not_an_object(self):
+        self.fails("[]", "JSON object")
+
+    def test_unknown_top_level_key(self):
+        self.fails({"model": {}}, "unknown key")
+
+    def test_unknown_role(self):
+        self.fails({"models": {"builder": "sonnet"}}, "unknown role")
+
+    def test_value_not_a_string(self):
+        self.fails({"models": {"worker": 5}}, "non-empty string")
+        self.fails({"models": {"worker": ""}}, "non-empty string")
+
+    def test_bad_handoff(self):
+        self.fails({"handoff": {"roles": ["builder"]}}, "unknown role")
+        self.fails({"handoff": {"roles": "worker"}}, "list of role names")
+        self.fails({"handoff": {"skill": 3}}, "handoff.skill")
+        self.fails({"handoff": {"other": 1}}, "unknown key")
+
+    def test_project_file_errors_too(self):
+        self.write("project", "{")
+        with self.assertRaises(settings.SettingsError):
+            settings.load(self.project, self.home)
+
+
+class Cli(Base):
+    def run_cli(self):
+        env = dict(os.environ, HOME=self.home)
+        return subprocess.run([sys.executable, "-I", os.path.join(os.path.dirname(os.path.abspath(__file__)), "settings.py"),
+                               "--project", self.project], capture_output=True, text=True, env=env)
+
+    def test_prints_sources(self):
+        self.write("project", {"models": {"worker": "opus"}})
+        out = self.run_cli()
+        self.assertEqual(out.returncode, 0)
+        self.assertRegex(out.stdout, r"worker\s+opus\s+project")
+        self.assertRegex(out.stdout, r"lookup\s+haiku\s+default")
+
+    def test_bad_file_exits_2_with_a_message(self):
+        self.write("user", "{")
+        out = self.run_cli()
+        self.assertEqual(out.returncode, 2)
+        self.assertIn("orchestrator settings error", out.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
