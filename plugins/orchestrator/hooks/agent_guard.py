@@ -103,9 +103,10 @@ def models_hint(merged):
     return ", ".join("%s %s" % (role, merged["models"][role][0]) for role in settings.ROLES)
 
 
-def decide(data, cfg, models, hint="", broken=None):
+def decide(data, cfg, models, hint="", broken=None, handoff=None):
     """List of reasons to deny; empty means allow. `models` is the agent_models() dict.
     `hint` is models_hint(): it tells the orchestrator which model each role uses.
+    `handoff` is (name, skill, fallback model) when settings name a handoff worker.
     `broken` is the SettingsError text when the settings file is broken: only a start that
     needs the settings (no explicit model) is denied for it.
 
@@ -123,6 +124,9 @@ def decide(data, cfg, models, hint="", broken=None):
             reasons.append(f'"{kind}" pins no model, and the model settings are broken ({broken})')
         else:
             reasons.append(f'"{kind}" pins no model, so set `model` explicitly' + (f' (settings: {hint})' if hint else ''))
+    if handoff and ti.get("model") == handoff[0]:
+        reasons.append(f'"{handoff[0]}" is a handoff worker, not an Agent model: load the skill "{handoff[1]}" and '
+                       f'follow it, or start the agent on the fallback model "{handoff[2]}"')
     if kind in guard_lib.writing_agents(cfg) and ti.get("isolation") != "worktree":
         if not READ_ONLY.match(str(ti.get("prompt") or "")):
             reasons.append(f'"{kind}" can write code: set isolation "worktree" '
@@ -134,12 +138,16 @@ def main():
     data = guard_lib.gate("agent_guard")
     if not data:
         return
-    hint, broken = "", None
+    hint, broken, handoff = "", None, None
     try:
-        hint = models_hint(settings.load(data.get("cwd")))
+        merged = settings.load(data.get("cwd"))
+        hint = models_hint(merged)
+        name = merged["handoff"]["name"][0]
+        if name:
+            handoff = (name, merged["handoff"]["skill"][0], merged["models"]["fallback"][0])
     except settings.SettingsError as e:  # loud, but only for starts that need the settings
         broken = str(e)
-    reasons = decide(data, guard_lib.load_config(), agent_models(cwd=data.get("cwd")), hint, broken)
+    reasons = decide(data, guard_lib.load_config(), agent_models(cwd=data.get("cwd")), hint, broken, handoff)
     if reasons:
         guard_lib.emit({"hookSpecificOutput": {
             "hookEventName": "PreToolUse",

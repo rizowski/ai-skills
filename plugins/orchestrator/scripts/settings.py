@@ -13,6 +13,8 @@ The main checkout is the first `worktree` line of `git worktree list --porcelain
 project rule as the priorities file. A missing file means no override. A file that is not
 valid JSON, an unknown key or role, or a value of the wrong type raises SettingsError: there
 is no silent fallback. Hooks and scripts import `load` and `model_for` from this module.
+`model_for` gives a model that the Agent tool accepts: for a role whose model is the handoff
+name, it gives the `fallback` model.
 """
 
 import argparse
@@ -29,15 +31,22 @@ DEFAULTS = {
         "lookup": "haiku",
         "worker": "sonnet",
         "review": "sonnet",
+        "prReview": "opus",
         "fix": "sonnet",
         "escalation": "opus",
         "oneWayDoor": "opus",
+        "fallback": "sonnet",
     },
-    "handoff": {"skill": None, "roles": []},
+    "handoff": {"name": None, "skill": None, "roles": []},
 }
 ROLES = tuple(DEFAULTS["models"])
 MODEL_ALIASES = ("haiku", "sonnet", "opus", "fable")
 MODEL_PREFIX = "claude-"
+HANDOFF_MODEL_ROLES = ("lookup", "worker", "fix")  # the only roles that may use "handoff.name" as their model
+
+
+def is_claude_model(value):
+    return value in MODEL_ALIASES or value.startswith(MODEL_PREFIX)
 
 
 class SettingsError(ValueError):
@@ -99,13 +108,17 @@ def read_file(path):
         if not isinstance(value, str) or not value.strip():
             _fail(path, 'the model for role %r must be a non-empty string' % role)
         value = models[role] = value.strip()
-        if value not in MODEL_ALIASES and not value.startswith(MODEL_PREFIX):
-            _fail(path, "the model %r for role %r is not valid (allowed: %s, or a name that starts with %s)"
-                  % (value, role, ", ".join(MODEL_ALIASES), MODEL_PREFIX))
     handoff = _section(path, data, "handoff")
     for key in handoff:
         if key not in DEFAULTS["handoff"]:
-            _fail(path, 'unknown key %r in "handoff" (allowed: skill, roles)' % key)
+            _fail(path, 'unknown key %r in "handoff" (allowed: %s)' % (key, ", ".join(DEFAULTS["handoff"])))
+    name = handoff.get("name")
+    if name is not None:
+        if not isinstance(name, str) or not name.strip():
+            _fail(path, '"handoff.name" must be a non-empty string or null')
+        name = handoff["name"] = name.strip()
+        if is_claude_model(name):
+            _fail(path, '"handoff.name" %r is a Claude model name; use the name of the handoff worker' % name)
     skill = handoff.get("skill")
     if skill is not None and (not isinstance(skill, str) or not skill.strip()):
         _fail(path, '"handoff.skill" must be a non-empty string or null')
@@ -130,16 +143,45 @@ def load(project=None, home=None):
         for section in DEFAULTS:
             for key, value in (data.get(section) or {}).items():
                 merged[section][key] = (value, source)
-    if merged["handoff"]["roles"][0] and not merged["handoff"]["skill"][0]:
-        _fail(" or ".join(p for _, p in paths), '"handoff.roles" needs "handoff.skill": roles without a skill do nothing')
+    where = " or ".join(p for _, p in paths)
+    name, skill = merged["handoff"]["name"][0], merged["handoff"]["skill"][0]
+    if merged["handoff"]["roles"][0] and not skill:
+        _fail(where, '"handoff.roles" needs "handoff.skill": roles without a skill do nothing')
+    if name and not skill:
+        _fail(where, '"handoff.name" needs "handoff.skill": the name alone tells nobody how to hand off')
+    for role, (value, _) in merged["models"].items():
+        if is_claude_model(value):
+            continue
+        if role not in HANDOFF_MODEL_ROLES:
+            _fail(where, "the model %r for role %r must be a Claude model (only %s may use the \"handoff.name\")"
+                  % (value, role, ", ".join(HANDOFF_MODEL_ROLES)))
+        if value != name:
+            _fail(where, "the model %r for role %r is not valid (allowed: %s, a name that starts with %s, or the \"handoff.name\")"
+                  % (value, role, ", ".join(MODEL_ALIASES), MODEL_PREFIX))
     return merged
 
 
 def model_for(role, project=None, home=None):
-    """The model name that the settings give to a role."""
+    """The Claude model for a role: its own model, or the `fallback` model when its model is
+    the handoff name."""
     if role not in ROLES:
         raise SettingsError("unknown role %r (allowed: %s)" % (role, ", ".join(ROLES)))
-    return load(project, home)["models"][role][0]
+    return handoff_for(role, load(project, home))[1]
+
+
+def handoff_for(role, merged):
+    """(handoff skill or None, fallback model) for a role.
+
+    A role is handed off when "handoff.roles" lists it or its model is "handoff.name". When the
+    model is the handoff name, the fallback is the `fallback` model; otherwise it is the
+    role's own model. Not handed off: (None, the role's model)."""
+    model = merged["models"][role][0]
+    name = merged["handoff"]["name"][0]
+    if model == name:
+        return merged["handoff"]["skill"][0], merged["models"]["fallback"][0]
+    if role in merged["handoff"]["roles"][0]:
+        return merged["handoff"]["skill"][0], model
+    return None, model
 
 
 def render(merged):
@@ -147,11 +189,17 @@ def render(merged):
     for role in ROLES:
         value, source = merged["models"][role]
         lines.append("  %-12s %-14s %s" % (role, value, source))
+    name, name_src = merged["handoff"]["name"]
     skill, skill_src = merged["handoff"]["skill"]
     roles, roles_src = merged["handoff"]["roles"]
-    lines.append("HANDOFF (a skill tried first for these roles; the role's model is the fallback)")
+    lines.append("HANDOFF (a skill tried first for a handed-off role; then the fallback model)")
+    lines.append("  %-12s %-14s %s" % ("name", name or "none", name_src))
     lines.append("  %-12s %-14s %s" % ("skill", skill or "none", skill_src))
     lines.append("  %-12s %-14s %s" % ("roles", ",".join(roles) or "none", roles_src))
+    for role in ROLES:
+        hskill, fallback = handoff_for(role, merged)
+        if hskill:
+            lines.append("  %-12s -> %s, fallback %s" % (role, hskill, fallback))
     return "\n".join(lines)
 
 

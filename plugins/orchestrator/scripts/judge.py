@@ -237,7 +237,7 @@ def validate(raw):
 
 
 def judge_model():
-    """The model of the `lookup` role, from the orchestrator settings."""
+    """The model of the `lookup` role (its fallback when it is the handoff name), from the settings."""
     return settings.model_for("lookup")
 
 

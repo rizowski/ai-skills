@@ -82,9 +82,10 @@ at launch and use only those values.
 
 ```json
 {
-  "models": { "lookup": "haiku", "worker": "sonnet", "review": "sonnet", "fix": "sonnet",
-              "escalation": "opus", "oneWayDoor": "opus" },
-  "handoff": { "skill": null, "roles": [] }
+  "models": { "lookup": "haiku", "worker": "sonnet", "review": "sonnet", "prReview": "opus",
+              "fix": "sonnet", "escalation": "opus", "oneWayDoor": "opus",
+              "fallback": "sonnet" },
+  "handoff": { "name": null, "skill": null, "roles": [] }
 }
 ```
 
@@ -92,11 +93,18 @@ This shows the defaults. Files, lowest priority first: the defaults, `~/.claude/
 then `.claude/orchestrator-settings.json` in the project's main checkout (the same project rule
 as the priorities file). A key in a later file wins; a missing file changes nothing. A broken
 file stops the launch: tell me the message and do not guess. Roles: `lookup` (read-only lookups,
-scouts), `worker` (code workers, test writing, the duplication pass), `review` (the
-`/code-review` and `/simplify` runner), `fix` (a worker that clears review findings),
-`escalation` (after a failure signal), `oneWayDoor` (destructive or production work). A value
-is any model value that the Agent tool accepts. `handoff.skill` is a skill tried first for the
-roles in `handoff.roles` (for example `athena-handoff` for `worker` and `lookup`).
+scouts), `worker` (code workers, test writing), `review` (the
+per-round `/code-review` and `/simplify` runner), `prReview` (the one full-PR review before a PR
+goes to me: `/code-review high` on the whole PR diff, plus a look for copies and dead code), `fix` (a worker that clears review findings),
+`escalation` (after a failure signal), `oneWayDoor` (destructive or production work),
+`fallback` (a task that the handoff fails, refuses or cannot do: MCP, cloud, secrets, emulator). A value
+is a Claude model value. Only `lookup`, `worker` and `fix` may also use the `handoff.name`. `handoff.skill` is a skill tried first for the
+roles in `handoff.roles` (old form). The new form names the handoff worker and uses its name as a
+model: `"models": { "lookup": "athena", "worker": "athena", ... }` with
+`"handoff": { "name": "athena", "skill": "athena-handoff" }`. `handoff.name` is not a Claude
+alias, and it needs `handoff.skill`. `review`, `prReview`, `escalation`, `oneWayDoor` and `fallback` must be Claude models: they run in Claude
+sessions. `settings.py` prints each handed-off role with its fallback. Example: `lookup`, `worker` and `fix` are `athena`, `review` is `sonnet`, and
+`fallback` is `sonnet`, and `prReview`, `escalation` and `oneWayDoor` are `opus`. `fix` follows the `worker` rule.
 
 ## Models and cost
 
@@ -125,9 +133,12 @@ roles in `handoff.roles` (for example `athena-handoff` for `worker` and `lookup`
   deletes or rewrites, destructive migrations, production deploys) start on the `oneWayDoor`
   model. The escalated agent starts from the pushed branch plus a short failure summary, not the earlier
   transcript. Never go above your own model.
-- **Handoff.** When `handoff.roles` lists the role of a task, try `handoff.skill` first (load
-  the skill and follow it). If the handoff fails or is refused, start the agent on the model
-  of that role instead, and say so in one line.
+- **Handoff.** Some roles go to a handoff worker first. When a role is in `handoff.roles` or
+  its model is `handoff.name`, first try `handoff.skill` (load the skill and follow it). If the handoff fails,
+  is refused, or cannot do the task at all, start the agent on the fallback model that `settings.py`
+  prints for the role: the `fallback` model when the role's model is the handoff name, else
+  the role's own model. Say so in one line. The guard denies an Agent call whose `model` is
+  the handoff name.
 - **Always set `model`** on every Agent call, `general-purpose` included, so the agent never
   silently inherits your model. The brief names the model with a one-line reason. Never use
   `subagent_type: "fork"`: a fork always runs on your model.
@@ -298,8 +309,8 @@ Tasks live in a tracker, not in your head and not in the priorities file.
   one-way door says so. The fix brief names the model with a one-line reason. The fix
   worker clears the findings and runs `/simplify` on its own commits (the pass itself, if the
   skill forks and does not return, and says so).
-  Before a PR goes to me, run one duplication pass over the whole PR diff (not the full
-  review): a `review` runner that looks only for copies and dead code.
+  Before a PR goes to me, a `prReview` runner reviews the whole PR diff once: `/code-review high`
+  plus a look for copies and dead code.
   Later rounds run at `medium` effort, with no re-review after nit-only fixes, and at most
   2 rounds. After that, the PR goes to me with the remaining findings listed. Then a worker
   opens the draft PR, and the step label rules apply. A one-way-door part has its own

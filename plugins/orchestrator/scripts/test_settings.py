@@ -122,6 +122,81 @@ class BadInput(Base):
             settings.load(self.project, self.home)
 
 
+HANDOFF_FILE = {
+    "models": {"lookup": "athena", "worker": "athena", "review": "sonnet", "prReview": "opus", "fix": "athena",
+               "escalation": "opus", "oneWayDoor": "opus", "fallback": "sonnet"},
+    "handoff": {"name": "athena", "skill": "athena-handoff"},
+}
+
+
+class HandoffName(Base):
+    def test_valid_file_and_fallbacks(self):
+        self.write("user", HANDOFF_FILE)
+        merged = settings.load(self.project, self.home)
+        self.assertEqual(settings.handoff_for("worker", merged), ("athena-handoff", "sonnet"))
+        self.assertEqual(settings.handoff_for("lookup", merged), ("athena-handoff", "sonnet"))
+        self.assertEqual(settings.handoff_for("fix", merged), ("athena-handoff", "sonnet"))
+        self.assertEqual(settings.handoff_for("review", merged), (None, "sonnet"))
+        self.assertEqual(settings.model_for("worker", self.project, self.home), "sonnet")
+
+    def test_unused_name_still_needs_skill(self):
+        self.write("user", {"handoff": {"name": "athena"}})
+        with self.assertRaises(settings.SettingsError) as cm:
+            settings.load(self.project, self.home)
+        self.assertIn("handoff.skill", str(cm.exception))
+
+    def test_roles_list_falls_back_to_its_own_model(self):
+        self.write("user", {"handoff": {"skill": "athena-handoff", "roles": ["worker"]}})
+        merged = settings.load(self.project, self.home)
+        self.assertEqual(settings.handoff_for("worker", merged), ("athena-handoff", "sonnet"))
+        self.assertEqual(settings.handoff_for("fix", merged), (None, "sonnet"))
+
+    def test_name_without_skill_fails(self):
+        data = json.loads(json.dumps(HANDOFF_FILE))
+        del data["handoff"]["skill"]
+        self.write("user", data)
+        with self.assertRaises(settings.SettingsError) as cm:
+            settings.load(self.project, self.home)
+        self.assertIn("handoff.skill", str(cm.exception))
+
+    def test_name_cannot_be_a_claude_model(self):
+        for bad in ("sonnet", "claude-x", ""):
+            self.write("user", {"handoff": {"name": bad, "skill": "s"}})
+            with self.assertRaises(settings.SettingsError):
+                settings.load(self.project, self.home)
+
+    def test_fallback_roles_must_be_claude(self):
+        for role in ("review", "escalation", "oneWayDoor", "prReview", "fallback"):
+            data = json.loads(json.dumps(HANDOFF_FILE))
+            data["models"][role] = "athena"
+            self.write("user", data)
+            with self.assertRaises(settings.SettingsError) as cm:
+                settings.load(self.project, self.home)
+            self.assertIn("Claude model", str(cm.exception))
+
+    def test_other_non_claude_value_still_fails(self):
+        data = json.loads(json.dumps(HANDOFF_FILE))
+        data["models"]["fix"] = "gpt"
+        self.write("user", data)
+        with self.assertRaises(settings.SettingsError) as cm:
+            settings.load(self.project, self.home)
+        self.assertIn("not valid", str(cm.exception))
+
+    def test_name_and_models_may_come_from_different_files(self):
+        self.write("user", {"handoff": {"name": "athena", "skill": "athena-handoff"}})
+        self.write("project", {"models": {"worker": "athena"}})
+        self.assertEqual(self.model("worker"), ("athena", "project"))
+
+    def test_cli_prints_handoff(self):
+        self.write("user", HANDOFF_FILE)
+        out = Cli("run_cli").run_cli.__func__(self)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertRegex(out.stdout, r"name\s+athena")
+        self.assertRegex(out.stdout, r"worker\s+-> athena-handoff, fallback sonnet")
+        self.assertRegex(out.stdout, r"fix\s+-> athena-handoff, fallback sonnet")
+        self.assertRegex(out.stdout, r"prReview\s+opus")
+
+
 class Cli(Base):
     def run_cli(self):
         env = dict(os.environ, HOME=self.home)
