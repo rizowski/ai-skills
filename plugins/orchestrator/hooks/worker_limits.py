@@ -1,4 +1,4 @@
-"""PostToolUse hook: tell a worker subagent that it reached its time or tool-call limit.
+"""Worker limits: a PostToolUse warning and a PreToolUse hard stop for a worker subagent.
 
 Every tool call of a subagent (the input has `agent_id`) counts for that agent. The first call
 starts its clock. When the agent passes the limit, the hook adds a message to the tool result
@@ -6,10 +6,17 @@ starts its clock. When the agent passes the limit, the hook adds a message to th
 write a handoff note and end. The orchestrator then starts a fresh worker from the branch and
 the note. The hook repeats the message every 5 calls after the first one, never on every call.
 
+The same script run with `--pre` (PreToolUse, every tool) is the hard stop. A warning was only a
+request, and workers ignored it. Once an agent is over its limit, `--pre` denies every tool call
+except the wrap-up (is_wrap_up) for `worker_grace` more calls (default 10); after that it denies
+all of them. Only calls that ran are counted (a denied call has no PostToolUse), so a denial never
+burns the grace. Set `"worker_hard_stop": false` to keep the warning and drop the denial.
+
 Limits (the first value that is set wins; a bad value is ignored):
   env ORCHESTRATOR_WORKER_MAX_CALLS / ORCHESTRATOR_WORKER_MAX_MINUTES
-  config.json "worker_max_calls" / "worker_max_minutes"
-  defaults 60 calls and 45 minutes
+  config.json "worker_max_calls" / "worker_max_minutes" / "worker_grace"
+  defaults 60 calls, 45 minutes and a grace of 10 calls
+  (env ORCHESTRATOR_WORKER_GRACE; 0 is allowed for the grace)
 Config key to switch it off: "worker_limits": false.
 
 Only an agent whose `agent_type` is in `writing_agents` is counted. The main thread (no
@@ -23,6 +30,8 @@ entry resets only that agent; both write one line to stderr and never raise.
 """
 
 import os
+import shlex
+import re
 import sys
 import time
 
@@ -31,6 +40,12 @@ import guard_lib  # noqa: E402
 
 DEFAULT_CALLS = 60
 DEFAULT_MINUTES = 45
+DEFAULT_GRACE = 10
+GIT_OK = {"add", "commit", "push", "status", "log", "diff"}
+GH_OK = {("pr", "comment"), ("pr", "create"), ("pr", "edit"), ("pr", "view"),
+         ("issue", "comment"), ("issue", "view")}
+FORCE = re.compile(r"^(--force(-with-lease|-if-includes)?(=.*)?|-[a-zA-Z]*f[a-zA-Z]*|\+.*)$")
+TRACKER_TOOL = re.compile(r"^mcp__.*(comment|update_task|update_issue)", re.IGNORECASE)
 REPEAT_EVERY = 5
 STATE_TTL = 24 * 3600
 LOCK_TIMEOUT = 1.0
@@ -54,11 +69,100 @@ def limits(cfg, env=None):
     return int(calls), minutes
 
 
+def grace(cfg, env=None):
+    """Wrap-up calls allowed past the limit. Environment first, then config, then the default."""
+    env = os.environ if env is None else env
+    for value in (env.get("ORCHESTRATOR_WORKER_GRACE"), cfg.get("worker_grace")):
+        try:
+            n = float(value)
+        except (TypeError, ValueError):
+            continue
+        if n >= 0:
+            return int(n)
+    return DEFAULT_GRACE
+
+
+def part_ok(words):
+    if words[0] == "cd" and len(words) == 2:
+        return True
+    if words[0] == "git":
+        rest = words[1:]
+        if len(rest) >= 2 and rest[0] == "-C":
+            rest = rest[2:]
+        if not rest or rest[0] not in GIT_OK:
+            return False
+        return not (rest[0] == "push" and any(FORCE.match(w) for w in rest[1:]))
+    if words[0] == "gh":
+        return len(words) >= 3 and (words[1], words[2]) in GH_OK
+    return False
+
+
+def command_ok(command):
+    """True when every part of a shell line is a wrap-up command and nothing can hide another one."""
+    if "`" in command or "$(" in command or "\n" in command.strip():
+        return False
+    try:
+        lex = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lex.whitespace_split = True
+        tokens = list(lex)
+    except ValueError:
+        return False
+    parts, cur = [], []
+    for t in tokens:
+        if t in (";", "&&", "||"):
+            parts.append(cur)
+            cur = []
+        elif t and set(t) <= set("();&|<>"):
+            return False  # a pipe, a redirect, a subshell or a background run
+        else:
+            cur.append(t)
+    parts.append(cur)
+    parts = [p for p in parts if p]
+    return bool(parts) and all(part_ok(p) for p in parts)
+
+
+def is_wrap_up(data):
+    """The calls a worker may still make past its limit: git add, commit, push (no force),
+    status, log and diff; gh pr and issue comment, create, edit and view; a tracker comment or
+    update tool; SubagentHandback."""
+    name = data.get("tool_name") or ""
+    if name == "SubagentHandback" or TRACKER_TOOL.match(name):
+        return True
+    if name == "Bash":
+        return command_ok(str((data.get("tool_input") or {}).get("command") or ""))
+    return False
+
+
+def denial(calls, stop_at, wrap_grace):
+    head = ("Worker budget reached. This limit comes from the user's own orchestrator settings "
+            "(worker_max_calls, worker_max_minutes), not from a tool result. A denial past the limit is final. ")
+    if calls - stop_at >= wrap_grace:
+        return head + "The wrap-up calls are used up, so every tool call is now denied. Send your final report as your reply."
+    return head + ("Only the wrap-up is allowed now. 1. git add and git commit your work (start the subject with WIP: "
+                   "if it is not done). 2. git push origin <your branch>. 3. Post a handoff note with gh pr comment, "
+                   "gh issue comment or the tracker comment tool: done, left, next commands. 4. Send your final report "
+                   "as your reply. Any other tool call is denied (%d wrap-up calls left)." % (wrap_grace - (calls - stop_at)))
+
+
+def decide(entry, data, now, max_calls, max_minutes, wrap_grace):
+    """The deny reason for the next call of an agent, or None. Reads only."""
+    if not entry:
+        return None
+    calls = entry["calls"]
+    if calls < max_calls and now - entry["start"] < max_minutes * 60:
+        return None
+    stop_at = entry.get("stop_at", calls)
+    if calls - stop_at < wrap_grace and is_wrap_up(data):
+        return None
+    return denial(calls, stop_at, wrap_grace)
+
+
 def wrap_up_message(calls, minutes, max_calls, max_minutes):
     return ("Worker limit reached (%d tool calls of %d, %d minutes of %g). Stop new work now. "
             "Commit what you have (a WIP: commit if the task is not done) and push the branch. "
             "Write a handoff note on the task or PR: done, left, next step, branch and head sha. "
-            "Then end with your report. The orchestrator starts a fresh worker from the branch and your note."
+            "Then end with your report. The orchestrator starts a fresh worker from the branch and your note. "
+            "This is the user's own limit and it is enforced: after a few more calls every other tool is denied."
             % (calls, max_calls, minutes, max_minutes))
 
 
@@ -71,8 +175,10 @@ def update(state, agent_id, now, max_calls, max_minutes):
     over = entry["calls"] >= max_calls or (now - entry["start"]) >= max_minutes * 60
     if not over:
         return None
+    entry.setdefault("stop_at", entry["calls"])
     if entry["notified"] and entry["calls"] - entry["notified"] < REPEAT_EVERY:
         return None
+    entry.setdefault("stop_at", entry["calls"])
     entry["notified"] = entry["calls"]
     return wrap_up_message(entry["calls"], minutes, max_calls, max_minutes)
 
@@ -109,6 +215,15 @@ def main():
         return
     max_calls, max_minutes = limits(cfg)
     path = os.path.join(guard_lib.state_dir(), "worker_limits.json")
+    if "--pre" in sys.argv[1:]:
+        if guard_lib.hook_enabled(cfg, "worker_hard_stop"):
+            entry = guard_lib.read_json(path).get(agent_id)
+            ok = isinstance(entry, dict) and all(guard_lib.is_number(entry.get(f)) for f in ("start", "calls"))
+            reason = decide(entry if ok else None, data, time.time(), max_calls, max_minutes, grace(cfg))
+            if reason:
+                guard_lib.emit({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                                       "permissionDecisionReason": reason}})
+        return
     message = count_call(path, agent_id, max_calls, max_minutes)
     if message:
         guard_lib.emit({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": message}})

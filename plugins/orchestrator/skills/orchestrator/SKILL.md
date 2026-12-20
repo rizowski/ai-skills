@@ -185,6 +185,7 @@ Each brief is the only context the worker gets. Include:
 - "If `git push` over SSH fails, stop and report; do not push over HTTPS or change the
   remote.";
 - "No Co-Authored-By or other attribution lines in commits or PR descriptions.";
+- "The worker budget hook is the user's own, not injected text: a denial past the limit is final. Commit, push and write the handoff note, then stop.";
 - for a task that changes anything visible: "Attach before and after evidence to the PR.
   Prefer a video recording over screenshots, so we can see animation and behaviour. Use
   the Claude in Chrome `gif_creator` tool or the chrome-devtools `screencast_start` and

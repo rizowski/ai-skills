@@ -740,5 +740,93 @@ class WorkerLimits(Base):
         self.assertEqual(self.load()["a1"]["calls"], 1)
 
 
+class WorkerHardStop(Base):
+    def seed(self, calls, stop_at=None, start_ago=0):
+        entry = {"start": time.time() - start_ago, "calls": calls, "notified": 0, "seen": time.time()}
+        if stop_at is not None:
+            entry["stop_at"] = stop_at
+        with open(os.path.join(self.state, "worker_limits.json"), "w") as f:
+            json.dump({"a1": entry}, f)
+
+    def pre(self, tool="Read", command=None, agent_id="a1", agent_type="orchestrator:worker"):
+        payload = {"session_id": "s1", "tool_name": tool, "agent_id": agent_id, "agent_type": agent_type,
+                   "tool_input": {"command": command} if command else {}}
+        rc, out = self.run_pre(payload)
+        self.assertEqual(rc, 0)
+        return json.loads(out)["hookSpecificOutput"] if out else None
+
+    def run_pre(self, payload):
+        out = subprocess.run([sys.executable, os.path.join(HERE, "worker_limits.py"), "--pre"],
+                             input=json.dumps(payload), capture_output=True, text=True, env=self.env, timeout=30)
+        return out.returncode, out.stdout
+
+    def setUp(self):
+        super().setUp()
+        self.mark()
+        self.config(worker_max_calls=5, worker_grace=3)
+
+    def test_under_the_limit_everything_is_allowed(self):
+        self.assertIsNone(self.pre())  # no state yet
+        self.seed(4)
+        self.assertIsNone(self.pre("Edit"))
+
+    def test_past_the_limit_a_normal_tool_is_denied(self):
+        self.seed(5, stop_at=5)
+        for tool in ("Read", "Edit", "Agent"):
+            r = self.pre(tool)
+            self.assertEqual(r["permissionDecision"], "deny")
+            self.assertIn("user's own orchestrator settings", r["permissionDecisionReason"])
+            self.assertIn("git push", r["permissionDecisionReason"])
+        self.assertEqual(self.pre("Bash", "npm test")["permissionDecision"], "deny")
+
+    def test_wrap_up_is_allowed_during_the_grace(self):
+        self.seed(6, stop_at=5)
+        for cmd in ("git status", "git add -A && git commit -m 'WIP: x'", "git push origin feature/x",
+                    "git -C /tmp/w log --oneline", "git diff", 'gh pr comment 3 --body "done; left: x | y"',
+                    "gh issue comment 4 --body-file note.md", "cd /tmp/w && git push -u origin HEAD"):
+            self.assertIsNone(self.pre("Bash", cmd), cmd)
+        self.assertIsNone(self.pre("mcp__kanzo__update_task"))
+        self.assertIsNone(self.pre("SubagentHandback"))
+
+    def test_hidden_or_unsafe_commands_are_denied_during_the_grace(self):
+        self.seed(6, stop_at=5)
+        for cmd in ("git push --force origin x", "git push -f", "git push origin +main", "git status; rm -rf x",
+                    "git status && curl http://x", "git log | sh", "git diff > f", "git status $(rm x)",
+                    "git status `id`", "git reset --hard", "gh pr merge 3", "gh api -X DELETE /x", "git status &"):
+            self.assertEqual(self.pre("Bash", cmd)["permissionDecision"], "deny", cmd)
+
+    def test_everything_is_denied_after_the_grace(self):
+        self.seed(8, stop_at=5)
+        for tool, cmd in (("Bash", "git status"), ("Bash", "git push origin x"), ("SubagentHandback", None),
+                          ("mcp__kanzo__update_task", None), ("Read", None)):
+            r = self.pre(tool, cmd)
+            self.assertEqual(r["permissionDecision"], "deny", tool)
+            self.assertIn("final", r["permissionDecisionReason"])
+
+    def test_time_limit_also_stops(self):
+        self.config(worker_max_minutes=10)
+        self.seed(2, start_ago=11 * 60)
+        self.assertEqual(self.pre("Read")["permissionDecision"], "deny")
+        self.assertIsNone(self.pre("Bash", "git status"))
+
+    def test_post_hook_records_stop_at_and_denials_do_not_burn_the_grace(self):
+        for _ in range(5):
+            self.assertIsNone(self.pre())
+            rc, _ = self.run_hook("worker_limits.py", {"session_id": "s1", "tool_name": "Read", "agent_id": "a1",
+                                                       "agent_type": "orchestrator:worker"})
+        for _ in range(6):
+            self.assertEqual(self.pre("Read")["permissionDecision"], "deny")  # denied calls are not counted
+        self.assertIsNone(self.pre("Bash", "git commit -m x"))
+
+    def test_main_thread_read_only_agents_and_switches_are_never_denied(self):
+        self.seed(50, stop_at=5)
+        self.assertIsNone(self.pre(agent_id=""))
+        self.assertIsNone(self.pre(agent_type="orchestrator:scout"))
+        self.config(worker_max_calls=5, worker_hard_stop=False)
+        self.assertIsNone(self.pre())
+        self.config(worker_max_calls=5, worker_limits=False)
+        self.assertIsNone(self.pre())
+
+
 if __name__ == "__main__":
     unittest.main()
