@@ -30,8 +30,8 @@ entry resets only that agent; both write one line to stderr and never raise.
 """
 
 import os
-import shlex
 import re
+import shlex
 import sys
 import time
 
