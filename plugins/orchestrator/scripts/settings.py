@@ -168,7 +168,10 @@ def handoff_for(role, merged):
 
     A role is handed off when "handoff.roles" lists it or its model is "handoff.name". When the
     model is the handoff name, the fallback is the `escalation` model; otherwise it is the
-    role's own model. Not handed off: (None, the role's model)."""
+    role's own model. Not handed off: (None, the role's model).
+
+    For `review` the second value is not a fallback: it is the model of the Claude runner that
+    always runs `/code-review` and `/simplify` after the handoff review."""
     model = merged["models"][role][0]
     name = merged["handoff"]["name"][0]
     if model == name and name:
@@ -192,7 +195,10 @@ def render(merged):
     lines.append("  %-12s %-14s %s" % ("roles", ",".join(roles) or "none", roles_src))
     handed = [(r,) + handoff_for(r, merged) for r in ROLES if handoff_for(r, merged)[0]]
     for role, hskill, fallback in handed:
-        lines.append("  %-12s -> %s, fallback %s" % (role, hskill, fallback))
+        if role == "review":  # not a fallback: the Claude review runner always runs after the handoff review
+            lines.append("  %-12s -> %s, then always the Claude review runner on %s" % (role, hskill, fallback))
+        else:
+            lines.append("  %-12s -> %s, fallback %s" % (role, hskill, fallback))
     return "\n".join(lines)
 
 

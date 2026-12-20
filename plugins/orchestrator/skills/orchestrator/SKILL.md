@@ -100,7 +100,10 @@ roles in `handoff.roles` (old form). The new form names the handoff worker and u
 model: `"models": { "lookup": "athena", "worker": "athena", ... }` with
 `"handoff": { "name": "athena", "skill": "athena-handoff" }`. `handoff.name` is not a Claude
 alias, and it needs `handoff.skill`. `escalation` and `oneWayDoor` must be Claude models, because
-they are the fallback. `settings.py` prints each handed-off role with its fallback.
+they are the fallback. `settings.py` prints each handed-off role with its fallback. Example: every
+role `athena` except `escalation` and `oneWayDoor` (`opus`). `fix` follows the `worker` rule. `review`
+set to the handoff name is two steps, not a fallback: the handoff reviews the PR first, then a
+Claude review runner on the `escalation` model always runs `/code-review` and `/simplify`.
 
 ## Models and cost
 
@@ -134,7 +137,8 @@ they are the fallback. `settings.py` prints each handed-off role with its fallba
   fails, is refused, or cannot do the task at all, start the agent on the fallback model that
   `settings.py` prints for the role (the `escalation` model when the role's model is the
   handoff name, else the role's own model), and say so in one line. Never pass the handoff
-  name as the `model` of an Agent call: the guard denies it.
+  name as the `model` of an Agent call: the guard denies it. For `review` the handoff is no
+  fallback case: see the review gate.
 - **Always set `model`** on every Agent call, `general-purpose` included, so the agent never
   silently inherits your model. The brief names the model with a one-line reason. Never use
   `subagent_type: "fork"`: a fork always runs on your model.
@@ -287,7 +291,9 @@ Tasks live in a tracker, not in your head and not in the priorities file.
   `gh` calls, and read the tasks you report on, so the report and the tracker agree. Show
   the `SPEND:` line in the report.
 - **Review gate.** Never run `/code-review` in your own session: its reviewer agents
-  inherit your Opus model. Start a `general-purpose` agent on the `review` model that runs
+  inherit your Opus model. When `review` is the handoff name, the handoff reviews the PR first
+  (load `handoff.skill`), then always start the runner below on the `escalation` model: the review
+  records need a Claude session. Otherwise start a `general-purpose` agent on the `review` model that runs
   `/code-review high <range>` and returns the findings. Use the `escalation` model for the runner only for a
   one-way door or after a failure signal. Never hand the review to a worker: its
   `/code-review` forks and returns too late, so never take its claim.
