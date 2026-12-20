@@ -137,6 +137,13 @@ class HandoffName(Base):
         self.assertEqual(settings.handoff_for("lookup", merged), ("athena-handoff", "sonnet"))
         self.assertEqual(settings.handoff_for("fix", merged), ("athena-handoff", "sonnet"))
         self.assertEqual(settings.handoff_for("review", merged), (None, "sonnet"))
+        self.assertEqual(settings.model_for("worker", self.project, self.home), "sonnet")
+
+    def test_unused_name_still_needs_skill(self):
+        self.write("user", {"handoff": {"name": "athena"}})
+        with self.assertRaises(settings.SettingsError) as cm:
+            settings.load(self.project, self.home)
+        self.assertIn("handoff.skill", str(cm.exception))
 
     def test_roles_list_falls_back_to_its_own_model(self):
         self.write("user", {"handoff": {"skill": "athena-handoff", "roles": ["worker"]}})
@@ -159,7 +166,7 @@ class HandoffName(Base):
                 settings.load(self.project, self.home)
 
     def test_fallback_roles_must_be_claude(self):
-        for role in ("escalation", "oneWayDoor", "prReview", "fallback"):
+        for role in ("review", "escalation", "oneWayDoor", "prReview", "fallback"):
             data = json.loads(json.dumps(HANDOFF_FILE))
             data["models"][role] = "athena"
             self.write("user", data)

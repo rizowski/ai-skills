@@ -93,16 +93,16 @@ This shows the defaults. Files, lowest priority first: the defaults, `~/.claude/
 then `.claude/orchestrator-settings.json` in the project's main checkout (the same project rule
 as the priorities file). A key in a later file wins; a missing file changes nothing. A broken
 file stops the launch: tell me the message and do not guess. Roles: `lookup` (read-only lookups,
-scouts), `worker` (code workers, test writing, the duplication pass), `review` (the
+scouts), `worker` (code workers, test writing), `review` (the
 per-round `/code-review` and `/simplify` runner), `prReview` (the one full-PR review before a PR
-goes to me: `/code-review high` on the whole PR diff, plus the duplication pass), `fix` (a worker that clears review findings),
+goes to me: `/code-review high` on the whole PR diff, plus a look for copies and dead code), `fix` (a worker that clears review findings),
 `escalation` (after a failure signal), `oneWayDoor` (destructive or production work),
 `fallback` (a task that the handoff fails, refuses or cannot do: MCP, cloud, secrets, emulator). A value
-is a Claude model value, or the `handoff.name`. `handoff.skill` is a skill tried first for the
+is a Claude model value. Only `lookup`, `worker` and `fix` may also use the `handoff.name`. `handoff.skill` is a skill tried first for the
 roles in `handoff.roles` (old form). The new form names the handoff worker and uses its name as a
 model: `"models": { "lookup": "athena", "worker": "athena", ... }` with
 `"handoff": { "name": "athena", "skill": "athena-handoff" }`. `handoff.name` is not a Claude
-alias, and it needs `handoff.skill`. `escalation`, `oneWayDoor`, `prReview` and `fallback` must be Claude models: they run in Claude
+alias, and it needs `handoff.skill`. `review`, `prReview`, `escalation`, `oneWayDoor` and `fallback` must be Claude models: they run in Claude
 sessions. `settings.py` prints each handed-off role with its fallback. Example: `lookup`, `worker` and `fix` are `athena`, `review` is `sonnet`, and
 `fallback` is `sonnet`, and `prReview`, `escalation` and `oneWayDoor` are `opus`. `fix` follows the `worker` rule.
 
@@ -133,9 +133,9 @@ sessions. `settings.py` prints each handed-off role with its fallback. Example: 
   deletes or rewrites, destructive migrations, production deploys) start on the `oneWayDoor`
   model. The escalated agent starts from the pushed branch plus a short failure summary, not the earlier
   transcript. Never go above your own model.
-- **Handoff.** Try `handoff.skill` first (load the skill and follow it) for a task whose role is
-  in `handoff.roles` or whose role model equals `handoff.name`. If the handoff fails, is refused,
-  or cannot do the task at all, start the agent on the fallback model that `settings.py`
+- **Handoff.** Some roles go to a handoff worker first. When a role is in `handoff.roles` or
+  its model is `handoff.name`, first try `handoff.skill` (load the skill and follow it). If the handoff fails,
+  is refused, or cannot do the task at all, start the agent on the fallback model that `settings.py`
   prints for the role: the `fallback` model when the role's model is the handoff name, else
   the role's own model. Say so in one line. The guard denies an Agent call whose `model` is
   the handoff name.

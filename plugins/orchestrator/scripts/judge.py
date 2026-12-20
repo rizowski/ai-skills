@@ -237,10 +237,8 @@ def validate(raw):
 
 
 def judge_model():
-    """The model of the `lookup` role, from the orchestrator settings."""
-    merged = settings.load()
-    model = merged["models"]["lookup"][0]
-    return settings.handoff_for("lookup", merged)[1] if model == merged["handoff"]["name"][0] else model
+    """The model of the `lookup` role (its fallback when it is the handoff name), from the settings."""
+    return settings.model_for("lookup")
 
 
 def call_model(text):
