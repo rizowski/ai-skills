@@ -144,7 +144,7 @@ def main():
         hint = models_hint(merged)
         name = merged["handoff"]["name"][0]
         if name:
-            handoff = (name, merged["handoff"]["skill"][0], merged["models"]["escalation"][0])
+            handoff = (name, merged["handoff"]["skill"][0], merged["models"]["fallback"][0])
     except settings.SettingsError as e:  # loud, but only for starts that need the settings
         broken = str(e)
     reasons = decide(data, guard_lib.load_config(), agent_models(cwd=data.get("cwd")), hint, broken, handoff)

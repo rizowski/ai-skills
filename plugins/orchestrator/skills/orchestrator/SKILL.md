@@ -83,7 +83,8 @@ at launch and use only those values.
 ```json
 {
   "models": { "lookup": "haiku", "worker": "sonnet", "review": "sonnet", "prReview": "opus",
-              "fix": "sonnet", "escalation": "opus", "oneWayDoor": "opus" },
+              "fix": "sonnet", "escalation": "opus", "oneWayDoor": "opus",
+              "fallback": "sonnet" },
   "handoff": { "name": null, "skill": null, "roles": [] }
 }
 ```
@@ -95,14 +96,15 @@ file stops the launch: tell me the message and do not guess. Roles: `lookup` (re
 scouts), `worker` (code workers, test writing, the duplication pass), `review` (the
 per-round `/code-review` and `/simplify` runner), `prReview` (the one full-PR review before a PR
 goes to me: `/code-review high` on the whole PR diff, plus the duplication pass), `fix` (a worker that clears review findings),
-`escalation` (after a failure signal), `oneWayDoor` (destructive or production work). A value
+`escalation` (after a failure signal), `oneWayDoor` (destructive or production work),
+`fallback` (a task that the handoff fails, refuses or cannot do: MCP, cloud, secrets, emulator). A value
 is a Claude model value, or the `handoff.name`. `handoff.skill` is a skill tried first for the
 roles in `handoff.roles` (old form). The new form names the handoff worker and uses its name as a
 model: `"models": { "lookup": "athena", "worker": "athena", ... }` with
 `"handoff": { "name": "athena", "skill": "athena-handoff" }`. `handoff.name` is not a Claude
-alias, and it needs `handoff.skill`. `escalation`, `oneWayDoor` and `prReview` must be Claude models: the first two are the
-fallback, and the PR review needs a Claude session. `settings.py` prints each handed-off role with its fallback. Example: `lookup`, `worker` and `fix` are `athena`, `review` is `sonnet`, and
-`prReview`, `escalation` and `oneWayDoor` are `opus`. `fix` follows the `worker` rule.
+alias, and it needs `handoff.skill`. `escalation`, `oneWayDoor`, `prReview` and `fallback` must be Claude models: they run in Claude
+sessions. `settings.py` prints each handed-off role with its fallback. Example: `lookup`, `worker` and `fix` are `athena`, `review` is `sonnet`, and
+`fallback` is `sonnet`, and `prReview`, `escalation` and `oneWayDoor` are `opus`. `fix` follows the `worker` rule.
 
 ## Models and cost
 
@@ -134,7 +136,7 @@ fallback, and the PR review needs a Claude session. `settings.py` prints each ha
 - **Handoff.** Try `handoff.skill` first (load the skill and follow it) for a task whose role is
   in `handoff.roles` or whose role model equals `handoff.name`. If the handoff fails, is refused,
   or cannot do the task at all, start the agent on the fallback model that `settings.py`
-  prints for the role: the `escalation` model when the role's model is the handoff name, else
+  prints for the role: the `fallback` model when the role's model is the handoff name, else
   the role's own model. Say so in one line. The guard denies an Agent call whose `model` is
   the handoff name.
 - **Always set `model`** on every Agent call, `general-purpose` included, so the agent never

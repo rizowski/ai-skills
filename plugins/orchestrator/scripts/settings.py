@@ -33,13 +33,14 @@ DEFAULTS = {
         "fix": "sonnet",
         "escalation": "opus",
         "oneWayDoor": "opus",
+        "fallback": "sonnet",
     },
     "handoff": {"name": None, "skill": None, "roles": []},
 }
 ROLES = tuple(DEFAULTS["models"])
 MODEL_ALIASES = ("haiku", "sonnet", "opus", "fable")
 MODEL_PREFIX = "claude-"
-FALLBACK_ROLES = ("escalation", "oneWayDoor", "prReview")  # always Claude models: they need a Claude session
+FALLBACK_ROLES = ("escalation", "oneWayDoor", "prReview", "fallback")  # always Claude models: they need a Claude session
 
 
 def is_claude_model(value):
@@ -168,12 +169,12 @@ def handoff_for(role, merged):
     """(handoff skill or None, fallback model) for a role.
 
     A role is handed off when "handoff.roles" lists it or its model is "handoff.name". When the
-    model is the handoff name, the fallback is the `escalation` model; otherwise it is the
+    model is the handoff name, the fallback is the `fallback` model; otherwise it is the
     role's own model. Not handed off: (None, the role's model)."""
     model = merged["models"][role][0]
     name = merged["handoff"]["name"][0]
     if model == name and name:
-        return merged["handoff"]["skill"][0], merged["models"]["escalation"][0]
+        return merged["handoff"]["skill"][0], merged["models"]["fallback"][0]
     if role in merged["handoff"]["roles"][0]:
         return merged["handoff"]["skill"][0], model
     return None, model

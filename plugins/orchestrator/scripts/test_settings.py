@@ -124,7 +124,7 @@ class BadInput(Base):
 
 HANDOFF_FILE = {
     "models": {"lookup": "athena", "worker": "athena", "review": "sonnet", "prReview": "opus", "fix": "athena",
-               "escalation": "opus", "oneWayDoor": "opus"},
+               "escalation": "opus", "oneWayDoor": "opus", "fallback": "sonnet"},
     "handoff": {"name": "athena", "skill": "athena-handoff"},
 }
 
@@ -133,9 +133,9 @@ class HandoffName(Base):
     def test_valid_file_and_fallbacks(self):
         self.write("user", HANDOFF_FILE)
         merged = settings.load(self.project, self.home)
-        self.assertEqual(settings.handoff_for("worker", merged), ("athena-handoff", "opus"))
-        self.assertEqual(settings.handoff_for("lookup", merged), ("athena-handoff", "opus"))
-        self.assertEqual(settings.handoff_for("fix", merged), ("athena-handoff", "opus"))
+        self.assertEqual(settings.handoff_for("worker", merged), ("athena-handoff", "sonnet"))
+        self.assertEqual(settings.handoff_for("lookup", merged), ("athena-handoff", "sonnet"))
+        self.assertEqual(settings.handoff_for("fix", merged), ("athena-handoff", "sonnet"))
         self.assertEqual(settings.handoff_for("review", merged), (None, "sonnet"))
 
     def test_roles_list_falls_back_to_its_own_model(self):
@@ -159,7 +159,7 @@ class HandoffName(Base):
                 settings.load(self.project, self.home)
 
     def test_fallback_roles_must_be_claude(self):
-        for role in ("escalation", "oneWayDoor", "prReview"):
+        for role in ("escalation", "oneWayDoor", "prReview", "fallback"):
             data = json.loads(json.dumps(HANDOFF_FILE))
             data["models"][role] = "athena"
             self.write("user", data)
@@ -185,8 +185,8 @@ class HandoffName(Base):
         out = Cli("run_cli").run_cli.__func__(self)
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertRegex(out.stdout, r"name\s+athena")
-        self.assertRegex(out.stdout, r"worker\s+-> athena-handoff, fallback opus")
-        self.assertRegex(out.stdout, r"fix\s+-> athena-handoff, fallback opus")
+        self.assertRegex(out.stdout, r"worker\s+-> athena-handoff, fallback sonnet")
+        self.assertRegex(out.stdout, r"fix\s+-> athena-handoff, fallback sonnet")
         self.assertRegex(out.stdout, r"prReview\s+opus")
 
 

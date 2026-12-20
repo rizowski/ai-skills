@@ -278,7 +278,7 @@ class AgentGuard(Base):
         r = self.go(subagent_type="Explore", model="athena", prompt="x")
         self.assertEqual(r["permissionDecision"], "deny")
         self.assertIn("athena-handoff", r["permissionDecisionReason"])
-        self.assertIn('fallback model "opus"', r["permissionDecisionReason"])
+        self.assertIn('fallback model "sonnet"', r["permissionDecisionReason"])
         self.assertIsNone(self.go(subagent_type="Explore", model="opus", prompt="x"))
 
     def test_missing_model_reason_names_the_role_models_from_settings(self):
