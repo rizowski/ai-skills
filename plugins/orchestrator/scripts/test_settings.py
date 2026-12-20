@@ -41,8 +41,8 @@ class Merge(Base):
         self.assertEqual(settings.load(self.project, self.home)["handoff"]["skill"], (None, "default"))
 
     def test_user_overrides_default(self):
-        self.write("user", {"models": {"worker": "athena"}})
-        self.assertEqual(self.model("worker"), ("athena", "user"))
+        self.write("user", {"models": {"worker": "claude-athena"}})
+        self.assertEqual(self.model("worker"), ("claude-athena", "user"))
         self.assertEqual(self.model("review"), ("sonnet", "default"))
 
     def test_project_overrides_user(self):
@@ -100,6 +100,21 @@ class BadInput(Base):
         self.fails({"handoff": {"roles": "worker"}}, "list of role names")
         self.fails({"handoff": {"skill": 3}}, "handoff.skill")
         self.fails({"handoff": {"other": 1}}, "unknown key")
+
+    def test_model_value_is_checked(self):
+        self.fails({"models": {"worker": "gpt-4"}}, "'worker'")
+        self.fails({"models": {"worker": "  "}}, "non-empty string")
+        self.fails({"models": {"worker": "gpt-4"}}, "'gpt-4'")
+
+    def test_model_value_is_stripped_and_aliases_pass(self):
+        self.write("user", {"models": {"worker": " claude-x-1 ", "fix": "fable", "review": "opus"}})
+        self.assertEqual(self.model("worker")[0], "claude-x-1")
+        self.assertEqual(self.model("fix")[0], "fable")
+
+    def test_handoff_roles_need_a_skill(self):
+        self.fails({"handoff": {"roles": ["worker"]}}, "handoff.skill")
+        self.write("user", {"handoff": {"skill": "athena", "roles": ["worker"]}})
+        self.assertEqual(settings.load(self.project, self.home)["handoff"]["roles"][0], ["worker"])
 
     def test_project_file_errors_too(self):
         self.write("project", "{")

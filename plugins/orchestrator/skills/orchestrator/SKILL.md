@@ -115,7 +115,7 @@ roles in `handoff.roles` (for example `athena-handoff` for `worker` and `lookup`
   `model` from the settings on every call. Use `general-purpose` only for tasks that need
   MCP tools (cloud accounts, trackers, browsers), which those two lack.
 - **Model settings.** Each kind of task has a role, and the settings name the model of each
-  role (see "Model settings" below). Below, "the `worker` model" means the model that the
+  role (see "Model settings" above). Below, "the `worker` model" means the model that the
   settings name for the role `worker`. Never write a model name from memory.
 - **Cheapest first.** Every worker starts on the `worker` model, every review runner on the
   `review` model, every fix worker on the `fix` model, and lookups on the `lookup` model.

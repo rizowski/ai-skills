@@ -103,9 +103,11 @@ def models_hint(merged):
     return ", ".join("%s %s" % (role, merged["models"][role][0]) for role in settings.ROLES)
 
 
-def decide(data, cfg, models, hint=""):
+def decide(data, cfg, models, hint="", broken=None):
     """List of reasons to deny; empty means allow. `models` is the agent_models() dict.
     `hint` is models_hint(): it tells the orchestrator which model each role uses.
+    `broken` is the SettingsError text when the settings file is broken: only a start that
+    needs the settings (no explicit model) is denied for it.
 
     An explicit model is required for a built-in type and for a defined type that pins
     none. A type with no known definition is allowed."""
@@ -117,7 +119,10 @@ def decide(data, cfg, models, hint=""):
     if kind == "fork":
         reasons.append('do not use subagent_type "fork"; start a named agent type with an explicit model')
     if not ti.get("model") and not models.get(kind) and (kind.lower() in BUILTIN_TYPES or kind in models):
-        reasons.append(f'"{kind}" pins no model, so set `model` explicitly' + (f' (settings: {hint})' if hint else ''))
+        if broken:
+            reasons.append(f'"{kind}" pins no model, and the model settings are broken ({broken})')
+        else:
+            reasons.append(f'"{kind}" pins no model, so set `model` explicitly' + (f' (settings: {hint})' if hint else ''))
     if kind in guard_lib.writing_agents(cfg) and ti.get("isolation") != "worktree":
         if not READ_ONLY.match(str(ti.get("prompt") or "")):
             reasons.append(f'"{kind}" can write code: set isolation "worktree" '
@@ -129,15 +134,12 @@ def main():
     data = guard_lib.gate("agent_guard")
     if not data:
         return
+    hint, broken = "", None
     try:
         hint = models_hint(settings.load(data.get("cwd")))
-    except settings.SettingsError as e:  # a broken settings file is loud: no start until it is fixed
-        hint, bad = "", "the model settings are broken (%s)" % e
-    else:
-        bad = None
-    reasons = decide(data, guard_lib.load_config(), agent_models(cwd=data.get("cwd")), hint)
-    if bad:
-        reasons.insert(0, bad)
+    except settings.SettingsError as e:  # loud, but only for starts that need the settings
+        broken = str(e)
+    reasons = decide(data, guard_lib.load_config(), agent_models(cwd=data.get("cwd")), hint, broken)
     if reasons:
         guard_lib.emit({"hookSpecificOutput": {
             "hookEventName": "PreToolUse",

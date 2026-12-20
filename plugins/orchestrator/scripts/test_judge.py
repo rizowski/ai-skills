@@ -15,6 +15,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import settings
 import judge  # noqa: E402
 import score  # noqa: E402
 import transcripts  # noqa: E402
@@ -220,7 +221,7 @@ class ValidateTest(unittest.TestCase):
             self.assertEqual(judge.call_model("x"), good_answer())
         cmd = m.call_args[0][0]
         self.assertEqual(cmd[cmd.index("--tools") + 1], "")
-        self.assertEqual(cmd[cmd.index("--model") + 1], judge.JUDGE_MODEL)
+        self.assertEqual(cmd[cmd.index("--model") + 1], settings.model_for("lookup"))
         self.assertNotEqual(m.call_args[1]["cwd"], os.getcwd())
         self.assertEqual(m.call_args[1]["timeout"], judge.CALL_TIMEOUT)
 

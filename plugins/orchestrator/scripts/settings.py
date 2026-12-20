@@ -36,6 +36,8 @@ DEFAULTS = {
     "handoff": {"skill": None, "roles": []},
 }
 ROLES = tuple(DEFAULTS["models"])
+MODEL_ALIASES = ("haiku", "sonnet", "opus", "fable")
+MODEL_PREFIX = "claude-"
 
 
 class SettingsError(ValueError):
@@ -68,6 +70,14 @@ def _fail(path, message):
     raise SettingsError("%s: %s" % (path, message))
 
 
+def _section(path, data, name):
+    """The object at data[name] ({} when absent); fails when it is not an object."""
+    value = data.get(name, {})
+    if not isinstance(value, dict):
+        _fail(path, '"%s" must be an object' % name)
+    return value
+
+
 def read_file(path):
     """The validated content of one settings file, or {} when the file does not exist."""
     try:
@@ -82,17 +92,17 @@ def read_file(path):
     for key in data:
         if key not in DEFAULTS:
             _fail(path, "unknown key %r (allowed: %s)" % (key, ", ".join(DEFAULTS)))
-    models = data.get("models", {})
-    if not isinstance(models, dict):
-        _fail(path, '"models" must be an object')
+    models = _section(path, data, "models")
     for role, value in models.items():
         if role not in ROLES:
             _fail(path, "unknown role %r in \"models\" (allowed: %s)" % (role, ", ".join(ROLES)))
         if not isinstance(value, str) or not value.strip():
             _fail(path, 'the model for role %r must be a non-empty string' % role)
-    handoff = data.get("handoff", {})
-    if not isinstance(handoff, dict):
-        _fail(path, '"handoff" must be an object')
+        value = models[role] = value.strip()
+        if value not in MODEL_ALIASES and not value.startswith(MODEL_PREFIX):
+            _fail(path, "the model %r for role %r is not valid (allowed: %s, or a name that starts with %s)"
+                  % (value, role, ", ".join(MODEL_ALIASES), MODEL_PREFIX))
+    handoff = _section(path, data, "handoff")
     for key in handoff:
         if key not in DEFAULTS["handoff"]:
             _fail(path, 'unknown key %r in "handoff" (allowed: skill, roles)' % key)
@@ -114,11 +124,14 @@ def load(project=None, home=None):
     Project keys beat user keys, which beat the defaults. Raises SettingsError."""
     merged = {section: {k: (v, "default") for k, v in values.items()}
               for section, values in DEFAULTS.items()}
-    for source, path in settings_paths(project, home):
+    paths = settings_paths(project, home)
+    for source, path in paths:
         data = read_file(path)
         for section in DEFAULTS:
             for key, value in (data.get(section) or {}).items():
                 merged[section][key] = (value, source)
+    if merged["handoff"]["roles"][0] and not merged["handoff"]["skill"][0]:
+        _fail(" or ".join(p for _, p in paths), '"handoff.roles" needs "handoff.skill": roles without a skill do nothing')
     return merged
 
 

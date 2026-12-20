@@ -274,17 +274,22 @@ class AgentGuard(Base):
             f.write(text)
 
     def test_missing_model_reason_names_the_role_models_from_settings(self):
-        self.write_settings('{"models": {"worker": "athena"}}')
+        self.write_settings('{"models": {"worker": "claude-test"}}')
         reason = self.go(subagent_type="Explore", prompt="x")["permissionDecisionReason"]
-        self.assertIn("worker athena", reason)
+        self.assertIn("worker claude-test", reason)
         self.assertIn("review sonnet", reason)
 
     def test_broken_settings_deny_loudly(self):
         self.write_settings("{broken")
-        r = self.go(subagent_type="orchestrator:scout", model="haiku", prompt="x")
+        r = self.go(subagent_type="Explore", prompt="x")
         self.assertEqual(r["permissionDecision"], "deny")
         self.assertIn("model settings are broken", r["permissionDecisionReason"])
         self.assertIn("orchestrator-settings.json", r["permissionDecisionReason"])
+
+    def test_broken_settings_allow_an_explicit_model(self):
+        self.write_settings("{broken")
+        self.assertIsNone(self.go(subagent_type="Explore", model="haiku", prompt="x"))
+        self.assertIsNone(self.go(subagent_type="orchestrator:scout", prompt="x"))
 
     def test_config_writing_agents_and_switch(self):
         self.config(writing_agents=["custom"])
