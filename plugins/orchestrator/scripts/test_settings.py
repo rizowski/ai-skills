@@ -123,7 +123,7 @@ class BadInput(Base):
 
 
 HANDOFF_FILE = {
-    "models": {"lookup": "athena", "worker": "athena", "review": "athena", "fix": "athena",
+    "models": {"lookup": "athena", "worker": "athena", "review": "sonnet", "prReview": "opus", "fix": "athena",
                "escalation": "opus", "oneWayDoor": "opus"},
     "handoff": {"name": "athena", "skill": "athena-handoff"},
 }
@@ -136,7 +136,7 @@ class HandoffName(Base):
         self.assertEqual(settings.handoff_for("worker", merged), ("athena-handoff", "opus"))
         self.assertEqual(settings.handoff_for("lookup", merged), ("athena-handoff", "opus"))
         self.assertEqual(settings.handoff_for("fix", merged), ("athena-handoff", "opus"))
-        self.assertEqual(settings.handoff_for("review", merged), ("athena-handoff", "opus"))  # skill, then runner
+        self.assertEqual(settings.handoff_for("review", merged), (None, "sonnet"))
 
     def test_roles_list_falls_back_to_its_own_model(self):
         self.write("user", {"handoff": {"skill": "athena-handoff", "roles": ["worker"]}})
@@ -159,7 +159,7 @@ class HandoffName(Base):
                 settings.load(self.project, self.home)
 
     def test_fallback_roles_must_be_claude(self):
-        for role in ("escalation", "oneWayDoor"):
+        for role in ("escalation", "oneWayDoor", "prReview"):
             data = json.loads(json.dumps(HANDOFF_FILE))
             data["models"][role] = "athena"
             self.write("user", data)
@@ -187,7 +187,7 @@ class HandoffName(Base):
         self.assertRegex(out.stdout, r"name\s+athena")
         self.assertRegex(out.stdout, r"worker\s+-> athena-handoff, fallback opus")
         self.assertRegex(out.stdout, r"fix\s+-> athena-handoff, fallback opus")
-        self.assertRegex(out.stdout, r"review\s+-> athena-handoff, then always the Claude review runner on opus")
+        self.assertRegex(out.stdout, r"prReview\s+opus")
 
 
 class Cli(Base):

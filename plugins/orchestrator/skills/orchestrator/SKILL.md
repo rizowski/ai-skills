@@ -82,8 +82,8 @@ at launch and use only those values.
 
 ```json
 {
-  "models": { "lookup": "haiku", "worker": "sonnet", "review": "sonnet", "fix": "sonnet",
-              "escalation": "opus", "oneWayDoor": "opus" },
+  "models": { "lookup": "haiku", "worker": "sonnet", "review": "sonnet", "prReview": "opus",
+              "fix": "sonnet", "escalation": "opus", "oneWayDoor": "opus" },
   "handoff": { "name": null, "skill": null, "roles": [] }
 }
 ```
@@ -93,17 +93,16 @@ then `.claude/orchestrator-settings.json` in the project's main checkout (the sa
 as the priorities file). A key in a later file wins; a missing file changes nothing. A broken
 file stops the launch: tell me the message and do not guess. Roles: `lookup` (read-only lookups,
 scouts), `worker` (code workers, test writing, the duplication pass), `review` (the
-`/code-review` and `/simplify` runner), `fix` (a worker that clears review findings),
+per-round `/code-review` and `/simplify` runner), `prReview` (the one full-PR review before a PR
+goes to me: `/code-review high` on the whole PR diff, plus the duplication pass), `fix` (a worker that clears review findings),
 `escalation` (after a failure signal), `oneWayDoor` (destructive or production work). A value
 is a Claude model value, or the `handoff.name`. `handoff.skill` is a skill tried first for the
 roles in `handoff.roles` (old form). The new form names the handoff worker and uses its name as a
 model: `"models": { "lookup": "athena", "worker": "athena", ... }` with
 `"handoff": { "name": "athena", "skill": "athena-handoff" }`. `handoff.name` is not a Claude
-alias, and it needs `handoff.skill`. `escalation` and `oneWayDoor` must be Claude models, because
-they are the fallback. `settings.py` prints each handed-off role with its fallback. Example: every
-role `athena` except `escalation` and `oneWayDoor` (`opus`). `fix` follows the `worker` rule. `review`
-set to the handoff name is two steps, not a fallback: the handoff reviews the PR first, then a
-Claude review runner on the `escalation` model always runs `/code-review` and `/simplify`.
+alias, and it needs `handoff.skill`. `escalation`, `oneWayDoor` and `prReview` must be Claude models: the first two are the
+fallback, and the PR review needs a Claude session. `settings.py` prints each handed-off role with its fallback. Example: `lookup`, `worker` and `fix` are `athena`, `review` is `sonnet`, and
+`prReview`, `escalation` and `oneWayDoor` are `opus`. `fix` follows the `worker` rule.
 
 ## Models and cost
 
@@ -132,13 +131,12 @@ Claude review runner on the `escalation` model always runs `/code-review` and `/
   deletes or rewrites, destructive migrations, production deploys) start on the `oneWayDoor`
   model. The escalated agent starts from the pushed branch plus a short failure summary, not the earlier
   transcript. Never go above your own model.
-- **Handoff.** When `handoff.roles` lists the role of a task, or the model of the role equals
-  `handoff.name`, try `handoff.skill` first (load the skill and follow it). If the handoff
-  fails, is refused, or cannot do the task at all, start the agent on the fallback model that
-  `settings.py` prints for the role (the `escalation` model when the role's model is the
-  handoff name, else the role's own model), and say so in one line. Never pass the handoff
-  name as the `model` of an Agent call: the guard denies it. For `review` the handoff is no
-  fallback case: see the review gate.
+- **Handoff.** Try `handoff.skill` first (load the skill and follow it) for a task whose role is
+  in `handoff.roles` or whose role model equals `handoff.name`. If the handoff fails, is refused,
+  or cannot do the task at all, start the agent on the fallback model that `settings.py`
+  prints for the role: the `escalation` model when the role's model is the handoff name, else
+  the role's own model. Say so in one line. The guard denies an Agent call whose `model` is
+  the handoff name.
 - **Always set `model`** on every Agent call, `general-purpose` included, so the agent never
   silently inherits your model. The brief names the model with a one-line reason. Never use
   `subagent_type: "fork"`: a fork always runs on your model.
@@ -291,9 +289,7 @@ Tasks live in a tracker, not in your head and not in the priorities file.
   `gh` calls, and read the tasks you report on, so the report and the tracker agree. Show
   the `SPEND:` line in the report.
 - **Review gate.** Never run `/code-review` in your own session: its reviewer agents
-  inherit your Opus model. When `review` is the handoff name, the handoff reviews the PR first
-  (load `handoff.skill`), then always start the runner below on the `escalation` model: the review
-  records need a Claude session. Otherwise start a `general-purpose` agent on the `review` model that runs
+  inherit your Opus model. Start a `general-purpose` agent on the `review` model that runs
   `/code-review high <range>` and returns the findings. Use the `escalation` model for the runner only for a
   one-way door or after a failure signal. Never hand the review to a worker: its
   `/code-review` forks and returns too late, so never take its claim.
@@ -311,8 +307,8 @@ Tasks live in a tracker, not in your head and not in the priorities file.
   one-way door says so. The fix brief names the model with a one-line reason. The fix
   worker clears the findings and runs `/simplify` on its own commits (the pass itself, if the
   skill forks and does not return, and says so).
-  Before a PR goes to me, run one duplication pass over the whole PR diff (not the full
-  review): a `review` runner that looks only for copies and dead code.
+  Before a PR goes to me, a `prReview` runner reviews the whole PR diff once: `/code-review high`
+  plus a look for copies and dead code.
   Later rounds run at `medium` effort, with no re-review after nit-only fixes, and at most
   2 rounds. After that, the PR goes to me with the remaining findings listed. Then a worker
   opens the draft PR, and the step label rules apply. A one-way-door part has its own
