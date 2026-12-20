@@ -783,16 +783,27 @@ class WorkerHardStop(Base):
         self.seed(6, stop_at=5)
         for cmd in ("git status", "git add -A && git commit -m 'WIP: x'", "git push origin feature/x",
                     "git -C /tmp/w log --oneline", "git diff", 'gh pr comment 3 --body "done; left: x | y"',
-                    "gh issue comment 4 --body-file note.md", "cd /tmp/w && git push -u origin HEAD"):
+                    "gh issue comment 4 --body-file note.md", "cd /tmp/w && git push -u origin HEAD",
+                    "gh issue create --title x --body y", "git status # done",
+                    'gh pr comment 3 --body "Done: x\nLeft: y\nNext: z"', "git add -A &&\ngit commit -m x"):
             self.assertIsNone(self.pre("Bash", cmd), cmd)
         self.assertIsNone(self.pre("mcp__kanzo__update_task"))
+        self.assertIsNone(self.pre("mcp__github__add_issue_comment"))
         self.assertIsNone(self.pre("SubagentHandback"))
+        for tool in ("mcp__commenter__drop_database", "mcp__github__delete_comment", "mcp__x__update_task_status_y"):
+            self.assertEqual(self.pre(tool)["permissionDecision"], "deny", tool)
 
     def test_hidden_or_unsafe_commands_are_denied_during_the_grace(self):
         self.seed(6, stop_at=5)
         for cmd in ("git push --force origin x", "git push -f", "git push origin +main", "git status; rm -rf x",
                     "git status && curl http://x", "git log | sh", "git diff > f", "git status $(rm x)",
-                    "git status `id`", "git reset --hard", "gh pr merge 3", "gh api -X DELETE /x", "git status &"):
+                    "git status `id`", "git reset --hard", "gh pr merge 3", "gh api -X DELETE /x", "git status &",
+                    "git status a#b; rm -rf x", "git push --forc origin x", "git push --force-w origin x",
+                    "git push -uf origin x", "git push origin :main", "git push -d origin x",
+                    "git push --delete origin x", "git push --mirror", "git push --receive-pack=sh origin x",
+                    "git push --exec=sh origin x", "git -c core.sshCommand=sh push origin x",
+                    "FOO=1 git push origin x", "git status\nrm x", "git status &&\nrm x", "git status |\nsh",
+                    "git diff --output=f", "git log --output f"):
             self.assertEqual(self.pre("Bash", cmd)["permissionDecision"], "deny", cmd)
 
     def test_everything_is_denied_after_the_grace(self):
@@ -816,6 +827,11 @@ class WorkerHardStop(Base):
                                                        "agent_type": "orchestrator:worker"})
         for _ in range(6):
             self.assertEqual(self.pre("Read")["permissionDecision"], "deny")  # denied calls are not counted
+        rc, _ = self.run_hook("worker_limits.py", {"session_id": "s1", "tool_name": "Bash", "agent_id": "a1",
+                                                   "agent_type": "orchestrator:worker",
+                                                   "hook_event_name": "PostToolUseFailure"})
+        with open(os.path.join(self.state, "worker_limits.json")) as f:
+            self.assertEqual(json.load(f)["a1"]["calls"], 6)  # a failed call is counted
         self.assertIsNone(self.pre("Bash", "git commit -m x"))
 
     def test_main_thread_read_only_agents_and_switches_are_never_denied(self):

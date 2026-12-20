@@ -42,10 +42,14 @@ DEFAULT_CALLS = 60
 DEFAULT_MINUTES = 45
 DEFAULT_GRACE = 10
 GIT_OK = {"add", "commit", "push", "status", "log", "diff"}
-GH_OK = {("pr", "comment"), ("pr", "create"), ("pr", "edit"), ("pr", "view"),
-         ("issue", "comment"), ("issue", "view")}
-FORCE = re.compile(r"^(--force(-with-lease|-if-includes)?(=.*)?|-[a-zA-Z]*f[a-zA-Z]*|\+.*)$")
-TRACKER_TOOL = re.compile(r"^mcp__.*(comment|update_task|update_issue)", re.IGNORECASE)
+GH_OK = {(group, verb) for group in ("pr", "issue") for verb in ("comment", "create", "edit", "view")}
+# git push words that force, delete or run a command. git takes an unambiguous prefix of a long
+# option (--forc), so a long option is denied when it is a prefix of one of these names, or starts with one.
+PUSH_BAD_LONG = ("force", "force-with-lease", "force-if-includes", "delete", "mirror", "prune",
+                 "receive-pack", "exec")
+PUSH_BAD = re.compile(r"^(-[a-zA-Z]*[fd][a-zA-Z]*|\+.*|:.*)$")  # -f, -d, +refspec, :refspec (delete)
+# The tool part of an mcp__<server>__<tool> name, so a server name cannot make a tool wrap-up.
+TRACKER_TOOL = re.compile(r"^(?:(?:add|create|post)_\w*comment\w*|comment\w*|update_task|update_issue)$", re.IGNORECASE)
 REPEAT_EVERY = 5
 STATE_TTL = 24 * 3600
 LOCK_TIMEOUT = 1.0
@@ -82,6 +86,13 @@ def grace(cfg, env=None):
     return DEFAULT_GRACE
 
 
+def push_bad(word):
+    if word.startswith("--"):
+        name = word[2:].split("=", 1)[0]
+        return bool(name) and any(bad.startswith(name) or name.startswith(bad) for bad in PUSH_BAD_LONG)
+    return bool(PUSH_BAD.match(word))
+
+
 def part_ok(words):
     if words[0] == "cd" and len(words) == 2:
         return True
@@ -89,9 +100,9 @@ def part_ok(words):
         rest = words[1:]
         if len(rest) >= 2 and rest[0] == "-C":
             rest = rest[2:]
-        if not rest or rest[0] not in GIT_OK:
-            return False
-        return not (rest[0] == "push" and any(FORCE.match(w) for w in rest[1:]))
+        if not rest or rest[0] not in GIT_OK or any(w.startswith("--output") for w in rest):
+            return False  # --output writes a file, as a redirect would
+        return not (rest[0] == "push" and any(push_bad(w) for w in rest[1:]))
     if words[0] == "gh":
         return len(words) >= 3 and (words[1], words[2]) in GH_OK
     return False
@@ -99,20 +110,24 @@ def part_ok(words):
 
 def command_ok(command):
     """True when every part of a shell line is a wrap-up command and nothing can hide another one."""
-    if "`" in command or "$(" in command or "\n" in command.strip():
+    if "`" in command or "$(" in command:
         return False
     try:
-        lex = shlex.shlex(command, posix=True, punctuation_chars=True)
+        # A newline outside quotes ends a command like ";", so it is a punctuation token here. Inside
+        # quotes it stays text, so a several-line --body for the handoff note is still allowed.
+        lex = shlex.shlex(command, posix=True, punctuation_chars="();<>|&\n")
+        lex.whitespace = " \t"
         lex.whitespace_split = True
+        lex.commenters = ""  # shlex would end the line at "a#b", where bash keeps going
         tokens = list(lex)
     except ValueError:
         return False
     parts, cur = [], []
     for t in tokens:
-        if t in (";", "&&", "||"):
+        if t.replace("\n", "") in ("", ";", "&&", "||"):
             parts.append(cur)
             cur = []
-        elif t and set(t) <= set("();&|<>"):
+        elif t and set(t) <= set("();&|<>\n"):
             return False  # a pipe, a redirect, a subshell or a background run
         else:
             cur.append(t)
@@ -122,11 +137,11 @@ def command_ok(command):
 
 
 def is_wrap_up(data):
-    """The calls a worker may still make past its limit: git add, commit, push (no force),
+    """The calls a worker may still make past its limit: git add, commit, push (no force or delete),
     status, log and diff; gh pr and issue comment, create, edit and view; a tracker comment or
     update tool; SubagentHandback."""
     name = data.get("tool_name") or ""
-    if name == "SubagentHandback" or TRACKER_TOOL.match(name):
+    if name == "SubagentHandback" or (name.startswith("mcp__") and TRACKER_TOOL.match(name.rsplit("__", 1)[-1])):
         return True
     if name == "Bash":
         return command_ok(str((data.get("tool_input") or {}).get("command") or ""))
@@ -151,7 +166,9 @@ def decide(entry, data, now, max_calls, max_minutes, wrap_grace):
     calls = entry["calls"]
     if calls < max_calls and now - entry["start"] < max_minutes * 60:
         return None
-    stop_at = entry.get("stop_at", calls)
+    stop_at = entry.get("stop_at")
+    if not guard_lib.is_number(stop_at):
+        stop_at = calls
     if calls - stop_at < wrap_grace and is_wrap_up(data):
         return None
     return denial(calls, stop_at, wrap_grace)
@@ -175,10 +192,10 @@ def update(state, agent_id, now, max_calls, max_minutes):
     over = entry["calls"] >= max_calls or (now - entry["start"]) >= max_minutes * 60
     if not over:
         return None
-    entry.setdefault("stop_at", entry["calls"])
+    if not guard_lib.is_number(entry.get("stop_at")):
+        entry["stop_at"] = entry["calls"]
     if entry["notified"] and entry["calls"] - entry["notified"] < REPEAT_EVERY:
         return None
-    entry.setdefault("stop_at", entry["calls"])
     entry["notified"] = entry["calls"]
     return wrap_up_message(entry["calls"], minutes, max_calls, max_minutes)
 
@@ -224,9 +241,11 @@ def main():
                 guard_lib.emit({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                                                        "permissionDecisionReason": reason}})
         return
+    # PostToolUse and PostToolUseFailure both count: a failed call is still a call.
     message = count_call(path, agent_id, max_calls, max_minutes)
     if message:
-        guard_lib.emit({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": message}})
+        event = data.get("hook_event_name") or "PostToolUse"
+        guard_lib.emit({"hookSpecificOutput": {"hookEventName": event, "additionalContext": message}})
 
 
 if __name__ == "__main__":
