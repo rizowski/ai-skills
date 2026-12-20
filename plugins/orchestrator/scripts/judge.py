@@ -30,6 +30,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from score import (DEFAULT_LEDGER, EDIT_TOOLS, JUDGE_LABELS, Ledger, blocks, failures,  # noqa: E402
                    launch_inputs, read_jsonl)
+import settings  # noqa: E402
 from transcripts import project_dir, session_cwd, subagent_files  # noqa: E402
 
 # The size of the sample.
@@ -44,7 +45,6 @@ REASON_CAP = 300
 RULES_CAP = 3000
 RULES_DEPTH = 2  # CLAUDE.md files this many folders below the root
 
-JUDGE_MODEL = "haiku"
 CALL_TIMEOUT = 120  # seconds
 ANSWERS = ("yes", "no", "unknown")
 VERDICTS = ("right", "wrong")
@@ -236,6 +236,11 @@ def validate(raw):
     return out
 
 
+def judge_model():
+    """The model of the `lookup` role, from the orchestrator settings."""
+    return settings.model_for("lookup")
+
+
 def call_model(text):
     """One headless `claude -p` call with no tools. Returns the parsed answer or None.
 
@@ -246,7 +251,7 @@ def call_model(text):
     try:
         with tempfile.TemporaryDirectory() as cwd:
             p = subprocess.run(
-                ["claude", "-p", "--model", JUDGE_MODEL, "--tools", "", "--output-format", "json",
+                ["claude", "-p", "--model", judge_model(), "--tools", "", "--output-format", "json",
                  "--json-schema", json.dumps(SCHEMA), "--no-session-persistence", "--setting-sources", "",
                  "--system-prompt", SYSTEM_PROMPT],
                 input=text, capture_output=True, text=True, timeout=CALL_TIMEOUT, cwd=cwd)
@@ -300,7 +305,7 @@ def run(project_arg, weeks, ledger_path, limit, dry_run, call=None, out=print):
         result, ok = judge_one(text, call)
         failed += not ok
         stamp = now()
-        ledger.set_labels(r["session_id"], r["agent_id"], {k: a for k, (a, _) in result.items()}, JUDGE_MODEL, stamp)
+        ledger.set_labels(r["session_id"], r["agent_id"], {k: a for k, (a, _) in result.items()}, judge_model(), stamp)
         with open(reasons_path(ledger_path), "a") as fh:
             fh.write(json.dumps(dict(session_id=r["session_id"], agent_id=r["agent_id"], judged_at=stamp,
                                      reasons={k: why_ for k, (_, why_) in result.items()})) + "\n")

@@ -13,6 +13,8 @@ Denies when:
 A bare agent name resolves like Claude Code does: a project agent wins over a user agent,
 and both win over a plugin agent of the same name (`<plugin>:<name>` names that plugin's).
 An agent file that cannot be read or decoded is skipped; the others still count.
+The deny text for a missing model lists the model of each role from scripts/settings.py. A broken
+settings file denies the start with the file and the problem.
 Config key to switch it off: "agent_guard": false. Never blocks another tool.
 """
 
@@ -22,7 +24,8 @@ import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import guard_lib  # noqa: E402
+import guard_lib  # noqa: E402  (also puts scripts/ on sys.path)
+import settings  # noqa: E402
 
 PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 READ_ONLY = re.compile(r"\W*(?:read-only|change nothing)\b", re.IGNORECASE)  # at the start only
@@ -95,8 +98,16 @@ def pinned_agents(plugin_root=None, cwd=None, home=None):
     return {k for k, v in agent_models(plugin_root, cwd, home).items() if v}
 
 
-def decide(data, cfg, models):
+def models_hint(merged):
+    """One line that names the model of each role, from the merged settings."""
+    return ", ".join("%s %s" % (role, merged["models"][role][0]) for role in settings.ROLES)
+
+
+def decide(data, cfg, models, hint="", broken=None):
     """List of reasons to deny; empty means allow. `models` is the agent_models() dict.
+    `hint` is models_hint(): it tells the orchestrator which model each role uses.
+    `broken` is the SettingsError text when the settings file is broken: only a start that
+    needs the settings (no explicit model) is denied for it.
 
     An explicit model is required for a built-in type and for a defined type that pins
     none. A type with no known definition is allowed."""
@@ -108,7 +119,10 @@ def decide(data, cfg, models):
     if kind == "fork":
         reasons.append('do not use subagent_type "fork"; start a named agent type with an explicit model')
     if not ti.get("model") and not models.get(kind) and (kind.lower() in BUILTIN_TYPES or kind in models):
-        reasons.append(f'"{kind}" pins no model, so set `model` explicitly (workers and reviews start on sonnet)')
+        if broken:
+            reasons.append(f'"{kind}" pins no model, and the model settings are broken ({broken})')
+        else:
+            reasons.append(f'"{kind}" pins no model, so set `model` explicitly' + (f' (settings: {hint})' if hint else ''))
     if kind in guard_lib.writing_agents(cfg) and ti.get("isolation") != "worktree":
         if not READ_ONLY.match(str(ti.get("prompt") or "")):
             reasons.append(f'"{kind}" can write code: set isolation "worktree" '
@@ -120,7 +134,12 @@ def main():
     data = guard_lib.gate("agent_guard")
     if not data:
         return
-    reasons = decide(data, guard_lib.load_config(), agent_models(cwd=data.get("cwd")))
+    hint, broken = "", None
+    try:
+        hint = models_hint(settings.load(data.get("cwd")))
+    except settings.SettingsError as e:  # loud, but only for starts that need the settings
+        broken = str(e)
+    reasons = decide(data, guard_lib.load_config(), agent_models(cwd=data.get("cwd")), hint, broken)
     if reasons:
         guard_lib.emit({"hookSpecificOutput": {
             "hookEventName": "PreToolUse",
