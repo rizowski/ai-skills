@@ -84,7 +84,7 @@ at launch and use only those values.
 {
   "models": { "lookup": "haiku", "worker": "sonnet", "review": "sonnet", "fix": "sonnet",
               "escalation": "opus", "oneWayDoor": "opus" },
-  "handoff": { "skill": null, "roles": [] }
+  "handoff": { "name": null, "skill": null, "roles": [] }
 }
 ```
 
@@ -95,8 +95,12 @@ file stops the launch: tell me the message and do not guess. Roles: `lookup` (re
 scouts), `worker` (code workers, test writing, the duplication pass), `review` (the
 `/code-review` and `/simplify` runner), `fix` (a worker that clears review findings),
 `escalation` (after a failure signal), `oneWayDoor` (destructive or production work). A value
-is any model value that the Agent tool accepts. `handoff.skill` is a skill tried first for the
-roles in `handoff.roles` (for example `athena-handoff` for `worker` and `lookup`).
+is a Claude model value, or the `handoff.name`. `handoff.skill` is a skill tried first for the
+roles in `handoff.roles` (old form). The new form names the handoff worker and uses its name as a
+model: `"models": { "lookup": "athena", "worker": "athena", ... }` with
+`"handoff": { "name": "athena", "skill": "athena-handoff" }`. `handoff.name` is not a Claude
+alias, and it needs `handoff.skill`. `escalation` and `oneWayDoor` must be Claude models, because
+they are the fallback. `settings.py` prints each handed-off role with its fallback.
 
 ## Models and cost
 
@@ -125,9 +129,12 @@ roles in `handoff.roles` (for example `athena-handoff` for `worker` and `lookup`
   deletes or rewrites, destructive migrations, production deploys) start on the `oneWayDoor`
   model. The escalated agent starts from the pushed branch plus a short failure summary, not the earlier
   transcript. Never go above your own model.
-- **Handoff.** When `handoff.roles` lists the role of a task, try `handoff.skill` first (load
-  the skill and follow it). If the handoff fails or is refused, start the agent on the model
-  of that role instead, and say so in one line.
+- **Handoff.** When `handoff.roles` lists the role of a task, or the model of the role equals
+  `handoff.name`, try `handoff.skill` first (load the skill and follow it). If the handoff
+  fails, is refused, or cannot do the task at all, start the agent on the fallback model that
+  `settings.py` prints for the role (the `escalation` model when the role's model is the
+  handoff name, else the role's own model), and say so in one line. Never pass the handoff
+  name as the `model` of an Agent call: the guard denies it.
 - **Always set `model`** on every Agent call, `general-purpose` included, so the agent never
   silently inherits your model. The brief names the model with a one-line reason. Never use
   `subagent_type: "fork"`: a fork always runs on your model.

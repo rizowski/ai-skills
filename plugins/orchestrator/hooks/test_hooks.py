@@ -273,6 +273,14 @@ class AgentGuard(Base):
         with open(os.path.join(self.nohome, ".claude", "orchestrator-settings.json"), "w") as f:
             f.write(text)
 
+    def test_handoff_name_as_agent_model_denied(self):
+        self.write_settings('{"models": {"worker": "athena"}, "handoff": {"name": "athena", "skill": "athena-handoff"}}')
+        r = self.go(subagent_type="Explore", model="athena", prompt="x")
+        self.assertEqual(r["permissionDecision"], "deny")
+        self.assertIn("athena-handoff", r["permissionDecisionReason"])
+        self.assertIn('fallback model "opus"', r["permissionDecisionReason"])
+        self.assertIsNone(self.go(subagent_type="Explore", model="opus", prompt="x"))
+
     def test_missing_model_reason_names_the_role_models_from_settings(self):
         self.write_settings('{"models": {"worker": "claude-test"}}')
         reason = self.go(subagent_type="Explore", prompt="x")["permissionDecisionReason"]
