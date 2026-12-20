@@ -146,10 +146,10 @@ Write no tests. Say what would settle it.
 ## Cost
 
 The code read is the large part of the work. When the orchestrator runs this skill, give the
-read to a read-only agent with an explicit model: Haiku to locate entry points, Sonnet to
+read to a read-only agent with an explicit model from the orchestrator model settings (`settings.py`): the `lookup` model to locate entry points, the `review` model to
 judge the chain. Pass it the promise, the challenge and these rules, and ask for the
 proof chain with file:line citations. Check the cited lines of any Broken verdict yourself
 before you report it. Do not read the code in the orchestrator's own context.
 
 The orchestrator gives the test writing and the fix to a worker agent with an explicit model
-(Sonnet), in a worktree. Pass it the verdict, the proof chain, the reproduction and these rules.
+(the `worker` model), in a worktree. Pass it the verdict, the proof chain, the reproduction and these rules.

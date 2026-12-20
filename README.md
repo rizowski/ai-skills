@@ -32,7 +32,22 @@ The orchestrator runs best on Opus with Fable 5.2 as the advisor. A skill cannot
 
 The advisor is experimental. It is attached only when it ranks at or above the main model. Each advisor call reads the whole transcript without the cache, so the skill consults it only at a few moments.
 
+## Model settings
+
+The model for each kind of task comes from a settings file, so you change models without editing the plugin. Files, lowest priority first: the built-in defaults, `~/.claude/orchestrator-settings.json`, then `.claude/orchestrator-settings.json` in the project's main checkout. A key in a later file wins. A missing file means no override. Bad JSON, an unknown key or role, or a value that is not a string fails loudly. The defaults:
+
+```json
+{
+  "models": { "lookup": "haiku", "worker": "sonnet", "review": "sonnet", "fix": "sonnet", "escalation": "opus", "oneWayDoor": "opus" },
+  "handoff": { "skill": null, "roles": [] }
+}
+```
+
+`handoff` is optional: the orchestrator tries the named skill first for the listed roles, for example `{"skill": "athena-handoff", "roles": ["worker", "lookup"]}`, and falls back to the role's model when the handoff fails. `python3 -I plugins/orchestrator/scripts/settings.py` prints the merged settings and the source of each value. The agent models in the table above are only the agent files' defaults; the orchestrator passes `model` from the settings on every start.
+
 ## Scripts
+
+- `settings.py`: prints the merged model settings with the source of each value (default, user or project). Tests: `cd plugins/orchestrator/scripts && python3 -m unittest`.
 
 These are in `plugins/orchestrator/scripts/`. The skill runs them; you can also run them by hand inside a repo.
 

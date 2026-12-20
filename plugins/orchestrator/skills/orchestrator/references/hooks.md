@@ -29,7 +29,7 @@ Set a hook key to `false` to turn that hook off. Delete a session marker to turn
 
 ## 1. Agent guard (PreToolUse on Agent), key `agent_guard`
 
-It denies an agent start, with a short reason, when:
+It denies an agent start, with a short reason, when the model settings file is broken (the reason names the file and the problem; see "Model settings" in the skill), or when:
 
 - `subagent_type` is `fork`
 - `model` is missing and the agent type is a built-in type (`general-purpose`, `Explore`, `Plan`) or a defined type whose definition sets no model or `model: inherit`. An agent whose definition sets a model counts as pinned: this plugin's agents, the project's `.claude/agents/*.md` (read from the session `cwd`), `~/.claude/agents/*.md` and the newest installed version of every other plugin (`~/.claude/plugins/cache/*/*/<version>/agents`). A type with no known definition is allowed. The plugin prefix of an agent name is the `name` in `.claude-plugin/plugin.json`, not the folder name (the cache folder is a version number)

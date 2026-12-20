@@ -68,11 +68,35 @@ answer, use one PR per feature. Read `references/pr-strategy.md` when you brief 
 
 - **One PR per feature (Recommended).** A feature may hold many small tasks. Workers build
   them one after another on one feature branch and push it, but open no PR per task. At
-  the end a Sonnet runner runs `/code-review high` on the branch commits, a fix worker clears the
+  the end a review runner runs `/code-review high` on the branch commits, a fix worker clears the
   findings, and then the PR opens. A one-way door (dropping a column or table, deleting or
   rewriting data, a destructive production migration) gets its own PR, so that merging it
   is a deliberate commitment.
 - **One PR per task.** Each task has its own branch, PR and review rounds.
+
+## Model settings
+
+The settings say which model each kind of task uses, so the models change without editing
+this plugin. `settings.py` prints the merged result and where each value came from. Read it
+at launch and use only those values.
+
+```json
+{
+  "models": { "lookup": "haiku", "worker": "sonnet", "review": "sonnet", "fix": "sonnet",
+              "escalation": "opus", "oneWayDoor": "opus" },
+  "handoff": { "skill": null, "roles": [] }
+}
+```
+
+This shows the defaults. Files, lowest priority first: the defaults, `~/.claude/orchestrator-settings.json`,
+then `.claude/orchestrator-settings.json` in the project's main checkout (the same project rule
+as the priorities file). A key in a later file wins; a missing file changes nothing. A broken
+file stops the launch: tell me the message and do not guess. Roles: `lookup` (read-only lookups,
+scouts), `worker` (code workers, test writing, the duplication pass), `review` (the
+`/code-review` and `/simplify` runner), `fix` (a worker that clears review findings),
+`escalation` (after a failure signal), `oneWayDoor` (destructive or production work). A value
+is any model value that the Agent tool accepts. `handoff.skill` is a skill tried first for the
+roles in `handoff.roles` (for example `athena-handoff` for `worker` and `lookup`).
 
 ## Models and cost
 
@@ -87,16 +111,23 @@ answer, use one PR per feature. Read `references/pr-strategy.md` when you brief 
   short main thread is what keeps the advisor cheap.
 - **Agent types.** Use a project specialist when one fits. Otherwise use
   `orchestrator:worker` for code and `orchestrator:scout` for lookups; they start with far
-  less context than `general-purpose`. Worker and scout have default models (Sonnet and
-  Haiku), and you override them per task. Use `general-purpose` only for tasks that need
+  less context than `general-purpose`. Their frontmatter models are only defaults: pass
+  `model` from the settings on every call. Use `general-purpose` only for tasks that need
   MCP tools (cloud accounts, trackers, browsers), which those two lack.
-- **Sonnet first.** Every worker and every review starts on `sonnet`. Lookups use `haiku`.
-  Move a task to `opus` only on a failure signal: CI fails twice on the same problem after
+- **Model settings.** Each kind of task has a role, and the settings name the model of each
+  role (see "Model settings" below). Below, "the `worker` model" means the model that the
+  settings name for the role `worker`. Never write a model name from memory.
+- **Cheapest first.** Every worker starts on the `worker` model, every review runner on the
+  `review` model, every fix worker on the `fix` model, and lookups on the `lookup` model.
+  Move a task to the `escalation` model only on a failure signal: CI fails twice on the same problem after
   a fix; a review finds an important bug in the fix for the same finding; the worker says
   it is stuck, or its claims do not match the PR or CI. One-way doors (production data
-  deletes or rewrites, destructive migrations, production deploys) start on `opus`. The
-  Opus agent starts from the pushed branch plus a short failure summary, not the earlier
+  deletes or rewrites, destructive migrations, production deploys) start on the `oneWayDoor`
+  model. The escalated agent starts from the pushed branch plus a short failure summary, not the earlier
   transcript. Never go above your own model.
+- **Handoff.** When `handoff.roles` lists the role of a task, try `handoff.skill` first (load
+  the skill and follow it). If the handoff fails or is refused, start the agent on the model
+  of that role instead, and say so in one line.
 - **Always set `model`** on every Agent call, `general-purpose` included, so the agent never
   silently inherits your model. The brief names the model with a one-line reason. Never use
   `subagent_type: "fork"`: a fork always runs on your model.
@@ -131,7 +162,7 @@ answer, use one PR per feature. Read `references/pr-strategy.md` when you brief 
 
 Each brief is the only context the worker gets. Include:
 
-- the goal, the repo, the priority, the tracker task id, and the model with a one-line
+- the goal, the repo, the priority, the tracker task id, and the model (from the settings) with a one-line
   reason;
 - what is known or ruled out, and the files or PRs to start from;
 - "Do not deploy, apply, run migrations, or force push. If one of those is needed, stop
@@ -162,7 +193,7 @@ Each brief is the only context the worker gets. Include:
   them into the brief). Name the method in the PR. In your report, give the file path and describe
   what the recording shows: motion, timing, flicker and the end state. I review the
   file.";
-- "Do not claim a `/code-review`; the orchestrator has a Sonnet runner do it. Run `/simplify` before the final
+- "Do not claim a `/code-review`; the orchestrator has a review runner do it. Run `/simplify` before the final
   push, and report whether it ran, or that you did the pass yourself because it forked and
   did not return.";
 - this checklist of mistakes that reviews keep finding (add the project's own recurring
@@ -223,8 +254,8 @@ Tasks live in a tracker, not in your head and not in the priorities file.
 
 ## At launch
 
-1. In one Bash call, run the sweep and the spend check:
-   `bash "<scripts>/sweep.sh" --orchestrator; python3 -I "<scripts>/spend.py" --current; python3 -I "<scripts>/spend.py" --trend`.
+1. In one Bash call, run the sweep, the model settings and the spend check:
+   `bash "<scripts>/sweep.sh" --orchestrator; python3 -I "<scripts>/settings.py"; python3 -I "<scripts>/spend.py" --current; python3 -I "<scripts>/spend.py" --trend`.
    No scout for the launch scan. Also read the open tasks from the tracker (see
    `references/tracker.md`).
 2. Read the priorities file. If it is missing or empty, take the priorities from the
@@ -249,8 +280,8 @@ Tasks live in a tracker, not in your head and not in the priorities file.
   `gh` calls, and read the tasks you report on, so the report and the tracker agree. Show
   the `SPEND:` line in the report.
 - **Review gate.** Never run `/code-review` in your own session: its reviewer agents
-  inherit your Opus model. Start a `general-purpose` agent with `model: "sonnet"` that runs
-  `/code-review high <range>` and returns the findings. Use an Opus runner only for a
+  inherit your Opus model. Start a `general-purpose` agent on the `review` model that runs
+  `/code-review high <range>` and returns the findings. Use the `escalation` model for the runner only for a
   one-way door or after a failure signal. Never hand the review to a worker: its
   `/code-review` forks and returns too late, so never take its claim.
   Review and `/simplify` run on commits, not on the PR as a whole. Every round, the first
@@ -263,12 +294,12 @@ Tasks live in a tracker, not in your head and not in the priorities file.
   against the whole repo, not only the diff (search for similar functions, components,
   queries and tests), and to flag duplication and bloat (dead code, unused exports,
   needless layers, oversized files) as findings.
-  Send the confirmed findings to a fix worker, `sonnet` unless a failure signal or a
-  one-way door says `opus`. The fix brief names the model with a one-line reason. The fix
+  Send the confirmed findings to a fix worker on the `fix` model, or the `escalation` model when a failure signal or a
+  one-way door says so. The fix brief names the model with a one-line reason. The fix
   worker clears the findings and runs `/simplify` on its own commits (the pass itself, if the
   skill forks and does not return, and says so).
   Before a PR goes to me, run one duplication pass over the whole PR diff (not the full
-  review): a `sonnet` runner that looks only for copies and dead code.
+  review): a `review` runner that looks only for copies and dead code.
   Later rounds run at `medium` effort, with no re-review after nit-only fixes, and at most
   2 rounds. After that, the PR goes to me with the remaining findings listed. Then a worker
   opens the draft PR, and the step label rules apply. A one-way-door part has its own
@@ -319,9 +350,9 @@ cause and one fix:
 - **Big file reads in the main thread**: output cost and context grow with each one.
   Fix: send the read to a `scout` and bring back the answer.
 - **Subagent cost above about half of the total** (in one session, helpers were 76%,
-  mostly Opus reviews and long workers): Fix: give lookups to `scout` on Haiku, set an
-  explicit model on every launch, run workers and reviews on Sonnet first (reviews through
-  a Sonnet runner), and slice briefs.
+  mostly Opus reviews and long workers): Fix: give lookups to `scout` on the `lookup` model, set an
+  explicit model on every launch, run workers and reviews on their cheaper models first (reviews through
+  a runner), and slice briefs.
 - **Many main-thread turns** (one session re-read a 235k context on 872 turns): each
   background notice is a full turn. Fix: keep 2 to 3 streams in flight and do not reply
   to a notice that changes nothing.
