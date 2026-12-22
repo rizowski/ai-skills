@@ -13,7 +13,7 @@ import { namesTask } from './match'
 import type { TrackedQuestion } from '../types'
 import { firstLine, MAX_QUESTIONS, notePrompt, noteReply, takePending, toEntry } from './questions'
 import { refreshAfterCommand, startPrStatus } from './prstatus'
-import { runSerial } from './refresh'
+import { later, runSerial } from './refresh'
 import type { Serial } from './refresh'
 import { age, errorLine, readNeedsYou, readReady } from './state'
 import { loadMcp } from './tasks'
@@ -151,7 +151,7 @@ const githubCache = async ($: EngineInterface, now: number): Promise<GithubCache
   try {
     const home = await $.env.get('HOME')
 
-    return home ? { dir: cacheDir(home), now, isForced: isReadForced, run: argv => $.process.run(argv, { timeoutMs: GH_TIMEOUT_MS }) } : undefined
+    return home ? { dir: cacheDir(home), now, isForced: isReadForced, onOwed: () => (isForced = true), run: argv => $.process.run(argv, { timeoutMs: GH_TIMEOUT_MS }) } : undefined
   } catch {
     return undefined
   }
@@ -239,9 +239,12 @@ const readTasksOnce = async ($: EngineInterface) => {
   try {
     const now = await $.clock.now()
     const { loaded, error, isAborted } = await readTasks($, now)
+    // A forced read that did not work is still owed.
+    if (!loaded) isForced ||= isReadForced
     if (!isAborted) await show($, loaded ? { loaded, error: null } : { error })
   } catch {
     // The clock or the view failed; the next period tries again.
+    isForced ||= isReadForced
   }
 }
 
@@ -280,11 +283,6 @@ let isReadForced = false
 /** Set by a write to the PRs or the ledger: the next read skips the saved PR rows. */
 let isStateStale = false
 
-const readLocal = async ($: EngineInterface) => {
-  await Promise.all([runSerial(taskReads, () => readTasksOnce($)), runSerial(ledgerReads, () => readLedgerOnce($))])
-}
-const readPrs = ($: EngineInterface) => runSerial(prReads, () => readPrsOnce($))
-
 /** Prunes the worker maps from the agent list, for when the Workers pane is not drawn. */
 const pruneWorkers = async ($: EngineInterface) => trackAgents(await $.agent.list(), await $.clock.now())
 
@@ -298,21 +296,19 @@ const pruneWorkers = async ($: EngineInterface) => trackAgents(await $.agent.lis
  * Never called by a draw. A draw shows the stored view at once, since a newer
  * draw cuts the calls of the one it replaces.
  */
-const refresh = async ($: EngineInterface, isAfterWrite = false): Promise<void> => {
-  if (isAfterWrite) isForced = true
-  await Promise.all([readLocal($), readPrs($)])
+const refresh = async ($: EngineInterface): Promise<void> => {
+  await Promise.all([
+    runSerial(taskReads, () => readTasksOnce($)),
+    runSerial(ledgerReads, () => readLedgerOnce($)),
+    runSerial(prReads, () => readPrsOnce($)),
+  ])
 }
 
-/**
- * Starts a refresh that a hook must not hold up (a tool call's result or the command's answer, say).
- * It runs from a timer, so no read is in flight when the hook's dispatch ends.
- */
+/** Starts a refresh that a hook must not hold up (a tool call's result or the command's answer, say). */
 const refreshLater = ($: EngineInterface, isAfterWrite: boolean) => {
-  try {
-    $.clock.after(0, () => void refresh($, isAfterWrite))
-  } catch {
-    // Without a timer the next period refreshes.
-  }
+  // Set here, so the write is not forgotten when the timer never fires.
+  if (isAfterWrite) isForced = true
+  later($, () => refresh($))
 }
 
 let tick: Timer | undefined
@@ -339,14 +335,8 @@ export const register: Register = (on, options) => {
       // Without timers the writes and the command still refresh.
     }
     void $.ui.open({ id: PANE, title: TITLE }).catch(() => undefined)
-    // Awaited: a read left running when this hook returns is cut short with the dispatch. The PRs
-    // are read from a timer, so the session does not wait for them. It does wait for a `github` task source.
-    await readLocal($)
-    try {
-      $.clock.after(0, () => void readPrs($))
-    } catch {
-      // Without a timer the next write or command reads them.
-    }
+    // From a timer, so the session waits for no tracker and no GitHub.
+    refreshLater($, false)
     if (isWorkerPane) {
       try {
         await $.command.register({ name: WORKERS_COMMAND, description: "Show this session's subagents in a pane" })
@@ -361,6 +351,14 @@ export const register: Register = (on, options) => {
 
     return next(e)
   })
+
+  // `/clear` and the like empty the view, and no session.start follows them.
+  on('classic.SessionStart', { source: ['clear', 'resume', 'fork'] }, async ($, e, next) => {
+    const result = await next(e)
+    refreshLater($, false)
+
+    return result
+  }).catch(($, e, next) => next(e))
 
   on('command.run', { command: COMMAND }, async $ => {
     await $.ui.open({ id: PANE, title: TITLE })
@@ -394,7 +392,7 @@ export const register: Register = (on, options) => {
       if (isStateWrite) isStateStale = true
       if (isTaskWrite || isStateWrite) refreshLater($, isTaskWrite)
     }
-    if (isPrStatus) void refreshAfterCommand($, e.command, e.agentId).catch(() => undefined)
+    if (isPrStatus) await refreshAfterCommand($, e.command, e.agentId).catch(() => undefined)
 
     return result
   }).catch(($, e, next) => next(e))
@@ -448,7 +446,11 @@ export const register: Register = (on, options) => {
   // plugin. The engine runs command hooks beneath hooks modules, so `next` has waited for it.
   on('classic.PostToolUse', { tool_name: 'AskUserQuestion' }, async ($, e, next) => {
     const result = await next(e)
-    if (e.agent_id === undefined) refreshLater($, false)
+    if (e.agent_id === undefined) {
+      // The answer can end the hold of a PR.
+      isStateStale = true
+      refreshLater($, false)
+    }
 
     return result
   }).catch(($, e, next) => next(e))

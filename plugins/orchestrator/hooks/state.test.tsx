@@ -729,6 +729,8 @@ for (const event of ['PostToolUse', 'PostToolUseFailure'] as const) {
     await clock.settle()
 
     expect(scripts(w)).toContain('ledger.py list --open --json')
+    // An answer can end the hold of a PR, which the saved rows do not know yet.
+    expect(prReads(w)).toEqual([event === 'PostToolUse' ? 'pr_ready.py status --json' : 'pr_ready.py status --json --max-age 120'])
     expect(await text($, 61)).not.toContain('Needs you')
   })
 }
@@ -745,15 +747,13 @@ test('a dialog of a subagent, or another tool, reads nothing', async ($, on) => 
   expect(w.calls).toEqual([])
 })
 
-test('a hung MCP call in session.start holds no question back, and the hook returns at the 20 s limit', async ($, on) => {
+test('session.start waits for no read, and a hung MCP call holds no question back', async ($, on) => {
   const w = world({ isMcpHung: true, open: [Q1] })
-  const { clock, run, started } = await begin($, on, w)
+  const { clock, run } = await begin($, on, w)
+  expect(run.isStarted).toBe(true)
   expect(await text($)).toContain('Needs you: isolation')
 
-  await clock.advance(19_000)
-  expect(run.isStarted).toBe(false)
-  await clock.advance(1_000)
-  await started
+  await clock.advance(20_000)
 
   const all = await text($, 61)
   expect(all).toContain('Could not read tasks (kanzo: no answer in 20 s)')
@@ -867,4 +867,19 @@ test('an empty pane says Loading until the first PR read has ended', async ($, o
   w.release?.()
   await clock.settle()
   expect(await text($, 61)).toBe('Nothing in progress.')
+})
+
+test('after /clear the pane reads every part again, with no period in between', async ($, on) => {
+  const w = world({ tasks: [DOING], open: [Q1] })
+  on('classic.SessionStart', () => ({}))
+  const { clock } = await start($, on, w)
+  w.calls.length = 0
+
+  await $.classic.SessionStart({ source: 'compact' } as never)
+  await clock.settle()
+  expect(scripts(w)).toEqual([])
+
+  await $.classic.SessionStart({ source: 'clear' } as never)
+  await clock.settle()
+  expect(scripts(w).sort()).toEqual(['ledger.py list --open --json', 'pr_ready.py status --json --max-age 120'])
 })
