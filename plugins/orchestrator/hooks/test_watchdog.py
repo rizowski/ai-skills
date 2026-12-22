@@ -547,6 +547,30 @@ class Sweep(unittest.TestCase):
         self.assertEqual((process.kill.call_count, process.terminate.call_count), (0, 0))
 
 
+class SweepForReal(unittest.TestCase):
+    def test_the_call_removes_an_idle_agent_tree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = os.path.join(os.path.realpath(tmp), "repo")
+            old = time.time() - 3 * 86400
+            env = dict(os.environ, GIT_COMMITTER_DATE="@%d +0000" % old, GIT_AUTHOR_DATE="@%d +0000" % old)
+
+            def git(*args):
+                return subprocess.run(["git", "-C", repo, "-c", "user.name=T", "-c", "user.email=t@example.com",
+                                       *args], check=True, capture_output=True, text=True, env=env).stdout
+
+            subprocess.run(["git", "init", "-q", "-b", "main", repo], check=True)
+            git("commit", "-q", "--allow-empty", "-m", "base")
+            tree = os.path.join(repo, ".claude", "worktrees", "agent-a1")
+            git("worktree", "add", "-q", "--detach", tree)
+            gitdir = subprocess.run(["git", "-C", tree, "rev-parse", "--absolute-git-dir"], check=True,
+                                    capture_output=True, text=True).stdout.strip()
+            for name in ("HEAD", "index"):
+                os.utime(os.path.join(gitdir, name), (old, old))
+            with mock.patch.dict(os.environ, {"ORCHESTRATOR_STATE_DIR": os.path.join(tmp, "state")}):
+                watchdog.run_sweep(repo, None)
+            self.assertFalse(os.path.exists(tree))
+
+
 class HookCommand(unittest.TestCase):
     def setUp(self):
         with open(os.path.join(HERE, "hooks.json")) as f:

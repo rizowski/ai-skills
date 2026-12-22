@@ -216,6 +216,14 @@ if [ "$HAVE_GH" = 1 ] && command -v python3 >/dev/null 2>&1; then
 fi
 echo "  ${WT_SWEEP:-worktree sweep: not run (needs gh and python3)}"
 
+# Work that worktree_sweep.py --stale saved before it removed a tree, so that it is not forgotten.
+RESCUES=$(git -C "$MAIN" for-each-ref --sort=-refname --sort=-committerdate --format='%(refname:short)' refs/heads/rescue/ 2>/dev/null)
+if [ -n "$RESCUES" ]; then
+  total=$(printf '%s\n' "$RESCUES" | wc -l | tr -d ' ')
+  newest=$(printf '%s\n' "$RESCUES" | head -n 3 | paste -sd, - | sed 's/,/, /g')
+  echo "  rescued work: $total rescue/* branches (newest: $newest); look with: git show --stat $(printf '%s\n' "$RESCUES" | head -n 1)"
+fi
+
 # One-line count of waiting items with no activity (followups.py). Fail soft; 25 s limit.
 FU_TIMEOUT=0
 if [ "$HAVE_GH" = 1 ] && command -v python3 >/dev/null 2>&1 && [ "$PROJECTS" = 1 ]; then
@@ -236,6 +244,7 @@ echo "UNPUSHED BRANCHES (no origin branch, or commits that origin does not have)
 n=0
 while IFS="$TAB" read -r br age; do
   if [ -z "$br" ] || [ "$br" = "$DEF" ]; then continue; fi
+  case "$br" in rescue/*) continue ;; esac # counted under WORKTREES
   if git -C "$MAIN" rev-parse --verify --quiet "refs/remotes/origin/$br" >/dev/null; then
     ahead=$(git -C "$MAIN" rev-list --count "origin/$br..$br" 2>/dev/null || echo 0)
     what="$ahead commits not on origin/$br"

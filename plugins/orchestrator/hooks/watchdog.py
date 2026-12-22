@@ -57,10 +57,10 @@ def repo_path(cwd, suffix):
 
 
 def run_sweep(cwd, parent):
-    """Remove stale agent worktrees. A failure, such as a sweep without --stale, is ignored.
+    """Remove stale agent worktrees. A failure of the sweep is ignored.
 
     This hook never kills the sweep, and when claude is gone it only stops waiting for it. The
-    sweep's own --budget can still cut a removal short."""
+    sweep's own --budget stops it between steps and never cuts a removal short."""
     script = os.path.join(os.path.dirname(HERE), "scripts", "worktree_sweep.py")
     try:
         process = subprocess.Popen([sys.executable, "-I", script, "--stale", "1", "--apply", "--quiet",

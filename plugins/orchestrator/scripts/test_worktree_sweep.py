@@ -57,7 +57,7 @@ def head_of(cwd):
                           capture_output=True, text=True).stdout.strip()
 
 
-class SweepTest(unittest.TestCase):
+class RepoFixture(unittest.TestCase):
     def setUp(self):
         self.tmp = os.path.realpath(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp, True)
@@ -136,6 +136,39 @@ class SweepTest(unittest.TestCase):
         return subprocess.run(["git", "-C", self.main, "branch", "--format=%(refname:short)"],
                               capture_output=True, text=True).stdout.split()
 
+    def age(self, root, days):
+        """Set the mtime of every file, link and folder under root to DAYS days ago (links not followed)."""
+        old = time.time() - days * 86400
+        for dirpath, dirnames, filenames in os.walk(root):
+            for n in filenames + dirnames:
+                os.utime(os.path.join(dirpath, n), (old, old), follow_symlinks=False)
+            os.utime(dirpath, (old, old))
+
+    def lock(self, path, reason):
+        git(self.main, "worktree", "lock", "--reason", reason, path)
+
+    def lock_reason(self, path):
+        trees = worktree_sweep.list_worktrees(self.main)
+        return next(w["locked"] for w in trees if os.path.realpath(w["path"]) == os.path.realpath(path))
+
+    def run_sweep(self, *args):
+        """(exit code, stdout) without asserting the code."""
+        self.set_prs()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = worktree_sweep.main_cli(["--repo", self.main, "--no-fetch", *args])
+        return code, out.getvalue()
+
+    def refs(self):
+        return subprocess.run(["git", "-C", self.main, "for-each-ref", "--format=%(refname)"],
+                              check=True, capture_output=True, text=True).stdout
+
+    def symbolic_head(self, path):
+        return subprocess.run(["git", "-C", path, "symbolic-ref", "-q", "HEAD"],
+                              capture_output=True, text=True).stdout.strip()
+
+
+class SweepTest(RepoFixture):
     def test_dry_run_changes_nothing(self):
         path, _ = self.worktree("agent-a1")
         out = self.sweep()
@@ -278,9 +311,6 @@ class SweepTest(unittest.TestCase):
             worktree_sweep.main_cli(["--repo", self.main, "--no-fetch"])
         self.assertFalse([c for c in calls if c[:1] == ("fetch",)])
 
-    def refs(self):
-        return subprocess.run(["git", "-C", self.main, "for-each-ref", "--format=%(refname)"],
-                              check=True, capture_output=True, text=True).stdout
 
     def test_open_pr_kept(self):
         path, _ = self.worktree("agent-a4", state="OPEN")
@@ -402,21 +432,7 @@ class SweepTest(unittest.TestCase):
 
     # Helpers for the safety tests.
 
-    def age(self, root, days):
-        """Set the mtime of every file, link and folder under root to DAYS days ago (links not followed)."""
-        old = time.time() - days * 86400
-        for dirpath, dirnames, filenames in os.walk(root):
-            for n in filenames + dirnames:
-                os.utime(os.path.join(dirpath, n), (old, old), follow_symlinks=False)
-            os.utime(dirpath, (old, old))
 
-    def run_sweep(self, *args):
-        """(exit code, stdout) without asserting the code."""
-        self.set_prs()
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
-            code = worktree_sweep.main_cli(["--repo", self.main, "--no-fetch", *args])
-        return code, out.getvalue()
 
     # Orphans.
 
@@ -479,12 +495,7 @@ class SweepTest(unittest.TestCase):
 
     # Locks and --done.
 
-    def lock(self, path, reason):
-        git(self.main, "worktree", "lock", "--reason", reason, path)
 
-    def lock_reason(self, path):
-        trees = worktree_sweep.list_worktrees(self.main)
-        return next(w["locked"] for w in trees if os.path.realpath(w["path"]) == os.path.realpath(path))
 
     def test_session_lock_keeps_tree_in_general_sweep(self):
         path, _ = self.worktree("agent-s1", state=None)
@@ -664,9 +675,6 @@ class SweepTest(unittest.TestCase):
 
     # remove() leaves a refused tree exactly as it was.
 
-    def symbolic_head(self, path):
-        return subprocess.run(["git", "-C", path, "symbolic-ref", "-q", "HEAD"],
-                              capture_output=True, text=True).stdout.strip()
 
     def test_refused_removal_restores_lock_and_branch(self):
         path, branch = self.worktree("agent-r1", state=None)
@@ -789,6 +797,597 @@ class SweepTest(unittest.TestCase):
         os.utime(orphan, None)  # the root folder alone
         out = self.sweep("--apply", "--orphans")
         self.assertTrue(os.path.isdir(orphan), out)
+
+
+def out_of(cwd, *args):
+    return subprocess.run(["git", "-C", cwd, *args], check=True, capture_output=True, text=True).stdout
+
+
+def write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(text)
+
+
+OLD_DAYS = 30
+
+
+class StaleFixture(RepoFixture):
+    """Agent trees whose commits, HEAD, index and files are all OLD_DAYS old."""
+
+    def setUp(self):
+        stamp = f"@{int(time.time()) - OLD_DAYS * 86400} +0000"
+        dates = mock.patch.dict(os.environ, {"GIT_AUTHOR_DATE": stamp, "GIT_COMMITTER_DATE": stamp})
+        dates.start()
+        self.addCleanup(dates.stop)
+        super().setUp()
+
+    def agent(self, name="agent-a1", branch=True, path=None):
+        """A worktree with a pushed HEAD (the base commit), detached when branch is False."""
+        path = path or os.path.join(self.main, ".claude", "worktrees", name)
+        extra = ["-b", f"worktree-{name}"] if branch else ["--detach"]
+        git(self.main, "worktree", "add", "-q", *extra, path)
+        return path
+
+    def gitdir(self, path):
+        return out_of(path, "rev-parse", "--absolute-git-dir").strip()
+
+    def old(self, path):
+        """Make the whole tree and its HEAD and index look untouched."""
+        self.age(path, OLD_DAYS)
+        stamp = time.time() - OLD_DAYS * 86400
+        for name in ("HEAD", "index"):
+            os.utime(os.path.join(self.gitdir(path), name), (stamp, stamp))
+
+    def stale(self, *args, code=0):
+        got, out = self.run_sweep("--stale", "1", *args)
+        self.assertEqual(got, code, out)
+        return out
+
+    def apply(self):
+        return self.stale("--apply")
+
+    def rev(self, name):
+        return out_of(self.main, "rev-parse", name).strip()
+
+    def show(self, spec):
+        return out_of(self.main, "show", spec)
+
+    def exists(self, branch):
+        return branch in self.branches()
+
+    def files_of(self, ref):
+        return out_of(self.main, "ls-tree", "-r", "--name-only", ref).split()
+
+    def read(self, path):
+        with open(path) as f:
+            return f.read()
+
+    def state_of_repo(self):
+        return (self.refs(), out_of(self.main, "for-each-ref"), out_of(self.main, "worktree", "list", "--porcelain"))
+
+    def assert_kept(self, path, *texts):
+        out = self.apply()
+        self.assertTrue(os.path.isdir(path), out)
+        self.assertIn("KEEP", out)
+        for text in texts:
+            self.assertIn(text, out)
+        return out
+
+
+class StaleTest(StaleFixture):
+    def test_dirty_tree_is_rescued_then_removed(self):
+        tree = self.agent()
+        write(os.path.join(tree, "base.txt"), "edited\n")
+        write(os.path.join(tree, "new.txt"), "draft\n")
+        self.old(tree)
+        head = head_of(tree)
+        out = self.apply()
+        self.assertFalse(os.path.exists(tree), out)
+        self.assertEqual(self.show("rescue/agent-a1:new.txt"), "draft\n")
+        self.assertEqual(self.show("rescue/agent-a1:base.txt"), "edited\n")
+        self.assertEqual(self.rev("rescue/agent-a1^"), head)
+        message = self.show("rescue/agent-a1").split("diff --git")[0]
+        self.assertIn("agent-a1", message)
+        self.assertIn(time.strftime("%Y-%m-%d"), message)
+        self.assertIn("rescue/agent-a1", out)
+        self.assertIn("removed 1, rescued 1, kept 0", out)
+        self.assertIn("worktree-agent-a1", self.branches())  # never deletes a branch
+
+    def test_deleted_and_staged_ignored_files_are_rescued(self):
+        self.ignore("*.gen")
+        tree = self.agent()
+        os.remove(os.path.join(tree, "base.txt"))
+        write(os.path.join(tree, "forced.gen"), "keep me\n")
+        git(tree, "add", "-f", "forced.gen")
+        write(os.path.join(tree, "dir with space/caf\u00e9.txt"), "x\n")
+        self.old(tree)
+        out = self.apply()
+        self.assertFalse(os.path.exists(tree), out)
+        self.assertEqual(self.show("rescue/agent-a1:forced.gen"), "keep me\n")
+        self.assertNotIn("base.txt", self.files_of("rescue/agent-a1"))
+        self.assertEqual(self.show("rescue/agent-a1:dir with space/caf\u00e9.txt"), "x\n")
+
+    def test_clean_pushed_tree_needs_no_rescue(self):
+        tree = self.agent()
+        self.old(tree)
+        out = self.apply()
+        self.assertFalse(os.path.exists(tree), out)
+        self.assertFalse([b for b in self.branches() if b.startswith("rescue/")])
+        self.assertIn("removed 1, rescued 0, kept 0", out)
+
+    def test_detached_unpushed_commit_survives(self):
+        tree = self.agent(branch=False)
+        self.commit(tree, "work.txt")
+        head = head_of(tree)
+        self.old(tree)
+        out = self.apply()
+        self.assertFalse(os.path.exists(tree), out)
+        self.assertEqual(self.rev("rescue/agent-a1"), head)
+
+    def test_unpushed_commit_on_a_branch_needs_no_rescue(self):
+        tree = self.agent()
+        self.commit(tree, "work.txt")
+        head = head_of(tree)
+        self.old(tree)
+        self.apply()
+        self.assertFalse(os.path.exists(tree))
+        self.assertEqual(self.rev("worktree-agent-a1"), head)
+        self.assertFalse(self.exists("rescue/agent-a1"))
+
+    def test_existing_rescue_branch_is_untouched(self):
+        git(self.main, "branch", "rescue/agent-a1", "HEAD")
+        old = self.rev("rescue/agent-a1")
+        tree = self.agent()
+        write(os.path.join(tree, "new.txt"), "draft\n")
+        self.old(tree)
+        self.apply()
+        self.assertEqual((self.rev("rescue/agent-a1"), self.exists("rescue/agent-a1-2")), (old, True))
+        self.assertFalse(os.path.exists(tree))
+
+    def test_all_rescue_names_taken_keeps_the_tree(self):
+        for suffix in ["", *[f"-{n}" for n in range(2, 10)]]:
+            git(self.main, "branch", f"rescue/agent-a1{suffix}", "HEAD")
+        tree = self.agent()
+        write(os.path.join(tree, "new.txt"), "draft\n")
+        self.old(tree)
+        self.assert_kept(tree, "rescue failed")
+
+    def test_the_same_rescue_is_not_made_twice(self):
+        tree = self.agent()
+        write(os.path.join(tree, "new.txt"), "draft\n")
+        self.old(tree)
+        wt = worktree_sweep.list_worktrees(self.main)[1]
+        self.assertEqual(worktree_sweep.rescue(wt), ("rescue/agent-a1", None))
+        self.assertEqual(worktree_sweep.rescue(wt), ("rescue/agent-a1", None))
+        self.assertFalse(self.exists("rescue/agent-a1-2"))
+
+    def test_rescue_needs_no_identity_runs_no_hook_and_leaves_the_tree_alone(self):
+        tree = self.agent()
+        write(os.path.join(tree, "base.txt"), "staged\n")
+        git(tree, "add", "base.txt")
+        write(os.path.join(tree, "new.txt"), "draft\n")
+        git(self.main, "config", "--unset", "user.email")
+        git(self.main, "config", "--unset", "user.name")
+        git(self.main, "config", "user.useConfigOnly", "true")
+        git(self.main, "config", "commit.gpgsign", "true")
+        git(self.main, "config", "gpg.program", "false")
+        ran = os.path.join(self.tmp, "hook-ran")
+        for name in ("pre-commit", "post-index-change", "reference-transaction"):
+            hook = os.path.join(self.main, ".git", "hooks", name)
+            write(hook, f"#!/bin/sh\ntouch '{ran}'\n")
+            os.chmod(hook, 0o755)
+        self.old(tree)
+        index = os.path.join(self.gitdir(tree), "index")
+        with open(index, "rb") as f:
+            before = f.read()
+        config = self.read(os.path.join(self.main, ".git", "config"))
+        wt = worktree_sweep.list_worktrees(self.main)[1]
+        with mock.patch.dict(os.environ, {"HOME": os.path.join(self.tmp, "nohome"),
+                                          "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}):
+            self.assertEqual(worktree_sweep.rescue(wt), ("rescue/agent-a1", None))
+        with open(index, "rb") as f:
+            self.assertEqual(f.read(), before)
+        self.assertEqual(self.read(os.path.join(self.main, ".git", "config")), config)
+        self.assertFalse(os.path.exists(ran))
+        self.assertEqual(out_of(tree, "--no-optional-locks", "status", "--porcelain").splitlines(),
+                         ["M  base.txt", "?? new.txt"])
+        self.assertEqual(self.show("rescue/agent-a1:base.txt"), "staged\n")
+
+    def test_rescue_that_cannot_be_verified_keeps_the_tree(self):
+        tree = self.agent()
+        write(os.path.join(tree, "new.txt"), "draft\n")
+        self.old(tree)
+        with mock.patch.object(worktree_sweep, "tree_holds", return_value=False):
+            self.assert_kept(tree, "rescue failed")
+
+    # Candidates.
+
+    def test_is_agent_tree(self):
+        yes = os.path.join(self.tmp, "r", ".claude", "worktrees", "agent-x")
+        self.assertTrue(worktree_sweep.is_agent_tree(yes))
+        for no in ("r/.claude/worktrees/preview", "r/.claude/worktrees/x/agent-y", "r/worktrees/agent-x",
+                   ".claude/worktrees/repo/agent-x", "r/repo-preview"):
+            self.assertFalse(worktree_sweep.is_agent_tree(os.path.join(self.tmp, no)), no)
+
+    def test_user_worktree_is_never_a_candidate(self):
+        preview = self.agent("preview", path=os.path.join(self.tmp, "repo-preview"))
+        named = self.agent("named", path=os.path.join(self.main, ".claude", "worktrees", "named"))
+        self.old(preview)
+        self.old(named)
+        out = self.apply()
+        self.assertTrue(os.path.isdir(preview) and os.path.isdir(named), out)
+        self.assertNotIn("repo-preview", out)
+        self.assertIn("removed 0, rescued 0, kept 0", out)
+
+    def test_no_gh_call_no_orphan_and_no_prune(self):
+        orphan = os.path.join(self.main, ".claude", "worktrees", "agent-gone")
+        os.makedirs(orphan)
+        self.age(orphan, OLD_DAYS)
+        missing = self.agent("agent-missing", branch=False)
+        shutil.rmtree(missing)
+        tree = self.agent()
+        self.old(tree)
+        out = self.apply()
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "calls.log")), out)
+        self.assertTrue(os.path.isdir(orphan))
+        self.assertNotIn("ORPHAN", out)
+        self.assertIn("agent-missing", out_of(self.main, "worktree", "list"))  # not pruned
+
+    def test_file_edited_an_hour_ago_keeps_the_tree(self):
+        tree = self.agent()
+        write(os.path.join(tree, "new.txt"), "draft\n")
+        self.old(tree)
+        hour = time.time() - 3600
+        os.utime(os.path.join(tree, "new.txt"), (hour, hour))
+        self.assert_kept(tree, "worked on")
+
+    def test_fresh_deletion_keeps_the_tree(self):
+        tree = self.agent()
+        self.old(tree)
+        os.remove(os.path.join(tree, "base.txt"))
+        self.assert_kept(tree, "worked on")
+
+    def test_no_readable_time_keeps_the_tree(self):
+        tree = self.agent()
+        self.old(tree)
+        with mock.patch.object(worktree_sweep, "last_touched", return_value=None):
+            self.assert_kept(tree, "cannot tell when")
+
+    def test_agent_lock_with_a_live_pid_does_not_keep(self):
+        tree = self.agent()
+        self.old(tree)
+        self.lock(tree, f"claude agent agent-a1 (pid {os.getpid()} start 0)")
+        out = self.apply()
+        self.assertFalse(os.path.exists(tree), out)
+
+    def test_other_locks_keep(self):
+        tree = self.agent()
+        self.old(tree)
+        self.lock(tree, "on a USB disk")
+        self.assert_kept(tree, "locked by something other")
+        git(self.main, "worktree", "unlock", tree)
+        git(self.main, "worktree", "lock", tree)
+        self.assert_kept(tree, "locked by something other")
+
+    def test_process_inside_or_no_lsof_keeps(self):
+        tree = self.agent()
+        self.old(tree)
+        with mock.patch.object(worktree_sweep, "busy_dirs", return_value=[os.path.join(tree, "sub")]):
+            self.assert_kept(tree, "working directory inside")
+        with mock.patch.object(worktree_sweep, "busy_dirs", return_value=None):
+            self.assert_kept(tree, "lsof failed")
+
+    def test_stale_goes_with_no_other_mode(self):
+        for extra in (["--done", "x"], ["--idle", "1"], ["--include-locked"], ["--apply", "--orphans"]):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as stop:
+                worktree_sweep.main_cli(["--repo", self.main, "--stale", "1", *extra])
+            self.assertEqual(stop.exception.code, 2)
+        for days in ("-1", "nan"):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                worktree_sweep.main_cli(["--repo", self.main, "--stale", days])
+
+    def test_dry_run_changes_nothing(self):
+        dirty = self.agent("agent-a1")
+        write(os.path.join(dirty, "new.txt"), "draft\n")
+        detached = self.agent("agent-a2", branch=False)
+        self.commit(detached, "work.txt")
+        for tree in (dirty, detached):
+            self.old(tree)
+        os.utime(os.path.join(dirty, "base.txt"))  # a stale stat: a plain status would rewrite the index
+        stamp = time.time() - OLD_DAYS * 86400
+        index = os.path.join(self.gitdir(dirty), "index")
+        os.utime(index, (stamp, stamp))
+        before = self.state_of_repo(), os.stat(index).st_mtime_ns
+        out = self.stale()
+        self.assertEqual((self.state_of_repo(), os.stat(index).st_mtime_ns), before)
+        self.assertTrue(os.path.isdir(dirty) and os.path.isdir(detached))
+        self.assertIn("2 removable, 2 of them after a rescue, 0 kept", out)
+        self.assertIn("rescue/agent-a2", out)
+
+    def test_oldest_tree_goes_first(self):
+        newer, older = self.agent("agent-a1"), self.agent("agent-a2")
+        self.old(newer)
+        self.age(older, 60)
+        stamp = time.time() - 60 * 86400
+        for name in ("HEAD", "index"):
+            os.utime(os.path.join(self.gitdir(older), name), (stamp, stamp))
+        real = worktree_sweep.last_touched
+        with mock.patch.object(worktree_sweep, "last_touched",
+                               lambda p, h: real(p, h) if p == newer else stamp):
+            out = self.stale()
+        self.assertLess(out.index("agent-a2"), out.index("agent-a1 "))
+
+    # Ignored files.
+
+    def test_own_env_file_keeps_the_tree(self):
+        self.ignore(".env")
+        write(os.path.join(self.main, ".env"), "A=1\n")
+        tree = self.agent()
+        write(os.path.join(tree, ".env"), "A=2\n")
+        self.old(tree)
+        self.assert_kept(tree, "differ from the main checkout: .env")
+        write(os.path.join(tree, ".env"), "A=1\n")
+        self.old(tree)
+        out = self.apply()
+        self.assertFalse(os.path.exists(tree), out)
+        self.assertFalse(self.exists("rescue/agent-a1"))
+
+    def test_other_ignored_file_keeps_and_junk_and_worker_pids_go(self):
+        self.ignore("node_modules/", "*.secret", ".worker-pids/", "local/")
+        tree = self.agent()
+        self.touch(tree, "node_modules/p/i.js", ".worker-pids/123", "a.secret")
+        self.old(tree)
+        self.assert_kept(tree, "differ from the main checkout: a.secret")
+        os.remove(os.path.join(tree, "a.secret"))
+        self.touch(tree, "local/own.txt")
+        self.old(tree)
+        self.assert_kept(tree, "local/own.txt")
+        self.touch(self.main, "local/own.txt")  # now equal to main's copy
+        out = self.apply()
+        self.assertFalse(os.path.exists(tree), out)
+
+    def test_main_copy_that_links_into_the_tree_does_not_count(self):
+        self.ignore(".env")
+        tree = self.agent()
+        write(os.path.join(tree, ".env"), "A=1\n")
+        os.symlink(os.path.join(tree, ".env"), os.path.join(self.main, ".env"))
+        self.old(tree)
+        self.assert_kept(tree, ".env")
+
+    def test_untracked_worker_pids_is_not_rescued(self):
+        tree = self.agent()
+        self.touch(tree, ".worker-pids/123")
+        self.old(tree)
+        out = self.apply()
+        self.assertFalse(os.path.exists(tree), out)
+        self.assertFalse(self.exists("rescue/agent-a1"))
+
+    def test_ignored_files_never_enter_a_rescue(self):
+        self.ignore(".env", "*.log")
+        write(os.path.join(self.main, ".env"), "A=1\n")
+        tree = self.agent()
+        write(os.path.join(tree, ".env"), "A=1\n")
+        self.touch(tree, "run.log", "new.txt")
+        self.old(tree)
+        self.apply()
+        self.assertEqual(self.files_of("rescue/agent-a1"), ["base.txt", "new.txt"])
+
+    def test_file_turned_folder_brings_no_ignored_file_into_the_rescue(self):
+        self.ignore("*.log")
+        tree = self.agent()
+        os.remove(os.path.join(tree, "base.txt"))
+        self.touch(tree, "base.txt/new.txt", "base.txt/run.log")
+        self.old(tree)
+        out = self.apply()
+        self.assertFalse(os.path.exists(tree), out)
+        self.assertEqual(self.files_of("rescue/agent-a1"), ["base.txt/new.txt"])
+
+    # Untracked and tracked .env and database files.
+
+    def test_untracked_env_equal_to_main_is_left_out_of_the_rescue(self):
+        write(os.path.join(self.main, ".env"), "A=1\n")
+        tree = self.agent()
+        write(os.path.join(tree, ".env"), "A=1\n")
+        write(os.path.join(tree, "new.txt"), "draft\n")
+        self.old(tree)
+        out = self.apply()
+        self.assertFalse(os.path.exists(tree), out)
+        self.assertEqual(self.files_of("rescue/agent-a1"), ["base.txt", "new.txt"])
+
+    def test_untracked_database_that_differs_keeps(self):
+        tree = self.agent()
+        self.touch(tree, "local.sqlite3", "new.txt")
+        self.old(tree)
+        self.assert_kept(tree, "local.sqlite3")
+        self.assertFalse(self.exists("rescue/agent-a1"))
+
+    def test_edited_tracked_env_keeps(self):
+        self.commit(self.main, ".env.example")
+        git(self.main, "push", "-q", "origin", "main")
+        tree = self.agent()
+        write(os.path.join(tree, ".env.example"), "changed\n")
+        self.old(tree)
+        self.assert_kept(tree, ".env.example")
+
+    # States that a rescue commit cannot hold.
+
+    def test_operation_in_progress_keeps(self):
+        tree = self.agent()
+        self.old(tree)
+        head = head_of(tree)
+        for name, what in (("MERGE_HEAD", "merge"), ("CHERRY_PICK_HEAD", "cherry-pick"),
+                           ("REVERT_HEAD", "revert"), ("BISECT_LOG", "bisect")):
+            write(os.path.join(self.gitdir(tree), name), head + "\n")
+            self.assert_kept(tree, f"a {what} is in progress")
+            os.remove(os.path.join(self.gitdir(tree), name))
+        for name in ("rebase-merge", "rebase-apply"):
+            os.makedirs(os.path.join(self.gitdir(tree), name))
+            self.assert_kept(tree, "a rebase is in progress")
+            os.rmdir(os.path.join(self.gitdir(tree), name))
+
+    def test_nested_repo_keeps(self):
+        tree = self.agent()
+        nested = os.path.join(tree, "vendor", "lib")
+        subprocess.run(["git", "init", "-q", nested], check=True)
+        self.old(tree)
+        self.assert_kept(tree, "nested git repo or submodule: vendor/lib")
+
+    def test_nested_repo_inside_junk_keeps(self):
+        self.ignore("dist/")
+        tree = self.agent()
+        subprocess.run(["git", "init", "-q", os.path.join(tree, "dist", "pages")], check=True)
+        self.old(tree)
+        self.assert_kept(tree, "nested git repo or submodule")
+
+    def test_initialized_submodule_keeps(self):
+        lib = os.path.join(self.tmp, "lib")
+        subprocess.run(["git", "init", "-q", "-b", "main", lib], check=True)
+        git(lib, "config", "user.email", "t@example.com")
+        git(lib, "config", "user.name", "T")
+        self.commit(lib, "lib.txt")
+        git(self.main, "-c", "protocol.file.allow=always", "submodule", "add", "-q", lib, "lib")
+        git(self.main, "commit", "-q", "-m", "lib")
+        git(self.main, "push", "-q", "origin", "main")
+        tree = self.agent()
+        git(tree, "-c", "protocol.file.allow=always", "submodule", "update", "-q", "--init")
+        self.old(tree)
+        self.assert_kept(tree, "submodule")
+        git(tree, "submodule", "deinit", "-q", "-f", "lib")  # its git folder stays with the tree
+        self.old(tree)
+        self.assert_kept(tree, "submodule")
+
+    def test_hidden_index_flags_keep(self):
+        for n, flag in enumerate(("--assume-unchanged", "--skip-worktree")):
+            tree = self.agent(f"agent-f{n}")
+            git(tree, "update-index", flag, "base.txt")
+            write(os.path.join(tree, "base.txt"), "hidden\n")
+            self.old(tree)
+            self.assert_kept(tree, "hide changes")
+
+    def test_staged_content_that_is_nowhere_else_keeps(self):
+        tree = self.agent()
+        write(os.path.join(tree, "base.txt"), "staged\n")
+        git(tree, "add", "base.txt")
+        write(os.path.join(tree, "base.txt"), "base.txt")  # back to HEAD's content
+        self.old(tree)
+        self.assert_kept(tree, "staged content")
+        write(os.path.join(tree, "base.txt"), "third\n")
+        self.old(tree)
+        self.assert_kept(tree, "staged content")
+        git(tree, "reset", "-q")
+        write(os.path.join(tree, "gone.txt"), "only staged\n")
+        git(tree, "add", "gone.txt")
+        os.remove(os.path.join(tree, "gone.txt"))
+        self.old(tree)
+        self.assert_kept(tree, "staged content")
+
+    def test_unmerged_files_keep(self):
+        tree = self.agent()
+        write(os.path.join(tree, "base.txt"), "mine\n")
+        git(tree, "stash", "-q")
+        write(os.path.join(tree, "base.txt"), "theirs\n")
+        git(tree, "commit", "-q", "-am", "theirs")
+        subprocess.run(["git", "-C", tree, "stash", "pop", "-q"], capture_output=True)
+        self.old(tree)
+        self.assert_kept(tree, "unmerged")
+
+    # The check just before the removal.
+
+    def during_rescue(self, change, *texts, head_only=False):
+        tree = self.agent(branch=not head_only)
+        write(os.path.join(tree, "new.txt"), "draft\n")
+        self.old(tree)
+        real = worktree_sweep.rescue
+
+        def rescue_then_change(wt, *args, **kw):
+            result = real(wt, *args, **kw)
+            change(tree)
+            return result
+
+        with mock.patch.object(worktree_sweep, "rescue", rescue_then_change):
+            out = self.assert_kept(tree, "changed while", "rescue/agent-a1", *texts)
+        self.assertEqual(self.show("rescue/agent-a1:new.txt"), "draft\n")
+        return tree, out
+
+    def test_file_changed_during_the_rescue_keeps(self):
+        self.during_rescue(lambda t: write(os.path.join(t, "new.txt"), "newer\n"))
+
+    def test_new_file_during_the_rescue_keeps(self):
+        self.during_rescue(lambda t: write(os.path.join(t, "late.txt"), "x\n"))
+
+    def test_commit_during_the_rescue_keeps(self):
+        self.during_rescue(lambda t: git(t, "commit", "-q", "--allow-empty", "-m", "late"))
+
+    def test_lock_during_the_rescue_keeps(self):
+        tree, _ = self.during_rescue(lambda t: self.lock(t, "claude agent late"))
+        self.assertEqual(self.lock_reason(tree), "claude agent late")
+
+    def test_rescue_branch_lost_before_the_removal_keeps(self):
+        tree = self.agent()
+        write(os.path.join(tree, "new.txt"), "draft\n")
+        self.old(tree)
+        real = worktree_sweep.rescue
+
+        def rescue_then_drop(wt, *args, **kw):
+            result = real(wt, *args, **kw)
+            git(self.main, "branch", "-q", "-D", result[0])
+            return result
+
+        with mock.patch.object(worktree_sweep, "rescue", rescue_then_drop):
+            self.assert_kept(tree, "changed while")
+
+    def test_process_arriving_before_the_removal_keeps(self):
+        for late in (lambda tree: [tree], lambda tree: None):
+            tree = self.agent(f"agent-{'b' if late('x') else 'c'}")
+            self.old(tree)
+            with mock.patch.object(worktree_sweep, "busy_dirs", side_effect=[[], late(tree)]):
+                self.assert_kept(tree, "changed while")
+            git(self.main, "worktree", "remove", tree)
+
+    def test_failed_removal_puts_the_lock_back(self):
+        tree = self.agent()
+        self.old(tree)
+        reason = "claude agent agent-a1"
+        self.lock(tree, reason)
+        self.wrap_git('*"worktree remove"*) exit 1 ;;')
+        self.assert_kept(tree, "refused")
+        self.assertEqual(self.lock_reason(tree), reason)
+
+    # The budget never stops a removal.
+
+    def wrap_git(self, case):
+        """Put a `git` first on PATH that does `case` and then runs the real git."""
+        real = shutil.which("git", path=os.environ["PATH"].split(os.pathsep, 1)[1])
+        path = os.path.join(self.bin, "git")
+        with open(path, "w") as f:
+            f.write(f'#!/bin/sh\ncase "$*" in {case} esac\nexec "{real}" "$@"\n')
+        os.chmod(path, 0o755)
+
+    def test_slow_removal_outlasts_the_budget(self):
+        first, second = self.agent("agent-a1"), self.agent("agent-a2")
+        for tree in (first, second):
+            self.old(tree)
+            self.lock(tree, "claude agent x")
+        self.wrap_git('*"worktree remove"*) sleep 6 ;;')
+        out = self.stale("--apply", "--budget", "5", code=5)
+        self.assertEqual([os.path.exists(first), os.path.exists(second)].count(False), 1, out)
+        self.assertIn("removed 1, rescued 0", out)
+        self.assertIn("budget", out)
+
+    def test_slow_unlock_is_followed_by_the_removal(self):
+        tree = self.agent()
+        self.old(tree)
+        self.lock(tree, "claude agent x")
+        self.wrap_git('*"worktree unlock"*) sleep 6 ;;')
+        self.stale("--apply", "--budget", "5")
+        self.assertFalse(os.path.exists(tree))
+
+    def test_slow_removal_outlasts_the_budget_in_done_mode(self):
+        tree = self.agent()
+        self.wrap_git('*"worktree remove"*) sleep 6 ;;')
+        self.run_sweep("--apply", "--budget", "5", "--done", tree)
+        self.assertFalse(os.path.exists(tree))
 
 
 if __name__ == "__main__":

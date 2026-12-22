@@ -131,6 +131,21 @@ class Marker(Base):
             self.assertIn(text, out)
         self.assertNotIn("set -o", out)
 
+    def test_sweep_sh_names_the_rescue_branches(self):
+        repo, out = self.sweep_sh({})
+        self.assertNotIn("rescue", out.stdout)
+        git = ["git", "-C", repo, "-c", "user.name=T", "-c", "user.email=t@example.com"]
+        for n in range(1, 5):
+            env = dict(os.environ, GIT_COMMITTER_DATE="@%d +0000" % (1700000000 + n))
+            subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "c"], check=True, env=env)
+            subprocess.run([*git, "branch", "rescue/agent-a%d" % n], check=True)
+        _, out = self.sweep_sh({})
+        (line,) = [ln for ln in out.stdout.splitlines() if "rescued work" in ln]
+        self.assertIn("4 rescue/* branches", line)
+        self.assertIn("rescue/agent-a4, rescue/agent-a3, rescue/agent-a2", line)
+        self.assertNotIn("rescue/agent-a1", out.stdout)  # not listed as unpushed work either
+        self.assertIn("git show --stat rescue/agent-a4", line)
+
     def test_sweep_sh_reports_timeout(self):
         # A slow fake sweep and a short limit: the real time limit (timeout, gtimeout or the
         # python fallback) must stop it. The folder holds a copy of sweep.sh and fake scripts.
