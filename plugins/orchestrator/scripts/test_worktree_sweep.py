@@ -430,10 +430,6 @@ class SweepTest(RepoFixture):
         self.assertIn("dry run", out)
 
 
-    # Helpers for the safety tests.
-
-
-
     # Orphans.
 
     def test_orphan_parent_of_registered_tree_kept(self):
@@ -1552,6 +1548,221 @@ class StaleTest(StaleFixture):
         self.wrap_git('*"worktree remove"*) sleep 6 ;;')
         self.run_sweep("--apply", "--budget", "5", "--done", tree)
         self.assertFalse(os.path.exists(tree))
+
+
+class StaleReviewTest(StaleFixture):
+    """Findings of the independent review."""
+
+    wrap_git = StaleTest.wrap_git
+
+    # 1. A rescue never takes more than what was judged.
+
+    def emptied_path(self):
+        self.ignore(".env", "node_modules/", "*.log")
+        write(os.path.join(self.main, ".env"), "A=1\n")
+        tree = self.agent()
+        os.remove(os.path.join(tree, "base.txt"))
+        os.mkdir(os.path.join(tree, "base.txt"))
+        write(os.path.join(tree, ".env"), "A=1\n")
+        self.touch(tree, "node_modules/a.js", "r.log")
+        self.old(tree)
+        return tree
+
+    def test_file_turned_empty_folder_rescues_no_ignored_file(self):
+        tree = self.emptied_path()
+        out = self.apply()
+        self.assertFalse(os.path.exists(tree), out)
+        self.assertEqual(self.files_of("rescue/agent-a1"), [])
+
+    def test_rescue_commit_with_an_unmeant_path_keeps_the_tree(self):
+        tree = self.agent()
+        write(os.path.join(tree, "new.txt"), "draft\n")
+        self.old(tree)
+        real = worktree_sweep.rescue_commit
+
+        def with_extra(path, head, rels):
+            write(os.path.join(path, "extra.txt"), "x")
+            commit = real(path, head, [*rels, "extra.txt"])
+            os.remove(os.path.join(path, "extra.txt"))
+            return commit
+
+        with mock.patch.object(worktree_sweep, "rescue_commit", with_extra):
+            self.assert_kept(tree, "rescue failed", "extra.txt")
+        self.assertFalse(self.exists("rescue/agent-a1"))
+
+    # 2. Changes made while the last walk ran.
+
+    def during_second_walk(self, tree, change):
+        real, calls = worktree_sweep.nested_repo, []
+
+        def walk(path):
+            result = real(path)
+            calls.append(path)
+            if len(calls) == 2:
+                change()
+            return result
+
+        with mock.patch.object(worktree_sweep, "nested_repo", walk):
+            self.assert_kept(tree, "changed while")
+        self.assertEqual(len(calls), 2)
+
+    def test_new_file_in_a_dirty_tree_during_the_walk_keeps(self):
+        tree = self.agent()
+        write(os.path.join(tree, "new.txt"), "draft\n")
+        self.old(tree)
+        self.during_second_walk(tree, lambda: write(os.path.join(tree, "late.txt"), "late"))
+
+    def test_new_ignored_env_in_a_clean_tree_during_the_walk_keeps(self):
+        self.ignore(".env")
+        tree = self.agent()
+        self.old(tree)
+        self.during_second_walk(tree, lambda: write(os.path.join(tree, ".env"), "A=1\n"))
+
+    def test_checkout_and_commit_during_the_walk_keeps(self):
+        tree = self.agent()
+        self.old(tree)
+
+        def change():
+            git(tree, "checkout", "-q", "--detach")
+            git(tree, "commit", "-q", "--allow-empty", "-m", "late")
+
+        self.during_second_walk(tree, change)
+
+    # 3. A submodule folder that was never initialized.
+
+    def submodule_tree(self):
+        lib = os.path.join(self.tmp, "lib")
+        subprocess.run(["git", "init", "-q", "-b", "main", lib], check=True)
+        git(lib, "config", "user.email", "t@example.com")
+        git(lib, "config", "user.name", "T")
+        self.commit(lib, "lib.txt")
+        git(self.main, "-c", "protocol.file.allow=always", "submodule", "add", "-q", lib, "lib")
+        git(self.main, "commit", "-q", "-m", "lib")
+        git(self.main, "push", "-q", "origin", "main")
+        tree = self.agent()
+        self.old(tree)
+        return tree
+
+    def test_files_in_an_uninitialized_submodule_folder_keep(self):
+        tree = self.submodule_tree()
+        write(os.path.join(tree, "lib", "notes.txt"), "mine\n")
+        self.old(tree)
+        self.assertEqual(out_of(tree, "--no-optional-locks", "status", "--porcelain", "--ignored"), "")
+        self.assert_kept(tree, "submodule folder is not empty: lib")
+
+    def test_empty_uninitialized_submodule_folder_does_not_keep(self):
+        tree = self.submodule_tree()
+        out = self.apply()
+        self.assertFalse(os.path.exists(tree), out)
+
+    # 4. A removal that fails.
+
+    def read_only_junk(self, tree):
+        folder = os.path.join(tree, "node_modules", "pkg")
+        self.touch(tree, "node_modules/pkg/i.js")
+        self.old(tree)
+        os.chmod(folder, 0o555)
+        self.addCleanup(lambda: os.path.isdir(folder) and os.chmod(folder, 0o755))
+
+    def test_partly_removed_tree_is_reported_with_the_branch(self):
+        self.ignore("node_modules/")
+        for name, dirty, holder in (("agent-a1", True, "rescue/agent-a1"), ("agent-a2", False, "worktree-agent-a2")):
+            tree = self.agent(name)
+            if dirty:
+                write(os.path.join(tree, "new.txt"), "draft\n")
+            self.read_only_junk(tree)
+            self.lock(tree, "claude agent x")
+            out = self.apply()
+            self.assertNotIn(tree, out_of(self.main, "worktree", "list"))
+            self.assertIn(f"partly removed; folder left at {tree}", out)
+            self.assertIn(holder, out)
+            self.assertNotIn("kept as it was", out)
+
+    def test_partly_removed_detached_tree_names_a_branch_with_its_head(self):
+        self.ignore("node_modules/")
+        tree = self.agent(branch=False)
+        self.read_only_junk(tree)
+        out = self.apply()
+        self.assertIn("work is on refs/", out)
+
+    def test_failed_relock_is_reported(self):
+        tree = self.agent()
+        self.old(tree)
+        self.lock(tree, "claude agent x")
+        self.wrap_git('*"worktree remove"*|*"worktree lock"*) exit 1 ;;')
+        self.assert_kept(tree, "refused", "lock could not be put back")
+
+    # 5. .env and database names in any part of the path.
+
+    def test_untracked_file_in_an_env_folder(self):
+        tree = self.agent()
+        write(os.path.join(tree, ".env.d", "secret"), "s\n")
+        write(os.path.join(tree, "new.txt"), "draft\n")
+        self.old(tree)
+        self.assert_kept(tree, "differs from the main checkout: .env.d/secret")
+        self.assertFalse(self.exists("rescue/agent-a1"))
+        write(os.path.join(self.main, ".env.d", "secret"), "s\n")
+        out = self.apply()
+        self.assertFalse(os.path.exists(tree), out)
+        self.assertEqual(self.files_of("rescue/agent-a1"), ["base.txt", "new.txt"])
+
+    # 6. A time that cannot be read.
+
+    def test_unreadable_creation_time_keeps(self):
+        tree = self.agent()
+        self.old(tree)
+        real = os.stat
+
+        def stat(path, *args, **kw):
+            if str(path).endswith("commondir"):
+                raise PermissionError(13, "no", path)
+            return real(path, *args, **kw)
+
+        with mock.patch.object(worktree_sweep.os, "stat", stat):
+            self.assert_kept(tree, "cannot tell when")
+
+    def test_unreadable_reflog_keeps(self):
+        tree = self.agent()
+        self.old(tree)
+        log = os.path.join(self.gitdir(tree), "logs", "HEAD")
+        os.chmod(log, 0)
+        self.addCleanup(lambda: os.path.exists(log) and os.chmod(log, 0o644))
+        self.assert_kept(tree, "cannot tell when")
+        os.chmod(log, 0o644)
+        write(log, "garbage\n")
+        self.assert_kept(tree, "cannot tell when")
+
+    def test_empty_reflog_does_not_keep_for_ever(self):
+        tree = self.agent()
+        self.old(tree)
+        write(os.path.join(self.gitdir(tree), "logs", "HEAD"), "")  # as `git reflog expire` leaves it
+        out = self.apply()
+        self.assertFalse(os.path.exists(tree), out)
+
+    # 7. A repo that tells git to trust less.
+
+    def test_same_size_edit_with_a_restored_mtime_is_seen(self):
+        git(self.main, "config", "core.trustctime", "false")
+        git(self.main, "config", "core.checkStat", "minimal")
+        tree = self.agent()
+        self.old(tree)
+        git(tree, "status")  # the index now records the old mtime
+        file = os.path.join(tree, "base.txt")
+        before = os.stat(file)
+        time.sleep(1.1)
+        write(file, "BASE.TXT")
+        os.utime(file, ns=(before.st_atime_ns, before.st_mtime_ns))
+        out = self.apply()
+        self.assertEqual(self.show("rescue/agent-a1:base.txt"), "BASE.TXT", out)
+
+    # 8. A git failure says which command and why.
+
+    def test_git_failure_names_the_command_and_the_error(self):
+        tree = self.agent()
+        write(os.path.join(tree, "new.txt"), "draft\n")
+        self.old(tree)
+        self.wrap_git("""*" add -A "*) echo 'no room' >&2; echo 'left' >&2; exit 1 ;;""")
+        self.assert_kept(tree, "git add failed: no room left")
 
 
 if __name__ == "__main__":

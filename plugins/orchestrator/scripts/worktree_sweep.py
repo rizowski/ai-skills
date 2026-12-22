@@ -78,14 +78,18 @@ not count: it names the session, which outlives the agent), and nobody worked in
 The signs of work are the commit time of HEAD, the newest entry of the tree's HEAD reflog, the
 creation of the worktree, the mtime of each changed or untracked file and of the folder of a
 deleted one. The mtimes of the index and of HEAD do not count: any `git status` moves them.
-When neither the commit time nor the reflog time can be read, the tree stays.
+When neither the commit time nor the reflog time can be read, or the creation time or an
+existing reflog cannot be read, the tree stays.
   - When files are uncommitted, a commit with HEAD as parent goes on `rescue/<folder>` (then
     `-2` to `-9`; an existing branch is never moved). When the tree is clean but HEAD is on no
     branch and no remote ref, that branch points at HEAD. Nothing is pushed.
   - An ignored file goes when it is junk, is in .worker-pids, or equals the main checkout's
     copy. Any other ignored file keeps the tree. Ignored files never go into a rescue commit.
-  - An untracked .env* or database file equal to the main copy is left out of the rescue;
-    a different one, or an edited tracked one, keeps the tree.
+    A junk folder (dist, build, node_modules and so on) goes with everything inside it.
+  - An untracked .env* or database file, or a file in a folder with such a name, is left out
+    of the rescue when it equals the main copy; a different one, or an edited tracked one,
+    keeps the tree.
+  - A submodule folder that is not empty keeps the tree, initialized or not.
   - The tree stays during a rebase, merge, cherry-pick, revert or bisect, with a nested git
     repo or submodule, with assume-unchanged or skip-worktree files, with staged content that
     neither HEAD nor the file has, or with unmerged files.
@@ -150,24 +154,27 @@ def check_budget():
         raise BudgetExceeded
 
 
-def run(args, cwd=None, timeout=120, env=None, unbounded=False):
+def run(args, cwd=None, timeout=120, env=None, unbounded=False, feed=None, errors=None):
     """Run a command. Return (exit code, stdout). A missing program or a timeout is code 127.
 
     `unbounded` is for a removal and the lock changes around it: no deadline and no timeout
     may stop those halfway. Output is decoded without newline translation, so that a file
-    name with a carriage return stays what it is."""
+    name with a carriage return stays what it is. `feed` is written to stdin; `errors`, a
+    list, receives stderr."""
     if unbounded:
         timeout = None
     elif _deadline is not None:
         check_budget()
         timeout = min(timeout, _deadline - time.monotonic())
     try:
-        p = subprocess.run(args, cwd=cwd, capture_output=True, timeout=timeout, env=env or _env)
+        p = subprocess.run(args, cwd=cwd, capture_output=True, timeout=timeout, env=env or _env, input=feed)
     except subprocess.TimeoutExpired:
         check_budget()
         return 127, ""
     except OSError:
         return 127, ""
+    if errors is not None:
+        errors.append(p.stderr.decode("utf-8", "replace"))
     return p.returncode, p.stdout.decode("utf-8", "surrogateescape")
 
 
@@ -650,11 +657,12 @@ def branch_safe_to_delete(main, branch, head, default, pr_heads=None):
     return git(main, "merge-base", "--is-ancestor", head, f"refs/heads/{default}")[0] == 0
 
 
-def remove(main, wt, delete_branch, default, pr_heads=None, force=False):
+def remove(main, wt, delete_branch, default, pr_heads=None, force=False, holder=None):
     """Unlock if needed, run `git worktree remove` (--force only for a --stale tree whose changes
     are saved), then delete the branch when allowed and safe. HEAD is never touched first. When
     git refuses, the tree stays exactly as it was: a lock this run took off is put back with its
-    reason.
+    reason. A removal can also fail halfway, after git dropped the worktree: that is reported as
+    such, with `holder` (else the branch) as the place that has the work.
 
     Return (error text or None, note about the branch)."""
     path, branch, head = wt["path"], wt["branch"], wt["head"]
@@ -665,10 +673,7 @@ def remove(main, wt, delete_branch, default, pr_heads=None, force=False):
         unlocked = True
     code, _ = git(main, "worktree", "remove", *(["--force"] if force else []), path, unbounded=True)
     if code != 0:
-        if unlocked:
-            reason = wt["locked"] if isinstance(wt["locked"], str) else None
-            git(main, "worktree", "lock", *(["--reason", reason] if reason else []), path, unbounded=True)
-        return "git worktree remove refused (kept as it was)", ""
+        return removal_failure(main, wt, unlocked, holder or branch), ""
     if not branch:
         return None, ""
     if not delete_branch:
@@ -679,6 +684,19 @@ def remove(main, wt, delete_branch, default, pr_heads=None, force=False):
     if git(main, "branch", "-D", branch)[0] != 0:
         return None, "; branch kept (git branch -D refused)"
     return None, "; branch deleted"
+
+
+def removal_failure(main, wt, unlocked, holder):
+    """What a failed `git worktree remove` left behind, after putting the lock back."""
+    path = wt["path"]
+    code, out = git(main, "worktree", "list", "--porcelain", "-z", unbounded=True)
+    if code == 0 and f"worktree {path}" not in out.split("\0"):
+        return f"partly removed; folder left at {path}" + (f"; the work is on {holder}" if holder else "")
+    if unlocked:
+        reason = wt["locked"] if isinstance(wt["locked"], str) else None
+        if git(main, "worktree", "lock", *(["--reason", reason] if reason else []), path, unbounded=True)[0] != 0:
+            return "git worktree remove refused (kept, but the lock could not be put back)"
+    return "git worktree remove refused (kept as it was)"
 
 
 # --stale: agent trees that nobody works in any more.
@@ -704,38 +722,59 @@ def is_agent_tree(path):
 def stale_since(path, head):
     """The newest sign of work that no passing git command moves: the commit time of HEAD, the
     newest entry of the tree's HEAD reflog, and the creation of the worktree (its `commondir`
-    file is written once). None when neither of the first two can be read."""
+    file is written once). None when neither commit nor reflog time can be read, or when the
+    creation time or an existing reflog cannot be read."""
     times = []
     code, out = quiet_git(path, "log", "--no-show-signature", "-1", "--format=%ct", head)
     if code == 0 and out.strip().isdigit():
         times.append(int(out.strip()))
-    entry = None
-    if quiet_git(path, "reflog", "exists", "HEAD")[0] == 0:  # else git shows the branch's reflog
-        code, out = quiet_git(path, "log", "--no-show-signature", "-g", "-1", "--date=unix", "--format=%gd", "HEAD")
-        entry = re.search(r"\{(\d+)\}", out) if code == 0 else None
-    if entry:
-        times.append(int(entry.group(1)))
     if not times:
         return None
+    # From here on, a sign that is there but cannot be read means that nobody knows.
     code, gitdir = quiet_git(path, "rev-parse", "--absolute-git-dir")
-    if code == 0:
-        try:
-            times.append(os.stat(os.path.join(gitdir.strip(), "commondir")).st_mtime)
-        except OSError:
-            pass
-    return max(times)
+    if code != 0:
+        return None
+    gitdir = gitdir.strip()
+    try:
+        times.append(os.stat(os.path.join(gitdir, "commondir")).st_mtime)
+        with open(os.path.join(gitdir, "logs", "HEAD"), "rb") as f:
+            lines = f.read().splitlines()
+    except FileNotFoundError as e:
+        if os.path.basename(e.filename or "") != "HEAD":
+            return None
+        lines = None  # no reflog file: none, or a ref storage that keeps it elsewhere
+    except OSError:
+        return None
+    if lines is None:
+        code = quiet_git(path, "reflog", "exists", "HEAD")[0]  # without this, git shows the branch's reflog
+        if code == 1:
+            return max(times)
+        code, out = quiet_git(path, "log", "--no-show-signature", "-g", "-1", "--date=unix", "--format=%gd", "HEAD")
+        entry = re.search(r"\{(\d+)\}", out) if code == 0 else None
+    elif lines:
+        # Read here: git skips a line it cannot parse and then shows the branch's reflog.
+        entry = re.match(rb"[0-9a-f]{40,64} [0-9a-f]{40,64} [^\t]*> (\d+) [+-]\d{4}(?:\t|$)", lines[-1])
+    else:
+        return max(times)  # `git reflog expire` leaves an empty file
+    if not entry:
+        return None
+    return max(*times, int(entry.group(1)))
 
 
 def quiet_git(path, *args, **kw):
-    """git that runs no hook and does not refresh the index (that would reset the idle clock)."""
+    """git that runs no hook, does not refresh the index, and compares files by all it can,
+    whatever the repo's settings say: a missed change is lost work."""
     return run(["git", "--no-optional-locks", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
-                "-C", path, *args], **kw)
+                "-c", "core.checkStat=default", "-c", "core.trustctime=true", "-C", path, *args], **kw)
 
 
 def must(path, *args, **kw):
-    code, out = quiet_git(path, *args, **kw)
+    errors = []
+    code, out = quiet_git(path, *args, errors=errors, **kw)
     if code != 0:
-        raise Keep(f"git {args[0]} failed")
+        name = next(a for a in args if not a.startswith("-"))
+        why = " ".join(" ".join(errors).split())
+        raise Keep(f"git {name} failed" + (f": {why}" if why else ""))
     return out
 
 
@@ -843,6 +882,13 @@ def inspect(main, path, head, allow):
         if entry and (entry[0] == "S" or entry[0].islower()):
             raise Keep(f"index flags hide changes (assume-unchanged or skip-worktree): {entry[2:]}")
 
+    # git status lists nothing inside a submodule folder that was never initialized.
+    for entry in must(path, "ls-files", "-s", "-z").split("\0"):
+        meta, _, rel = entry.partition("\t")
+        full = os.path.join(path, rel)
+        if meta.startswith("160000 ") and os.path.isdir(full) and os.listdir(full):
+            raise Keep(f"submodule folder is not empty: {rel}")
+
     status = must(path, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching",
                   "--no-renames")
     save, left_out, ignored, force = [], [], [], False
@@ -860,10 +906,10 @@ def inspect(main, path, head, allow):
             staged = must(path, "--literal-pathspecs", "ls-files", "-s", "-z", "--", rel).split()
             if len(staged) < 2 or staged[1] != working_blob(path, rel):
                 raise Keep(f"staged content that neither HEAD nor the file has: {rel}")
-        base = rel.rstrip("/").rsplit("/", 1)[-1].lower()
+        parts = rel.rstrip("/").lower().split("/")
         if xy == "??" and WORKER_PIDS in rel.split("/"):
             left_out.append(rel)
-        elif any(fnmatch.fnmatchcase(base, pat) for pat in NEVER_JUNK):
+        elif any(fnmatch.fnmatchcase(part, pat) for part in parts for pat in NEVER_JUNK):
             if xy != "??":
                 raise Keep(f"an env or database file was changed: {rel}")
             if not same_as_main(main, path, rel):
@@ -918,18 +964,36 @@ def rescue_commit(path, head, rels):
     index and checkout stay as they are, no hook runs and nothing is signed."""
     with tempfile.TemporaryDirectory() as tmp:
         env = dict(_env or os.environ, GIT_INDEX_FILE=os.path.join(tmp, "index"), **RESCUE_IDENTITY)
-        spec = os.path.join(tmp, "paths")
-        # A folder is left out: adding it with -f would bring in the ignored files inside. Its
-        # own files are in the list, and adding one replaces the tracked file of the same name.
-        files = [r for r in rels if os.path.islink(os.path.join(path, r)) or not os.path.isdir(os.path.join(path, r))]
-        with open(spec, "wb") as f:
-            f.write(b"".join(os.fsencode(r) + b"\0" for r in files))
         must(path, "read-tree", head, env=env)
-        must(path, "--literal-pathspecs", "add", "-A", "-f", f"--pathspec-from-file={spec}", "--pathspec-file-nul",
-             env=env)
+
+        def is_file(rel):
+            full = os.path.join(path, rel)
+            return os.path.islink(full) or os.path.isfile(full)
+
+        # A path with no file (deleted, or now a folder) is taken out by name: adding a folder
+        # with -f would bring in the ignored files inside. Its own files are in the list.
+        gone = [r for r in rels if not is_file(r)]
+        files = [r for r in rels if is_file(r)]
+        if gone:
+            must(path, "update-index", "--force-remove", "-z", "--stdin", env=env,
+                 feed=b"".join(os.fsencode(r) + b"\0" for r in gone))
+        if files:  # an empty path list would mean the whole tree
+            spec = os.path.join(tmp, "paths")
+            with open(spec, "wb") as f:
+                f.write(b"".join(os.fsencode(r) + b"\0" for r in files))
+            must(path, "--literal-pathspecs", "add", "-A", "-f", f"--pathspec-from-file={spec}",
+                 "--pathspec-file-nul", env=env)
         tree = must(path, "write-tree", env=env).strip()
         message = f"rescue {os.path.basename(path)} {datetime.date.today().isoformat()}"
         return must(path, "commit-tree", "--no-gpg-sign", tree, "-p", head, "-m", message, env=env).strip()
+
+
+def only_saved(path, head, commit, rels):
+    """Raise Keep when the commit changes anything that was not meant to be saved."""
+    changed = must(path, "diff-tree", "-r", "-z", "--no-renames", "--name-only", head, commit).split("\0")
+    extra = sorted(set(filter(None, changed)) - set(rels))
+    if extra:
+        raise Keep(f"the rescue commit would hold more than was judged: {', '.join(extra[:3])}")
 
 
 def rescue_names(path):
@@ -976,6 +1040,7 @@ def rescue(wt, main=None, allow=None, snap=None):
         commit = head
         if snap["save"]:
             commit = rescue_commit(path, head, snap["save"])
+            only_saved(path, head, commit, snap["save"])  # before any branch names it
             if not tree_holds(path, commit, snap["save"]):
                 raise Keep("the rescue commit does not hold the files as they are")
         return save_branch(path, head, commit), None
@@ -1023,23 +1088,23 @@ def unchanged(main, wt, snap, allow, branch):
     still holds that work, and HEAD is on a branch or a remote ref. A check that cannot run
     counts as a change."""
     path = wt["path"]
-    if is_busy(path, busy_dirs()) is not False:
+    try:
+        no_nested_repo(path)  # the slow walk first: what changes during it is seen below
+        if snap["save"] and not (branch and tree_holds(path, f"refs/heads/{branch}", snap["save"])):
+            return False
+        fresh = inspect(main, path, wt["head"], allow)
+    except (Keep, OSError):
+        return False
+    if not fresh["contained"] or any(fresh[k] != snap[k] for k in ("save", "force", "prints")):
         return False
     now = next((w for w in list_worktrees(main) or [] if w["path"] == path), None)
     if now is None or any(now[k] != wt[k] for k in ("head", "branch", "locked")):
         return False
-    try:
-        fresh = inspect(main, path, now["head"], allow)
-        no_nested_repo(path)
-        if snap["save"] and not (branch and tree_holds(path, f"refs/heads/{branch}", snap["save"])):
-            return False
-    except (Keep, OSError):
-        return False
-    return fresh["contained"] and all(fresh[k] == snap[k] for k in ("save", "force", "prints"))
+    return is_busy(path, busy_dirs()) is False  # last: directly before the removal
 
 
 def position_file(main):
-    return os.path.join(orch_state.state_dir(), "stale-sweep", main.replace("/", "-") + ".json")
+    return os.path.join(orch_state.state_dir(), "stale-sweep", orch_state.project_slug(main) + ".json")
 
 
 def read_position(main):
@@ -1114,8 +1179,13 @@ def run_stale(args, trees, main_path, default):
                     rescued += 1 if branch else 0
                     if not unchanged(main_path, wt, snap, allow, branch):
                         raise Keep("changed while it was being checked and rescued")
+                    holder = branch or wt["branch"] or quiet_git(
+                        wt["path"], "for-each-ref", "--count=1", "--format=%(refname)", "--contains", wt["head"],
+                        "refs/heads", "refs/remotes")[1].strip()
                     check_budget()
-                    error, _ = remove(main_path, wt, False, default, force=snap["force"])
+                    error, _ = remove(main_path, wt, False, default, force=snap["force"], holder=holder)
+                    if error and error.startswith("partly removed"):
+                        branch = None  # the message names where the work is
                     if error:
                         raise Keep(error)
                     removed += 1
