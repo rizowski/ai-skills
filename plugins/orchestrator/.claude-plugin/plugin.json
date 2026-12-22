@@ -1,6 +1,6 @@
 {
   "name": "orchestrator",
-  "version": "4.0.0",
+  "version": "4.0.1",
   "description": "Runs a Claude Code session as an orchestrator: it manages worker subagents against a priorities file, does no task work itself, and shows current work, pull requests ready to merge and questions in a pane.",
   "author": {
     "name": "rizowski"

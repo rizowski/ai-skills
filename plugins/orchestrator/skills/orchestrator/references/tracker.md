@@ -56,7 +56,7 @@ left, and the PR that did the first part.
 | `type` | Fields | How you write a task |
 |---|---|---|
 | `markdown` | `path` (default `TASKS.md`), `statuses` (optional) | Edit the file. The format is below. |
-| `github` | `owner`, `projects`, `statuses` (default `Doing`, `Review`) | `gh issue create`, then `gh project item-add` and `gh project item-edit` for the Status. |
+| `github` | `owner`, `projects`, `statuses` (default `Doing`, `In progress`, `Review`) | `gh issue create`, then `gh project item-add` and `gh project item-edit` for the Status. |
 | `mcp` | `server`, `tool`, `args`, `statuses` (optional) | The server's own create and update tools, for example `mcp__kanzo__create_task`. |
 
 The `tool` of an `mcp` source must start with `list`, `get`, `search`, `read` or `find`.

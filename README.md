@@ -260,7 +260,7 @@ To choose the sources of a project, add `.claude/orchestrator-tasks.json` at the
 - `projects` (`github`): the titles of the Projects to read. The default is every open Project of the owner. A title that does not exist is an error.
 - `server` (`mcp`): the server's name as `/mcp` lists it.
 - `tool` and `args` (`mcp`): the tool that lists the tasks and its arguments. The tool name must start with `list`, `get`, `search`, `read` or `find`. The pane calls it every 2 minutes with no permission prompt, so a tool that writes or sends is refused.
-- `statuses`: the statuses to read. The pane draws only those named `Doing` or `In progress`, in the order given here. For `github` the default is `Doing` and `Review`. For `markdown` and `mcp` the default is every status except a done one (`done`, `closed`, `completed`, `resolved`, `cancelled`).
+- `statuses`: the statuses to read. The pane draws only those named `Doing` or `In progress`, in the order given here. For `github` the default is `Doing`, `In progress` and `Review`. Upper and lower case do not matter. For `markdown` and `mcp` the default is every status except a done one (`done`, `closed`, `completed`, `resolved`, `cancelled`).
 
 The `github` source shows only items from the repository of the session. It skips draft items.
 
