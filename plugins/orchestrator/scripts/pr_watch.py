@@ -54,7 +54,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import orch_state  # noqa: E402
 
 FIELDS = """
-number state isDraft mergeable reviewDecision headRefOid
+number title url state isDraft mergeable reviewDecision headRefOid baseRefName baseRefOid
 labels(first: 20) { nodes { name } }
 comments { totalCount }
 reviews { totalCount }
@@ -117,6 +117,10 @@ def parse(doc):
         rollup = ((commit[0].get("commit") or {}).get("statusCheckRollup") or {}).get("state") or "NONE"
         prs[n["number"]] = {
             "number": n["number"],
+            "title": n.get("title") or "",
+            "url": n.get("url") or "",
+            "base": n.get("baseRefName") or "",
+            "base_sha": n.get("baseRefOid") or "",
             "state": n["state"],
             "draft": bool(n.get("isDraft")),
             "mergeable": n.get("mergeable") or "UNKNOWN",
