@@ -126,6 +126,18 @@ class Questions(RepoBase):
         self.assertEqual(self.chosen("The old flag?", "Drop it"), "answered")
         self.assertEqual(self.answers(), {"The old flag?": "Drop it"})
 
+    def test_a_recommended_own_option_is_never_a_choice(self):
+        self.led.add("question", "The leftovers?", options=("File it (Recommended)", "Fix it now"))
+        self.assertEqual(self.chosen("The leftovers?", "File it"), "answered")
+        self.led.add("question", "The rest?", options=("File it", "Fix it now"))
+        self.assertEqual(self.chosen("The rest?", "File it (Recommended)"), "answered")
+
+    def test_only_drop_it_is_a_choice_for_a_question_saved_without_options(self):
+        for n, (label, status) in enumerate((("File it", "answered"), ("Work on it", "answered"),
+                                             ("Drop it", "dropped"))):
+            self.led.add("question", "Saved %d?" % n)
+            self.assertEqual(self.chosen("Saved %d?" % n, label), status)
+
     def test_a_choice_that_a_re_ask_added_is_not_an_own_option(self):
         self.led.add("question", "Postgres?", options=("yes", "no"))
         for _ in range(2):
@@ -324,6 +336,7 @@ class DueGate(RepoBase):
     def test_negated_ready_claims_read_nothing(self):
         for reply in ("#12 is not ready to merge", "#12 is never ready for review", "#12 is not ready for your review",
                       "#12 is not yet ready to merge", "Not ready to merge: #12", "never ready for review: #12",
+                      "Not yet ready to merge: #12", "Do not yet merge #12", "Don't yet review #12",
                       "#12 will be ready to merge after CI"):
             self.assertIsNone(self.stop(reply), reply)
         self.assertEqual(self.gh_calls(), [])
@@ -333,6 +346,20 @@ class DueGate(RepoBase):
                       "I merged #12", "#12 is open", "Please review the 12 files"):
             self.assertIsNone(self.stop(reply), reply)
         self.assertEqual(self.gh_calls(), [])
+
+    def test_every_pr_of_a_long_list_is_checked(self):
+        self.gh('sleep 1; if [ "$3" = 19 ]; then echo \'{"isDraft": true}\'; else echo \'{"isDraft": false}\'; fi')
+        began = time.monotonic()
+        reason = self.stop("\n".join("- #%d is ready to merge" % n for n in range(10, 20)))["reason"]
+        self.assertLess(time.monotonic() - began, 6)  # ten calls of one second: they run at the same time
+        self.assertIn("#19 is a draft", reason)
+        self.assertNotIn("Not checked", reason)
+        self.assertEqual(len(self.gh_calls()), 10)
+
+    def test_prs_over_the_limit_are_named(self):
+        reason = self.stop("\n".join("- #%d is ready to merge" % n for n in range(10, 22)))["reason"]
+        self.assertIn("Not checked: #20, #21.", reason)
+        self.assertEqual(len(self.gh_calls()), 10)
 
     def test_ready_pr_or_gh_failure_never_blocks(self):
         for body in ('echo \'{"isDraft": false, "number": 12}\'', "exit 1", "echo nonsense"):

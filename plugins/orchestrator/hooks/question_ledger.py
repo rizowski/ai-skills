@@ -5,8 +5,9 @@ Pre saves each question as open in the ledger (scripts/ledger.py). A question wi
 an open request is that request, asked again. Post resolves the questions that have an answer.
 On a re-ask only (the same text was asked before), "work on it", "file it" or "drop it" sets
 working, filed or dropped. For a request, the answer only has to start with it. For a question it
-has to be the whole answer, and not one of the question's first options. Every other answer sets a
-question to answered. A request stays open with that answer saved, because only those three
+has to be the whole answer, and not one of the question's first options ("(Recommended)" does not
+count). For a question that was saved without options, only "drop it" does this. Every other answer
+sets a question to answered. A request stays open with that answer saved, because only those three
 choices settle it, and the session is told so. A dialog that times out, is closed or gets no Post
 event leaves its questions open. Subagents do not ask the user, so their calls are ignored. Config
 key to switch it off: "question_ledger": false.
@@ -24,7 +25,7 @@ NO_ANSWER = "No response after"
 # The choices that due_gate asks to offer for a waiting item, and the status each one sets.
 CHOICES = {"work on it": "working", "file it": "filed", "drop it": "dropped"}
 CHOICE = re.compile(r"\s*(%s)\b" % "|".join(CHOICES), re.IGNORECASE)
-BARE_CHOICE = re.compile(r"\s*(%s)\s*\.?\s*" % "|".join(CHOICES), re.IGNORECASE)
+BARE_CHOICE = re.compile(r"\s*(%s)\s*\.?\s*(?:\(recommended\)\s*)?" % "|".join(CHOICES), re.IGNORECASE)
 
 
 def answers_of(tool_response, questions):
@@ -60,8 +61,8 @@ def choice_of(item, answer):
     if item["kind"] == "request":
         found = CHOICE.match(answer)
         return found and found.group(1).lower()
-    texts = [answer, *item.get("first_options", ())]
-    found, *own = [m and m.group(1).lower() for m in map(BARE_CHOICE.fullmatch, texts)]
+    options = item.get("first_options") or ("work on it", "file it")  # saved without options: they are its own
+    found, *own = [m and m.group(1).lower() for m in map(BARE_CHOICE.fullmatch, [answer, *options])]
     return None if found in own else found
 
 
