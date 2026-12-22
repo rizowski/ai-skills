@@ -217,7 +217,7 @@ test('draws only current work, ready PRs and questions', async ($, on) => {
 
 test('the scripts run isolated, from the plugin\'s own folder, with a 120 s age for the PR rows', async ($, on) => {
   const w = world()
-  await start($, on, w)
+  const { clock } = await start($, on, w)
   expect(scripts(w)).toEqual(['ledger.py list --open --json', 'pr_ready.py status --json --max-age 120'])
   w.calls.length = 0
   await text($)
@@ -225,6 +225,7 @@ test('the scripts run isolated, from the plugin\'s own folder, with a 120 s age 
   // A draw reads nothing.
   expect(w.calls).toEqual([])
   await $.command.run({ command: 'orchestrator-tasks' })
+  await clock.settle()
 
   const runs = w.calls.map(argv => [argv[0], argv[1], argv[2]?.replace(/^\/.*\/scripts\//, ''), ...argv.slice(3)].join(' '))
   expect(runs.sort()).toEqual(['python3 -I ledger.py list --open --json', 'python3 -I pr_ready.py status --json'])
@@ -755,24 +756,60 @@ test('a late answer of an expired task read is ignored, and the next period read
   expect(all).not.toContain('Could not read')
 })
 
+/** What the command says: it has read nothing yet, so it claims no result. */
+const COMMAND_TEXT = 'Orchestrator tasks pane opened. A refresh is starting; the pane shows its result.'
+
 for (const isJoining of [false, true]) {
-  test(`/orchestrator-tasks returns at the limit while the MCP server hangs, joining a read: ${isJoining}`, async ($, on) => {
+  test(`/orchestrator-tasks returns at once while every read hangs, joining a read: ${isJoining}`, async ($, on) => {
     const w = world()
     const { clock } = await start($, on, w)
     w.isMcpHung = true
+    w.hung = 'forever'
     if (isJoining) await clock.advance(2 * 60 * 1000 + 5_000)
 
-    let answer = ''
-    const command = $.command.run({ command: 'orchestrator-tasks' }).then(result => {
-      answer = result.text ?? ''
-    })
-    await clock.settle()
-    await clock.advance(20_000)
-    await command
+    // No clock step: a command that waited for a read would never resolve here.
+    const answer = await $.command.run({ command: 'orchestrator-tasks' })
 
-    expect(answer).toContain('Orchestrator tasks pane opened')
+    expect(answer.text).toBe(COMMAND_TEXT)
   })
 }
+
+test('a slow task read that the command started finishes after it and is drawn', async ($, on) => {
+  const w = world()
+  const { clock } = await start($, on, w)
+  w.isMcpHung = true
+  await $.command.run({ command: 'orchestrator-tasks' })
+  await clock.settle()
+  await clock.advance(19_000)
+  expect(await text($)).not.toContain('Fix the probe')
+
+  w.answerLate?.([DOING])
+  await clock.settle()
+
+  const all = await text($, 61)
+  expect(all).toContain('Fix the probe')
+  expect(all).not.toContain('Could not')
+})
+
+test('a write during the refresh of the command leads to one more read after it', async ($, on) => {
+  const w = world({ prs: [READY_625] })
+  const { clock } = await start($, on, w)
+  w.calls.length = 0
+  w.isHeld = true
+  await $.command.run({ command: 'orchestrator-tasks' })
+  await clock.settle()
+  expect(prReads(w)).toHaveLength(1)
+  await $.tool.call({ tool: 'Bash', command: 'gh pr merge 625' })
+  await clock.settle()
+  expect(prReads(w)).toHaveLength(1)
+
+  w.prs = []
+  w.release?.()
+  await clock.settle()
+
+  expect(prReads(w)).toEqual(['pr_ready.py status --json', 'pr_ready.py status --json'])
+  expect(await text($, 61)).not.toContain('#625')
+})
 
 test('an empty pane says Loading until the first PR read has ended', async ($, on) => {
   const w = world({ isHeld: true })

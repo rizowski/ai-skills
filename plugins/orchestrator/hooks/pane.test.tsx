@@ -127,6 +127,7 @@ test('a read cut short is no GitHub failure: no back-off, no lock left, and the 
   const before = state.ghCalls.length
   const answer = await $.command.run({ command: 'orchestrator-tasks' })
   expect(answer).toBeDefined()
+  await clock.settle()
   expect(state.ghCalls.length).toBeGreaterThan(before)
   ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect((await ui.find({ type: 'Text', text: /Issue 7/ }))?.text).toBe('#7 Issue 7')

@@ -304,7 +304,7 @@ const refresh = async ($: EngineInterface, isAfterWrite = false): Promise<void> 
 }
 
 /**
- * Starts a refresh that a hook must not hold up (a tool call's result, say).
+ * Starts a refresh that a hook must not hold up (a tool call's result or the command's answer, say).
  * It runs from a timer, so no read is in flight when the hook's dispatch ends.
  */
 const refreshLater = ($: EngineInterface, isAfterWrite: boolean) => {
@@ -365,13 +365,10 @@ export const register: Register = (on, options) => {
   on('command.run', { command: COMMAND }, async $ => {
     await $.ui.open({ id: PANE, title: TITLE })
     isStateStale = true
-    // A read that joins a hung one waits for that one and then its own, so the wait has its own limit.
-    const isRead = await within($, GH_TIMEOUT_MS, refresh($, true)).then(
-      () => true,
-      () => false,
-    )
+    // Not awaited: a full GitHub scan can take longer than the command's answer may wait.
+    refreshLater($, true)
 
-    return { text: `Orchestrator tasks pane opened${isRead ? ' and refreshed' : '; the refresh is still running'}.` }
+    return { text: 'Orchestrator tasks pane opened. A refresh is starting; the pane shows its result.' }
   })
 
   on('tool.call', { tool: MCP_TOOL }, async ($, e, next) => {
