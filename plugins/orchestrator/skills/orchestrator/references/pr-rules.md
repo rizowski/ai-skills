@@ -63,7 +63,8 @@ comment, it keeps `ready for review`, because nothing would set that label back.
 again, the watchdog sets that label back and wakes you once. `rework` sets
 `step: fixing review`. The repo must have both labels. If
 `ready for review` is missing, the PR still leaves draft. The label is tried 10 times, once at
-each poll, and then you set it yourself. If `rework` says that the labels were not changed,
+each poll, and then you set it yourself. The wake that says the PR is ready also says that the
+label could not be set; nothing is said after the last try. If `rework` says that the labels were not changed,
 run it again. Create a missing label with `gh label create "<name>"`.
 
 ## Blockers
@@ -91,7 +92,8 @@ one thing that blocks it and for how long. The first that applies wins:
   git 2.41 or newer. With an older git, a later commit that changes code sets the PR back to
   `needs review`.
 - The review of a commit whose content is already on the base branch, as after a squash merge,
-  covers no later commit.
+  covers no later commit. If main later changed the same lines, this is not detected, and the old
+  review can still cover a small follow-up.
 - `hold <n> --after <PR>` refuses a number that is not a PR. If GitHub cannot be asked, the hold
   is set, with a warning.
 - `rework <n>` clears the review and puts the PR back in draft.

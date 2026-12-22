@@ -73,8 +73,8 @@ On each poll it takes a draft out of draft when its blocker is `ready`, and sets
 
 - a PR that became ready to merge, with its risk
 - a PR out of draft that is ready to merge again, once after each repair of a problem that a poll saw. The problem is a conflict, a failed check, a missing review, a hold or a reported stall. One that came and went between two polls is no news. Checks that only run again after a push are no news. The label goes back to `ready for review`
-- a merge, which also opens a landing in the ledger, or a close without a merge
-- a failed check or a merge conflict, also on a PR that already has one when the session first sees it. The first poll of a session is the exception: it only records what is there
+- a merge, which also opens a landing in the ledger, or a close without a merge. For a PR that the session never saw in its search, this can come up to 30 minutes late
+- a failed check or a merge conflict, also on a PR that already has one when the session first sees it. The first poll of a session is the exception: it only records what is there. A conflict that GitHub had not computed at that poll is told as a stall after 1 hour
 - a review, a comment or a review thread by someone else
 - a PR with the same blocker for 60 minutes. Repeats come after 2 hours, then every 4 hours. A draft that never had a recorded review is reported at most 3 times for the same head in one session, and a new head starts the count again. Two kinds of PR are left out: one held by an open question, because the due gate asks that question again, and one held, directly or through other held PRs, by a PR that is `ready` and out of draft, because that one waits for the user. When the other PR stops being `ready`, the 60 minutes start
 - a PR that is `ready` but could not be taken out of draft for 60 minutes
