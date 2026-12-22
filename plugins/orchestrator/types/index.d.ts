@@ -5,29 +5,29 @@ export type Tone = 'error' | 'warning' | 'subtle'
 /** One pane row. `tag` is the short lead (a priority, an issue number), drawn in `tone`. */
 export type TaskRow = { id: string; title: string; tag: string; tone: Tone; isBlocked: boolean }
 
-export type TaskGroup = { id: string; title: string; tasks: TaskRow[] }
+/** The open tasks of one status; `id` is the status. */
+export type TaskGroup = { id: string; tasks: TaskRow[] }
 
-/** What one source read: its groups and the words the pane uses for them. */
-export type Loaded = {
-  /** The source's name in the header, for example `TASKS.md`, `GitHub` or `kanzo`. */
-  label: string
-  groups: TaskGroup[]
-  /** The words after the count in the header, for example `open`. */
-  noun: string
-  /** The one line drawn when there are no groups. */
-  emptyText: string
-  /** Whether a group title is drawn even when there is one group. */
-  isAlwaysGrouped: boolean
-}
+/** What one source read. */
+export type Loaded = { groups: TaskGroup[] }
+
+/** A PR the user can merge. */
+export type ReadyPr = { number: number; title: string; url: string }
+
+/** An open question of the ledger; `created` is in ms since the epoch. */
+export type Ask = { id: string; text: string; created: number }
 
 /**
- * What the pane draws. `loaded` is the last good read; `error` is set when the
- * latest refresh failed and cleared by the next one that succeeds.
+ * What the pane draws. `loaded`, `ready` and `needsYou` are the last good reads.
+ * `error` is set when the latest read of the tasks failed, `stateError` when the
+ * latest read of the PRs or the ledger did; the next good read clears them.
  */
 export type OrchView = {
   loaded: Loaded | null
-  refreshedAt: number | null
   error: string | null
+  ready: ReadyPr[]
+  needsYou: Ask[]
+  stateError: string | null
 }
 
 /** A question the person asked and the answer to it, kept until they dismiss it. */

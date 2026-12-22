@@ -52,6 +52,8 @@ const shell = (on: Parameters<TestBody>[1], state: Shell) => {
 
       return text === undefined ? done('', 1) : done(text)
     }
+    // The pane's script reads of the PRs and the ledger; these tests are about the tasks.
+    if (cmd === 'python3') return done('[]')
     if (cmd === 'rm') {
       state.files.delete(rest[1] ?? '')
 
@@ -105,7 +107,7 @@ test('the first read is done when session.start resolves, so no read is left run
   await start($, on, fresh())
 
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect((await ui.find({ type: 'Text', text: /GitHub/ }))?.text).toMatch(/^1 in Doing or Review · GitHub/)
+  expect((await ui.find({ type: 'Text', text: /Issue 7/ }))?.text).toBe('#7 Issue 7')
   await ui.unmount()
 })
 
@@ -127,7 +129,7 @@ test('a read cut short is no GitHub failure: no back-off, no lock left, and the 
   expect(answer).toBeDefined()
   expect(state.ghCalls.length).toBeGreaterThan(before)
   ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect((await ui.find({ type: 'Text', text: /GitHub/ }))?.text).toMatch(/^1 in Doing or Review · GitHub/)
+  expect((await ui.find({ type: 'Text', text: /Issue 7/ }))?.text).toBe('#7 Issue 7')
   expect(await ui.find({ type: 'Text', text: /Could not read/ })).toBeUndefined()
   await ui.unmount()
 })
@@ -174,7 +176,7 @@ test('an error that only says aborted, as gh may, still backs off; only the engi
   expect(isAbortError('request aborted by the server')).toBe(false)
 })
 
-test('a draw whose refresh never ends returns within its budget and still shows the header', async ($, on) => {
+test('a draw whose refresh never ends returns within its budget and still shows the last list', async ($, on) => {
   const state = fresh()
   const clock = await start($, on, state)
   await clock.settle()
@@ -193,6 +195,6 @@ test('a draw whose refresh never ends returns within its budget and still shows 
   await clock.advance(2 * 1000)
   const ui = await drawing
   expect(isDone).toBe(true)
-  expect((await ui.find({ type: 'Text', text: /GitHub/ }))?.text).toMatch(/^1 in Doing or Review · GitHub/)
+  expect((await ui.find({ type: 'Text', text: /Issue 7/ }))?.text).toBe('#7 Issue 7')
   await ui.unmount()
 })

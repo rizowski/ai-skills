@@ -1,0 +1,326 @@
+import { expect, mock, test } from 'claude-code/testing'
+import type { TestBody } from 'claude-code/testing'
+
+import { isQuestionText } from './questions'
+
+const NOW = Date.UTC(2026, 10, 16, 12, 0)
+const PANE = {
+  plugin: 'orchestrator',
+  component: 'Pane',
+  requestId: 'orchestrator-tasks',
+  props: { title: 'Orchestrator tasks', isFocused: false, bodyColumns: 60, placement: 'dock', scroll: { offset: 0, bodyRows: 30 }, view: {} },
+} as const
+
+const DOING = { id: 'shop#1', title: 'Fix the probe', status: 'doing' }
+const REVIEW = { id: 'shop#2', title: 'Read the rollout', status: 'review' }
+const TODO = { id: 'shop#3', title: 'Move the zone', status: 'todo' }
+
+const row = (number: number, over: Record<string, unknown> = {}) => ({
+  number,
+  title: `PR ${number}`,
+  url: `https://github.com/acme/shop/pull/${number}`,
+  blocker: 'ready',
+  since: 0,
+  risk: null,
+  draft: false,
+  ...over,
+})
+const DRAFT_476 = row(476, { draft: true })
+const READY_625 = row(625, { title: 'Ship the isolation switch' })
+
+const question = (id: string, text: string, ageMinutes: number, kind = 'question') => ({
+  id,
+  kind,
+  text,
+  status: 'open',
+  created: NOW / 1000 - ageMinutes * 60,
+})
+const Q1 = question('Q-1', 'isolation: per tenant or per site?', 180)
+
+type World = {
+  tasks?: unknown[]
+  prs?: unknown[]
+  open?: unknown[]
+  /** `prs` or `ledger`: that script exits 1. */
+  failing?: string[]
+  /** The script calls are refused, as with no python3. */
+  isNoPython?: boolean
+  agents?: { id: string; description: string; type: string; status: string; startTime: number }[]
+  remote?: string | null
+  label?: string
+  calls: string[][]
+  classified: string[]
+}
+
+const world = (over: Partial<World> = {}): World => ({ calls: [], classified: [], ...over })
+
+const done = (stdout: string, exitCode = 0, stderr = '') => ({
+  value: { exitCode, stdout, stderr, isStdoutTruncated: false, isStderrTruncated: false },
+})
+
+const start = async ($: Parameters<TestBody>[0], on: Parameters<TestBody>[1], w: World) => {
+  const commands: string[] = []
+  on('command.register', (_, e) => {
+    commands.push(e.name)
+
+    return { value: { command: e.name } }
+  })
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.repo', () => ({
+    value: { root: '/repo', remote: w.remote === undefined ? 'git@github.com:acme/shop.git' : w.remote, internal: false, name: 'acme/shop' },
+  }))
+  on('fs.exists', (_, e) => ({ value: e.path === '/repo/.claude/orchestrator-tasks.json' }))
+  on('fs.read', () => ({ value: JSON.stringify({ sources: [{ type: 'mcp', server: 'kanzo', tool: 'list_tasks' }] }) }))
+  on('mcp.call', () => ({ value: { content: [{ type: 'text', text: JSON.stringify({ tasks: w.tasks ?? [] }) }], isError: false } }))
+  on('agent.list', () => ({ value: (w.agents ?? []) as never }))
+  on('tool.call', () => ({ result: { ok: true } }))
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+  on('turn.complete', (_, e) => ({ text: e.answer }))
+  on('model.classify', (_, e) => {
+    w.classified.push(e.text)
+
+    return { value: w.label ?? 'task' }
+  })
+  on('process.run', (_, e) => {
+    w.calls.push([...e.argv])
+    if (w.isNoPython) return { deny: 'spawn python3 ENOENT' }
+    const isPrs = e.argv[2]?.endsWith('/scripts/pr_ready.py') === true
+    if (w.failing?.includes(isPrs ? 'prs' : 'ledger')) return done('', 1, 'gh: not found')
+
+    return done(JSON.stringify(isPrs ? (w.prs ?? []) : (w.open ?? [])))
+  })
+  const clock = mock.clock(on, { now: NOW })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.settle()
+
+  return { clock, commands }
+}
+
+/** Draws the pane and returns all of its text. `width` also makes the draw new input. */
+const text = async ($: Parameters<TestBody>[0], width = 60) => {
+  const ui = await $.ui.mount({ ...PANE, props: { ...PANE.props, bodyColumns: width }, surface: 'terminal' })
+  const all = (await ui.find({ type: 'Box' }))?.text ?? ''
+  await ui.unmount()
+
+  return all
+}
+
+const draw = async ($: Parameters<TestBody>[0], on: Parameters<TestBody>[1], over: Partial<World>) => {
+  await start($, on, world(over))
+
+  return text($)
+}
+
+const line = async ($: Parameters<TestBody>[0], pattern: RegExp) => {
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const found = (await ui.find({ type: 'Text', text: pattern }))?.text
+  await ui.unmount()
+
+  return found
+}
+
+const turn = async ($: Parameters<TestBody>[0], prompt: string, answer: string, turnId: string) => {
+  await $.prompt.submit({ text: prompt, wait: false, origin: { kind: 'composer' } })
+  await $.turn.complete({ answer, durationMs: 1, isAborted: false, turnId, reason: 'answer' })
+}
+
+test('a short reply is never a question', () => {
+  for (const t of ['yes', 'Do it', 'ok merge', '  go   ahead now ', '']) expect(isQuestionText(t)).toBe(false)
+  expect(isQuestionText('why?')).toBe(true)
+  expect(isQuestionText('what is the state')).toBe(true)
+})
+
+test('draws only current work, ready PRs and questions', async ($, on) => {
+  const all = await draw($, on, { tasks: [DOING, REVIEW, TODO], prs: [DRAFT_476, READY_625, row(9, { blocker: 'needs review' })], open: [Q1] })
+
+  expect(all).toContain('WORKING ON')
+  expect(all).toContain('Fix the probe')
+  expect(all).toContain('READY TO MERGE')
+  expect(all).toContain('#625')
+  expect(all).toContain('QUESTIONS')
+  expect(all).toContain('Needs you: isolation')
+  expect(all.indexOf('WORKING ON')).toBeLessThan(all.indexOf('READY TO MERGE'))
+  expect(all.indexOf('READY TO MERGE')).toBeLessThan(all.indexOf('QUESTIONS'))
+  expect(all).not.toContain('#476')
+  expect(all).not.toContain('#9 ')
+  expect(all).not.toContain(REVIEW.title)
+  expect(all).not.toContain(TODO.title)
+  expect(all).not.toMatch(/refreshed|kanzo|Nothing in progress/)
+})
+
+test('the scripts run isolated, from the plugin\'s own folder, with a 120 s age for the PR rows', async ($, on) => {
+  const w = world()
+  await start($, on, w)
+
+  const runs = w.calls.map(argv => [argv[0], argv[1], argv[2]?.replace(/^\/.*\/scripts\//, ''), ...argv.slice(3)].join(' '))
+  expect(runs.sort()).toEqual(['python3 -I ledger.py list --open --json', 'python3 -I pr_ready.py status --json --max-age 120'])
+  for (const argv of w.calls) expect(argv[2]).toMatch(/^\/.+\/scripts\/[a-z_]+\.py$/)
+})
+
+test('a ready PR is a link', async ($, on) => {
+  await start($, on, world({ prs: [READY_625] }))
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect(await ui.find({ type: 'Link', href: READY_625.url } as never)).toBeDefined()
+    await ui.unmount()
+  }
+})
+
+test('nothing to show is one line, with no section', async ($, on) => {
+  const all = await draw($, on, { tasks: [TODO], prs: [DRAFT_476], open: [question('R-2', 'rename it', 5, 'request')] })
+
+  expect(all).toContain('Nothing in progress.')
+  expect(all).not.toMatch(/WORKING ON|READY TO MERGE|QUESTIONS|Needs you|Could not/)
+})
+
+test('only open questions of the ledger show, oldest first, with their age', async ($, on) => {
+  const all = await draw($, on, {
+    open: [
+      question('Q-3', 'newest one', 7),
+      question('L-4', 'a landing', 500, 'landing'),
+      question('Q-5', 'oldest one', 72 * 60),
+      question('R-6', 'a request', 500, 'request'),
+      Q1,
+    ],
+  })
+
+  expect(all).toContain('Needs you: oldest one (3d)')
+  expect(all).toContain('(3h)')
+  expect(all).toContain('Needs you: newest one (7m)')
+  expect(all.indexOf('oldest one')).toBeLessThan(all.indexOf('isolation'))
+  expect(all.indexOf('isolation')).toBeLessThan(all.indexOf('newest one'))
+  expect(all).not.toMatch(/a landing|a request/)
+})
+
+test('a title or a question longer than the pane is cut, and the age stays', async ($, on) => {
+  await start($, on, world({ prs: [row(7, { title: 'x'.repeat(80) })], open: [question('Q-1', `${'y'.repeat(80)}\nmore`, 7)] }))
+
+  const ui = await $.ui.mount({ ...PANE, props: { ...PANE.props, bodyColumns: 30 }, surface: 'terminal' })
+  const pr = (await ui.find({ type: 'Text', text: /#7/ }))?.text ?? ''
+  const asked = (await ui.find({ type: 'Text', text: /Needs you/ }))?.text ?? ''
+  expect(pr).toContain(`#7 ${'x'.repeat(26)}…`)
+  expect(pr).not.toContain('x'.repeat(27))
+  expect(asked).toHaveLength(30)
+  expect(asked).toMatch(/^Needs you: y+… \(7m\)$/)
+  await ui.unmount()
+})
+
+test('a task in progress shows the active agent that names it, with its run time', async ($, on) => {
+  const agent = (description: string, type: string, status: string, ms: number) => ({ id: type, description, type, status, startTime: NOW - ms })
+  const all = await draw($, on, {
+    tasks: [DOING, { id: 'shop#4', title: 'Fix the sync', status: 'In Progress' }],
+    agents: [
+      agent('Fix the probe (shop#1)', 'worker', 'running', 252_000),
+      agent('shop#1 lookups', 'scout', 'completed', 252_000),
+      agent('shop#12 other work', 'reviewer', 'running', 252_000),
+      agent('no task id', 'general', 'running', 252_000),
+    ],
+  })
+
+  expect(all).toContain('worker · 4m12s')
+  expect(all).toContain('Fix the sync')
+  expect(all).not.toMatch(/scout|reviewer|general/)
+})
+
+test('a failed read keeps the last good list, with one short error line', async ($, on) => {
+  const w = world({ prs: [READY_625], open: [Q1] })
+  const { clock } = await start($, on, w)
+  w.failing = ['prs']
+  w.open = []
+  await clock.advance(2 * 60 * 1000)
+
+  const all = await text($, 61)
+  expect(all).toContain('#625')
+  expect(all).toContain('Could not read pull requests.')
+  expect(all).not.toContain('Needs you')
+
+  w.failing = ['ledger']
+  w.prs = []
+  await clock.advance(2 * 60 * 1000)
+  const after = await text($, 62)
+  expect(after).not.toContain('#625')
+  expect(after).toContain('Could not read the ledger.')
+  expect(after).not.toContain('pull requests')
+})
+
+test('without gh the questions and tasks still show', async ($, on) => {
+  const all = await draw($, on, { tasks: [DOING], open: [Q1], failing: ['prs'] })
+
+  expect(all).toContain('Fix the probe')
+  expect(all).toContain('Needs you: isolation')
+  expect(all).toContain('Could not read pull requests.')
+})
+
+test('without python3 the tasks still show', async ($, on) => {
+  const all = await draw($, on, { tasks: [DOING], isNoPython: true })
+
+  expect(all).toContain('Fix the probe')
+  expect(all).toContain('Could not read pull requests and questions.')
+})
+
+test('a repository with no origin remote has no pull requests to read, and shows no error', async ($, on) => {
+  const w = world({ remote: null, open: [Q1] })
+  await start($, on, w)
+
+  expect(w.calls.map(argv => argv[2]?.split('/').pop())).toEqual(['ledger.py'])
+  expect(await text($)).not.toContain('Could not')
+})
+
+const scripts = (w: World) => w.calls.map(argv => `${argv[2]?.split('/').pop()} ${argv.slice(3).join(' ')}`)
+
+test('a write to the PRs or the ledger from the main session reads again, live', async ($, on) => {
+  const w = world()
+  const { clock } = await start($, on, w)
+  const run = async (command: string, agentId?: string) => {
+    w.calls.length = 0
+    await $.tool.call({ tool: 'Bash', command, ...(agentId ? { agentId } : {}) })
+    await clock.settle()
+
+    return scripts(w).sort()
+  }
+  const LIVE = ['ledger.py list --open --json', 'pr_ready.py status --json']
+
+  expect(await run('python3 -I "$P/scripts/pr_ready.py" reviewed 12 --head abc1234')).toEqual(LIVE)
+  expect(await run('python3 -I scripts/pr_ready.py hold 12 --after none')).toEqual(LIVE)
+  expect(await run('python3 -I scripts/pr_ready.py rework 12')).toEqual(LIVE)
+  expect(await run("python3 -I scripts/ledger.py add question 'ship it?'")).toEqual(LIVE)
+  expect(await run('python3 -I scripts/ledger.py resolve Q-1 answered --answer yes')).toEqual(LIVE)
+  expect(await run('gh pr merge 625 --squash')).toEqual(LIVE)
+  expect(await run('python3 -I scripts/pr_ready.py status')).toEqual([])
+  expect(await run('python3 -I scripts/ledger.py list --open')).toEqual([])
+  expect(await run('gh pr view 625')).toEqual([])
+  expect(await run('python3 -I scripts/ledger.py add request x', 'agent-1')).toEqual([])
+})
+
+test('a reply to the last answer goes to the classifier with its end, and a short one does not go at all', async ($, on) => {
+  const w = world()
+  await start($, on, w)
+  const RULE = 'A reply that answers or approves something in the previous message is a "task".'
+
+  await turn($, 'what does the gate check', `${'a'.repeat(500)}${'b'.repeat(999)}?`, 't1')
+  await turn($, 'yes', 'Done.', 't2')
+  await turn($, 'use the second option then', 'Ok.', 't3')
+
+  expect(w.classified).toHaveLength(2)
+  expect(w.classified[0]).toContain(RULE)
+  expect(w.classified[1]).toContain(RULE)
+  expect(w.classified[1]).toContain('Done.')
+  expect(w.classified[1]).not.toContain('bbbb')
+
+  await turn($, 'why does it fail', `${'a'.repeat(500)}${'b'.repeat(999)}?`, 't4')
+  await $.turn.complete({ answer: 'subagent words', durationMs: 1, isAborted: false, turnId: 'a1', reason: 'answer', agentId: 'agent-1' })
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: true, turnId: 't5', reason: 'aborted' })
+  await turn($, 'and what about the rest', 'Ok.', 't6')
+
+  const last = w.classified.at(-1) ?? ''
+  expect(last).toContain(`Previous message:\n${'b'.repeat(999)}?\n`)
+  expect(last).not.toContain('subagent words')
+})
+
+test('the review pane options of an older config are ignored', { options: { reviewPane: true, reviewLabel: 'needs me' } }, async ($, on) => {
+  const { commands } = await start($, on, world())
+
+  expect(commands).toEqual(['orchestrator-tasks'])
+})

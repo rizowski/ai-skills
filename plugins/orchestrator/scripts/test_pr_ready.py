@@ -642,7 +642,9 @@ class Cli(Stubbed):
     def test_reviewed_takes_a_short_sha_and_status_shows_the_risk(self):
         self.led.set_pr(12, promoted=self.head)
         self.seen(self.head)
+        self.rows(1000)
         self.assertEqual(self.run_cli("reviewed", "12", "--head", self.head[:8], "--risk", "drops a column")[0], 0)
+        self.assertFalse(os.path.exists(pr_ready.saved_path(self.repo)))
         self.assertEqual((self.led.pr(12)["reviewed"], self.led.pr(12).get("promoted")), (self.head, None))
         code, out = self.run_cli("status", "--json")
         row = json.loads(out)[0]
@@ -714,6 +716,83 @@ class Cli(Stubbed):
 
     def test_bad_usage(self):
         self.assertEqual(self.run_cli("merge", "12")[0], 2)
+
+
+class Saved(Stubbed):
+    """`status --max-age`: the rows of the last refresh, so a second reader asks GitHub nothing."""
+
+    def setUp(self):
+        super().setUp()
+        self.chdir()
+
+    def status(self, at, *args):
+        with mock.patch.object(pr_ready.time, "time", return_value=at):
+            code, out = self.run_cli("status", "--json", *args)
+        self.assertEqual(code, 0, self.err)
+        return json.loads(out)
+
+    def asked(self, at, *args):
+        """True when this read asked GitHub."""
+        before = len(self.gh.calls)
+        self.status(at, *args)
+        return len(self.gh.calls) > before
+
+    def test_fresh_rows_are_served_without_gh(self):
+        rows = self.rows(1000)  # as the watchdog saves them
+        self.gh.calls.clear()
+        self.assertEqual(self.status(1119, "--max-age", "120"), [rows[12]])
+        self.assertEqual(self.gh.calls, [])
+
+    def test_old_rows_are_read_live_and_saved_again(self):
+        self.rows(1000)
+        self.assertTrue(self.asked(1120, "--max-age", "120"))
+        self.assertFalse(self.asked(1121, "--max-age", "120"))
+
+    def test_nothing_saved_is_read_live(self):
+        self.assertTrue(self.asked(1000, "--max-age", "120"))
+
+    def test_rows_from_the_future_are_read_live(self):
+        self.rows(1000)
+        self.assertTrue(self.asked(900, "--max-age", "120"))
+
+    def test_status_without_max_age_is_always_live(self):
+        self.rows(1000)
+        self.assertTrue(self.asked(1001))
+
+    def test_an_empty_list_is_saved_too(self):
+        self.gh.prs.clear()
+        self.rows(1000)
+        self.gh.calls.clear()
+        self.assertEqual(self.status(1001, "--max-age", "120"), [])
+        self.assertEqual(self.gh.calls, [])
+
+    def test_a_broken_saved_file_is_read_live(self):
+        self.rows(1000)
+        for text in ("{", "[]", '{"at": "x", "rows": []}', '{"at": 1000}'):
+            with open(pr_ready.saved_path(self.repo), "w") as f:
+                f.write(text)
+            self.assertTrue(self.asked(1001, "--max-age", "120"), text)
+
+    def test_a_failed_save_does_not_fail_the_read(self):
+        write = orch_state.write_json_atomic
+
+        def full(path, obj):
+            if path == pr_ready.saved_path(self.repo):
+                raise OSError("disk full")
+            write(path, obj)
+
+        with mock.patch.object(orch_state, "write_json_atomic", full):
+            self.assertEqual(self.quietly(self.rows, 1000)[12]["number"], 12)
+        self.assertIn("disk full", self.err.getvalue())
+
+    def test_a_write_command_drops_the_saved_rows(self):
+        for args in (("hold", "12", "--after", "#4"), ("rework", "12")):
+            self.rows(1000)
+            self.assertEqual(self.run_cli(*args)[0], 0, self.err)
+            self.assertFalse(os.path.exists(pr_ready.saved_path(self.repo)), args)
+
+    def test_max_age_takes_a_number(self):
+        self.assertEqual(self.run_cli("status", "--max-age", "soon")[0], 2)
 
 
 class Fields(unittest.TestCase):

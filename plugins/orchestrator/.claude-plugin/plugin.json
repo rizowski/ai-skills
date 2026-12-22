@@ -1,7 +1,7 @@
 {
   "name": "orchestrator",
   "version": "3.15.0",
-  "description": "Runs a Claude Code session as an orchestrator: it manages worker subagents against a priorities file, does no task work itself, and shows the project's tracker tasks and your questions with their answers in a pane.",
+  "description": "Runs a Claude Code session as an orchestrator: it manages worker subagents against a priorities file, does no task work itself, and shows current work, pull requests ready to merge and questions in a pane.",
   "author": {
     "name": "rizowski"
   },
@@ -24,18 +24,6 @@
       "title": "PR status line",
       "description": "Show the current branch's PR number, state, checks and review in the status line.",
       "default": false
-    },
-    "reviewPane": {
-      "type": "boolean",
-      "title": "Ready for review pane",
-      "description": "Show a pane that lists the open pull requests that carry the review label, one line each, as links.",
-      "default": false
-    },
-    "reviewLabel": {
-      "type": "string",
-      "title": "Review label",
-      "description": "The pull request label that means ready for your review.",
-      "default": "ready for review"
     }
   }
 }

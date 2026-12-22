@@ -53,7 +53,6 @@ const groupByStatus = (items: Item[], statuses: string[]): TaskGroup[] =>
   statuses
     .map(status => ({
       id: status,
-      title: status,
       tasks: items
         .filter(item => item.status === status)
         .sort((a, b) => a.number - b.number)
@@ -74,7 +73,7 @@ const groupByStatus = (items: Item[], statuses: string[]): TaskGroup[] =>
 export type GithubCache = Omit<Cached, 'key'>
 
 const cacheKey = (source: GithubSource, owner: string, name: string | undefined) =>
-  `github-${[owner, name ?? '', (source.projects ?? ['*']).join(','), source.statuses.join(',')].join('__').replace(/[^A-Za-z0-9._,-]/g, '_')}.json`
+  `github-v2-${[owner, name ?? '', (source.projects ?? ['*']).join(','), source.statuses.join(',')].join('__').replace(/[^A-Za-z0-9._,-]/g, '_')}.json`
 
 /**
  * Reads the issues and pull requests of this repository from the owner's
@@ -113,20 +112,7 @@ const readProjects = async (source: GithubSource, remote: string | null | undefi
   const items = perProject.flat()
   const relevant = projects.filter((_, i) => (perProject[i]?.length ?? 0) > 0).map(p => p.number)
 
-  const shown = source.statuses.join(' or ')
-
-  return {
-    relevant,
-    seen,
-    isFull,
-    loaded: {
-      label: GITHUB_LABEL,
-      groups: groupByStatus(items, source.statuses),
-      noun: `in ${shown}`,
-      emptyText: `No issue in ${shown} on GitHub.`,
-      isAlwaysGrouped: true,
-    } satisfies Loaded,
-  }
+  return { relevant, seen, isFull, loaded: { groups: groupByStatus(items, source.statuses) } satisfies Loaded }
 }
 
 /**

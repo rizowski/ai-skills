@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Give each open PR of the user one blocker, and take reviewed PRs out of draft.
 
-Usage: python3 -I pr_ready.py status [--json]
+Usage: python3 -I pr_ready.py status [--json] [--max-age SECONDS]
        python3 -I pr_ready.py reviewed N --head SHA [--risk TEXT]
        python3 -I pr_ready.py hold N --after PR|Q-ID|none
        python3 -I pr_ready.py rework N
@@ -17,6 +17,10 @@ lines of code. `rework` clears the review, puts the PR back in draft and labels 
 may fetch commits (never a local branch, the index or the checkout). Promotion is
 `promote()`, which only other scripts call.
 
+Every read of the rows is saved in the state folder. `status --max-age SECONDS` prints the saved
+rows, and asks GitHub nothing, when they are younger than that. `reviewed`, `hold` and `rework`
+drop the saved rows.
+
 Exit codes: 0 done, 1 gh, git or the ledger failed, 2 bad usage.
 """
 
@@ -30,6 +34,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import orch_state  # noqa: E402
 import pr_watch  # noqa: E402
 from ledger import Ledger  # noqa: E402
 
@@ -205,6 +210,37 @@ def _current_hold(slug, led, number, prs):
             return rec, pr_numbers, question_ids
 
 
+def saved_path(cwd):
+    """Where the rows of the repo at cwd are saved."""
+    return os.path.join(orch_state.state_dir(), "pr-rows", orch_state.project_slug(cwd) + ".json")
+
+
+def _save(cwd, rows, now):
+    try:
+        orch_state.write_json_atomic(saved_path(cwd), {"at": now, "rows": rows})
+    except OSError as e:
+        print("pr_ready: the rows were not saved: %s" % e, file=sys.stderr)
+
+
+def saved_rows(cwd, now, max_age):
+    """The rows of the last refresh when they are younger than max_age seconds, else None."""
+    try:
+        with open(saved_path(cwd), encoding="utf-8") as f:
+            saved = json.load(f)
+        return saved["rows"] if 0 <= now - saved["at"] < max_age else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _forget_rows(cwd):
+    try:
+        os.remove(saved_path(cwd))
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        print("pr_ready: the saved rows were not removed: %s" % e, file=sys.stderr)
+
+
 def refresh(cwd, slug, now, prs=None):
     """One row per open PR of the user, from live data. A failed `gh` search raises.
 
@@ -245,6 +281,7 @@ def refresh(cwd, slug, now, prs=None):
                      "reviewed": reviewed, "held_by": rec.get("held_by"),
                      "undone": pr["draft"] and rec.get("promoted") == head,
                      "unknown": pr["mergeable"] == "UNKNOWN"})
+    _save(cwd, rows, now)
     return rows
 
 
@@ -479,7 +516,9 @@ def _hold(led, args):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("status").add_argument("--json", action="store_true")
+    status = sub.add_parser("status")
+    status.add_argument("--json", action="store_true")
+    status.add_argument("--max-age", type=float, metavar="SECONDS")
     reviewed = sub.add_parser("reviewed")
     reviewed.add_argument("number", type=int)
     reviewed.add_argument("--head", required=True)
@@ -496,7 +535,9 @@ def main(argv=None):
     try:
         if args.cmd == "status":
             now = time.time()
-            rows = refresh(cwd, pr_watch.repo_slug(None), now)
+            rows = None if args.max_age is None else saved_rows(cwd, now, args.max_age)
+            if rows is None:
+                rows = refresh(cwd, pr_watch.repo_slug(None), now)
             if args.json:
                 print(json.dumps(rows))
             else:
@@ -506,12 +547,15 @@ def main(argv=None):
                     print("no open pull requests")
             return 0
         led = Ledger(cwd)
-        if args.cmd == "reviewed":
-            _reviewed(cwd, led, args)
-        elif args.cmd == "hold":
-            _hold(led, args)
-        else:
-            _rework(led, args.number)
+        try:
+            if args.cmd == "reviewed":
+                _reviewed(cwd, led, args)
+            elif args.cmd == "hold":
+                _hold(led, args)
+            else:
+                _rework(led, args.number)
+        finally:
+            _forget_rows(cwd)  # also after a failure: rework clears the review before gh runs
     except ValueError as e:
         # A gh answer that is not JSON is a ValueError too, but not bad usage.
         print("pr_ready: %s" % e, file=sys.stderr)
