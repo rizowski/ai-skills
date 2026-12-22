@@ -53,10 +53,7 @@ def body(prompt):
 
 def role_name(written, merged):
     """The configured role that `written` names, without regard to case, else None."""
-    if written in merged["models"]:
-        return written
-    same = [r for r in merged["models"] if r.lower() == written.lower()]
-    return same[0] if len(same) == 1 else None
+    return next((r for r in merged["models"] if r.lower() == written.lower()), None)
 
 
 def role_list(merged):
@@ -70,14 +67,15 @@ def role_list(merged):
 
 
 def handoff_name_reason(model, role, merged):
-    """The problem with a `model` that is the handoff name, or [] for any other model. `role`
-    is None when the start names no known role; the fix is then the `fallback` model."""
+    """The problem with a `model` that is the handoff name, or [] for any other model. The
+    handoff skill is offered only when `role` is handed off. `role` is None when the start
+    names no known role; the fix is then the `fallback` model."""
     name = merged["handoff"]["name"][0]
     if not name or model != name:
         return []
-    value = settings.resolve(role or "fallback", merged)[1]
-    return [f'"{name}" is a handoff worker, not an Agent model: load the skill "{merged["handoff"]["skill"][0]}" '
-            f'and follow it, or set `model` to "{settings.agent_alias(value)}"']
+    skill, value = settings.resolve(role or "fallback", merged)
+    offer = f'load the skill "{skill}" and follow it, or ' if role and skill else ""
+    return [f'"{name}" is a handoff worker, not an Agent model: {offer}set `model` to "{settings.agent_alias(value)}"']
 
 
 def role_reasons(ti, merged, subagent):

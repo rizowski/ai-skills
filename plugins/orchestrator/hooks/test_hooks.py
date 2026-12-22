@@ -12,7 +12,6 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-import agent_guard  # noqa: E402
 import guard_lib  # noqa: E402
 import report_check  # noqa: E402
 import worker_limits  # noqa: E402
@@ -250,7 +249,9 @@ class AgentGuard(Base):
             self.assertIn('"athena" is a handoff worker', reason)
             self.assertIn('load the skill "athena-handoff"', reason)
             self.assertIn('"sonnet"', reason)
-        self.assertIn('"athena" is a handoff worker', self.deny("x", model="athena", agent_id="a1"))
+        reason = self.deny("x", model="athena", agent_id="a1")
+        self.assertIn('"athena" is a handoff worker', reason)
+        self.assertNotIn("athena-handoff", reason)
 
     def test_handoff_name_fix_names_the_model_of_the_role(self):
         self.write_settings({"models": {"docs": "haiku"},
@@ -258,6 +259,19 @@ class AgentGuard(Base):
         reason = self.deny("Role: docs\nHandoff failed: x", model="athena")
         self.assertIn('set `model` to "haiku"', reason)
         self.assertNotIn('"sonnet"', reason)
+
+    def test_handoff_skill_is_offered_only_for_a_handed_off_role(self):
+        self.write_settings(ATHENA_SETTINGS)
+        for role, model in (("prReview", "opus"), ("advisor", "fable"), ("review", "sonnet")):
+            reason = self.deny("Role: " + role, model="athena")
+            self.assertNotIn("athena-handoff", reason, role)
+            self.assertIn('set `model` to "%s"' % model, reason)
+        for prompt, extra in (("x", {}), ("Role: builder", {}), ("x", {"agent_id": "a1"}),
+                              ("Role: worker\nRole: fix", {})):
+            reason = self.deny(prompt, model="athena", **extra)
+            self.assertIn('"athena" is a handoff worker', reason, prompt)
+            self.assertNotIn("athena-handoff\" and follow", reason.split("; ")[0], prompt)
+        self.assertIn('load the skill "athena-handoff"', self.deny("Role: worker", model="athena"))
 
     def test_all_problems_in_one_deny(self):
         self.write_settings(ATHENA_SETTINGS)

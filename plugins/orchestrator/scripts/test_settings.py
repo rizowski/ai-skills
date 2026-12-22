@@ -41,8 +41,8 @@ class Merge(Base):
         self.assertEqual(settings.load(self.project, self.home)["handoff"]["skill"], (None, "default"))
 
     def test_user_overrides_default(self):
-        self.write("user", {"models": {"worker": "claude-athena"}})
-        self.assertEqual(self.model("worker"), ("claude-athena", "user"))
+        self.write("user", {"models": {"worker": "claude-opus-5-6"}})
+        self.assertEqual(self.model("worker"), ("claude-opus-5-6", "user"))
         self.assertEqual(self.model("review"), ("sonnet", "default"))
 
     def test_project_overrides_user(self):
@@ -108,8 +108,8 @@ class BadInput(Base):
         self.fails({"models": {"worker": "gpt-4"}}, "'gpt-4'")
 
     def test_model_value_is_stripped_and_aliases_pass(self):
-        self.write("user", {"models": {"worker": " claude-x-1 ", "fix": "fable", "review": "opus"}})
-        self.assertEqual(self.model("worker")[0], "claude-x-1")
+        self.write("user", {"models": {"worker": " claude-sonnet-1 ", "fix": "fable", "review": "opus"}})
+        self.assertEqual(self.model("worker")[0], "claude-sonnet-1")
         self.assertEqual(self.model("fix")[0], "fable")
 
     def test_handoff_roles_need_a_skill(self):
@@ -235,6 +235,28 @@ class Roles(Base):
         self.write("project", {"models": {"docs": "haiku"}})
         merged = self.load({"handoff": {"skill": "athena-handoff", "roles": ["docs"]}})
         self.assertEqual(settings.resolve("docs", merged), ("athena-handoff", "haiku"))
+
+    def test_role_name_that_differs_from_a_built_in_only_in_case(self):
+        self.write("project", {"models": {"prreview": "opus"}})
+        with self.assertRaises(settings.SettingsError) as cm:
+            settings.load(self.project, self.home)
+        self.assertIn(os.path.join("project", ".claude", settings.FILE_NAME), str(cm.exception))
+        self.assertIn('write "prReview"', str(cm.exception))
+        self.assertNotIn(os.path.join("home", ".claude"), str(cm.exception))
+
+    def test_custom_role_names_that_differ_only_in_case(self):
+        self.fails({"models": {"docs": "haiku", "Docs": "opus"}}, "differ only in case")
+        self.write("project", {"models": {"DOCS": "opus"}})
+        with self.assertRaises(settings.SettingsError) as cm:
+            self.load({"models": {"docs": "haiku"}})
+        for level in ("home", "project"):
+            self.assertIn(os.path.join(level, ".claude", settings.FILE_NAME), str(cm.exception))
+
+    def test_model_id_without_a_family(self):
+        for value in ("claude-athena", "claude-x-1", "claude-opusx"):
+            self.fails({"models": {"worker": value}}, "names no family")
+        self.assertEqual(self.load({"models": {"worker": "claude-3-5-haiku-1"}})["models"]["worker"][0],
+                         "claude-3-5-haiku-1")
 
     def test_resolve_unknown_role(self):
         with self.assertRaises(settings.SettingsError):

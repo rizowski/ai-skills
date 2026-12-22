@@ -11,8 +11,9 @@ Files, lowest priority first:
 
 The main checkout is the first `worktree` line of `git worktree list --porcelain`, the same
 project rule as the priorities file. A missing file means no override. A file that is not
-valid JSON, an unknown key, a bad role name or a value of the wrong type raises
-SettingsError: there is no silent fallback.
+valid JSON, an unknown key, a bad role name, a value of the wrong type, two role names that
+differ only in case, or a "claude-" model id that names no family (haiku, sonnet, opus,
+fable) raises SettingsError: there is no silent fallback.
 
 Roles are the built-in ones in DEFAULTS["models"] and any other name in "models" (letters,
 digits, "-" and "_"). The roles in CLAUDE_ONLY_ROLES must be Claude models and cannot be
@@ -123,6 +124,9 @@ def read_file(path):
         if not isinstance(value, str) or not value.strip():
             _fail(path, 'the model for role %r must be a non-empty string' % role)
         value = models[role] = value.strip()
+        if value.startswith(MODEL_PREFIX) and agent_alias(value) not in MODEL_ALIASES:
+            _fail(path, "the model %r for role %r names no family (%s), so no agent can start on it"
+                  % (value, role, ", ".join(MODEL_ALIASES)))
     handoff = _section(path, data, "handoff")
     for key in handoff:
         if key not in DEFAULTS["handoff"]:
@@ -143,6 +147,20 @@ def read_file(path):
     return data
 
 
+def _check_role_case(models, paths):
+    """Fail on two role names that differ only in case: `Role:` lines ignore case, and a
+    misspelt built-in role would be a new role that changes nothing."""
+    seen = {}
+    for role, (_, source) in models.items():  # the built-in roles come first
+        other = seen.setdefault(role.lower(), role)
+        if other == role:
+            continue
+        if other in DEFAULTS["models"]:
+            _fail(paths[source], 'unknown role %r in "models": write "%s"' % (role, other))
+        files = dict.fromkeys(paths[s] for s in (models[other][1], source))
+        _fail(" and ".join(files), "the role names %r and %r differ only in case: keep one" % (other, role))
+
+
 def load(project=None, home=None):
     """{"models": {role: (value, source)}, "handoff": {key: (value, source)}}.
 
@@ -156,6 +174,7 @@ def load(project=None, home=None):
             for key, value in (data.get(section) or {}).items():
                 merged[section][key] = (value, source)
     where = " or ".join(p for _, p in paths)
+    _check_role_case(merged["models"], dict(paths))
     for role in merged["handoff"]["roles"][0]:  # here, because another file may add the role
         if role not in merged["models"]:
             _fail(where, "unknown role %r in \"handoff.roles\" (allowed: %s)" % (role, ", ".join(merged["models"])))
