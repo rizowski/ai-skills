@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """PreToolUse, PostToolUse and PostToolUseFailure hook on AskUserQuestion: keep every question.
 
-Pre saves each question as open in the ledger (scripts/ledger.py). Post resolves the
-questions that have an answer. On a re-ask only (the same text was asked before), an answer
-that starts with "work on it", "file it" or "drop it" sets working, filed or dropped; every
-other answer sets answered. A dialog that times out, is closed or gets no Post event leaves
-its questions open. Subagents do not ask the user, so their calls are ignored. Config key to switch it off: "question_ledger": false.
+Pre saves each question as open in the ledger (scripts/ledger.py). A question with the text of
+an open request is that request, asked again. Post resolves the questions that have an answer.
+On a re-ask only (the same text was asked before), an answer that starts with "work on it",
+"file it" or "drop it" sets working, filed or dropped. Every other answer sets a question to
+answered. A request stays open with that answer saved, because only those three choices settle
+it, and the session is told so. A dialog that times out, is closed or gets no Post event leaves
+its questions open. Subagents do not ask the user, so their calls are ignored. Config key to
+switch it off: "question_ledger": false.
 """
 
 import os
@@ -61,23 +64,32 @@ def main():
             led.add("question", q["question"], options=[o["label"] for o in q.get("options") or []])
         return
     answers = answers_of(data.get("tool_response"), questions)
-    missed = []
+    missed, unsettled = [], []
     for question in questions:
         item = led.open_item("question", question)
         if item is None:
             continue
         if question in answers:
             choice = item["asked"] > 1 and CHOICE.match(answers[question])
-            status = CHOICES[choice.group(1).lower()] if choice else "answered"
-            led.resolve(item["id"], status, answer=answers[question])
+            status, answer = CHOICES[choice.group(1).lower()] if choice else "answered", answers[question]
+            if item["kind"] == "request":
+                answer = "; ".join(filter(None, (item["answer"], answer)))  # keep the words of an earlier ask
+                if not choice:
+                    status = "open"
+                    unsettled.append(item["id"])
+            led.resolve(item["id"], status, answer=answer)
         else:
             missed.append(item["id"])
+    notes = []
     if missed:
-        guard_lib.emit({"hookSpecificOutput": {
-            "hookEventName": event,
-            "additionalContext": "Saved as %s. Do not assume the answer. Go on with work that does not need it; "
-                                 "it will be asked again." % ", ".join(missed),
-        }})
+        notes.append("Saved as %s. Do not assume the answer. Go on with work that does not need it; "
+                     "it will be asked again." % ", ".join(missed))
+    if unsettled:
+        notes.append("The answer is saved on %s, which stays open because it is none of: work on it, file it, "
+                     "drop it. Do what the answer says. When it settles the request, run ledger.py resolve with "
+                     "done, working, filed or dropped." % ", ".join(unsettled))
+    if notes:
+        guard_lib.emit({"hookSpecificOutput": {"hookEventName": event, "additionalContext": " ".join(notes)}})
 
 
 if __name__ == "__main__":

@@ -119,6 +119,58 @@ class Questions(RepoBase):
             self.assertEqual(self.chosen("Q%d?" % n, label), "answered", label)
         self.assertEqual(len(self.answers()), 3)
 
+    def request(self, text="Add dark mode"):
+        """An open request that is asked again with its saved wording."""
+        self.led.add("request", text, now=0)
+        self.pre("add  DARK mode" if text == "Add dark mode" else text)
+
+    def test_asked_again_request_is_the_same_item(self):
+        self.request()
+        item, = self.led.find([])
+        self.assertEqual((item["id"], item["kind"], item["text"], item["asked"], item["status"]),
+                         ("R-1", "request", "Add dark mode", 2, "open"))
+        self.assertGreater(item["last_asked"], 0)
+
+    def test_choices_for_a_request(self):
+        for n, (label, status) in enumerate((("Work on it (Recommended)", "working"), ("File it", "filed"),
+                                             ("drop it", "dropped"))):
+            text = "Request %d" % n
+            self.request(text)
+            self.assertIsNone(self.post({"answers": {text: label}}))
+            item, = self.led.find([text])
+            self.assertEqual((item["kind"], item["status"], item["answer"]), ("request", status, label))
+
+    def test_other_answer_keeps_the_request_open_with_the_words(self):
+        self.request()
+        out = self.post({"answers": {self.asked[0]: "Only after the release"}})
+        item, = self.led.find([])
+        self.assertEqual((item["id"], item["status"], item["answer"]), ("R-1", "open", "Only after the release"))
+        text = out["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("R-1", text)
+        self.assertIn("stays open", text)
+        self.assertNotIn("Do not assume", text)
+        self.pre("Add dark mode")
+        self.post({"answers": {"Add dark mode": "Drop it"}})
+        item, = self.led.find([])
+        self.assertEqual((item["status"], item["answer"]), ("dropped", "Only after the release; Drop it"))
+
+    def test_unanswered_request_stays_one_open_item(self):
+        self.request()
+        out = self.post(TIMEOUT)
+        self.assertIn("Saved as R-1.", out["hookSpecificOutput"]["additionalContext"])
+        self.assertEqual([i["id"] for i in self.led.find([])], ["R-1"])
+        self.assertEqual(len(self.open()), 1)
+
+    def test_new_text_is_a_new_question_beside_a_request(self):
+        self.request()
+        self.pre("Which color?")
+        self.assertEqual([i["id"] for i in self.open()], ["R-1", "Q-2"])
+
+    def test_closed_request_is_not_reopened_by_a_question(self):
+        self.led.resolve(self.led.add("request", "A?")["id"], "done")
+        self.pre("A?")
+        self.assertEqual([i["id"] for i in self.open()], ["Q-2"])
+
     def test_text_answers_with_quotes_and_commas(self):
         a, b, c = 'Use "main", or a branch?', "Ship it, today?", "Skipped?"
         for lead, tail in (("Your questions have been answered: ",

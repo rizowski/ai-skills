@@ -50,9 +50,12 @@ def _new_item(data, kind, text, options, status, answer, ref, now):
 
 
 def _find_open(data, kind, text):
-    for item in data["items"].values():
-        if item["status"] == "open" and item["kind"] == kind and _normalized(item["text"]) == _normalized(text):
-            return item
+    """The open item of this kind with this text. A question also matches an open request, because
+    a request is asked again as a question."""
+    for wanted in (kind, "request") if kind == "question" else (kind,):
+        for item in data["items"].values():
+            if item["status"] == "open" and item["kind"] == wanted and _normalized(item["text"]) == _normalized(text):
+                return item
     return None
 
 
@@ -92,9 +95,9 @@ class Ledger:
         return sorted(self._read()["items"].values(), key=_number)
 
     def add(self, kind, text, options=(), ref=None, now=None):
-        """A new open item, or the open item of this kind that already has this text.
+        """A new open item, or the open item that already has this text (see _find_open).
 
-        That item takes the new options and ref when they are not empty."""
+        That item keeps its kind and takes the new options and ref when they are not empty."""
         if kind not in PREFIXES:
             raise ValueError("unknown kind %r" % kind)
         now = time.time() if now is None else now
@@ -127,7 +130,7 @@ class Ledger:
             return item
 
     def open_item(self, kind, text):
-        """The open item of this kind with this text, or None."""
+        """The open item that `add` would update, or None."""
         return _find_open(self._read(), kind, text)
 
     def open_items(self):

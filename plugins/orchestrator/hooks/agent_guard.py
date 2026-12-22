@@ -11,14 +11,15 @@ settings (scripts/settings.py) name the model of each role. Denies when:
     setting of "claude-opus-5-6" wants "opus")
   - the role is handed off and the first 5 lines have no `Handoff failed: <reason>` line
   - `model` is the handoff name
-  - the agent type is in `writing_agents` (config) and `isolation` is not "worktree",
-    unless its prompt starts with "Read-only" or "Change nothing" (after any `Role:`,
-    `Handoff failed:` and blank lines)
+  - the main session starts an agent type of `writing_agents` (config) and `isolation` is not
+    "worktree", unless its prompt starts with "Read-only" or "Change nothing" (after any
+    `Role:`, `Handoff failed:` and blank lines). A helper of a subagent, such as one that
+    /simplify starts in a worker, must see the tree of its parent, so it needs none
 In a subagent's start, a `Role:` line counts only when its whole value is a known role; any
 other such line is prose and is ignored. The main session is strict. All problems of one start
 are in one deny text, each with its fix. The input is never rewritten, because auto mode can
 refuse a rewritten call. A broken settings file denies a main-session start with the file
-and the problem; a subagent's start is then checked only for fork and worktree.
+and the problem; a subagent's start is then checked only for fork.
 Config key to switch it off: "agent_guard": false. Never blocks another tool.
 """
 
@@ -126,7 +127,7 @@ def decide(data, cfg, merged=None, broken=None):
         reasons += role_reasons(ti, merged, subagent)
     elif not subagent:
         reasons.append(f"the model settings are broken, so no role has a model: fix that file ({broken})")
-    if kind in guard_lib.writing_agents(cfg) and ti.get("isolation") != "worktree":
+    if not subagent and kind in guard_lib.writing_agents(cfg) and ti.get("isolation") != "worktree":
         if not READ_ONLY.match(body(str(ti.get("prompt") or ""))):
             reasons.append(f'"{kind}" can write code: set isolation "worktree" '
                            '(or give it a "Read-only" brief)')

@@ -37,7 +37,7 @@ Mistakes that reviews keep finding. Avoid them in new code:
 Keep your context small. Every tool call adds to your context, and every later call reads all of it again, so a long run costs more with each step.
 
 - Do not start helper agents for searches a grep can answer. Start one only when the repo requires it (for example a review agent before a commit) or the work truly splits.
-- Give every helper agent an explicit `model` chosen for the job, never above your own model. Start the prompt of a helper that only reads, such as the review helpers of `/simplify`, with the line `Read-only: change nothing.` Without it, a hook denies a `general-purpose` helper that has no worktree of its own.
+- Give every helper agent an explicit `model` chosen for the job, never above your own model.
 - Read large output through a filter (grep, head, a short script). Do not read images or long logs whole unless the task is about them.
 - If the task needs much more work than the brief says, commit the current step, then stop and report the rest as separate next steps.
 - If an advisor is attached, consult it at most twice: when you are stuck after a real attempt, and before a choice that is hard to undo. Each advisor call reads your whole transcript at the advisor's rates, without the cache.

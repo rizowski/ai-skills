@@ -41,10 +41,10 @@ It denies an agent start that breaks a rule. One deny text names every problem o
 - `model` is missing, or is not the model of that role. A full model id in the settings, such as `claude-opus-5-6`, matches the alias of its family (`opus`). So another model needs another role, for example `Role: escalation`
 - the settings hand the role off, and the first 5 lines have no `Handoff failed: <reason>` line. With that line, the agent starts on the fallback model
 - `model` is the name of the handoff worker
-- the agent type is in `writing_agents` and `isolation` is not `worktree`. A prompt that starts with "Read-only" or "Change nothing" is exempt. The `Role:`, `Handoff failed:` and blank lines before it do not count
+- the main session starts an agent type of `writing_agents` and `isolation` is not `worktree`. A prompt that starts with "Read-only" or "Change nothing" is exempt. The `Role:`, `Handoff failed:` and blank lines before it do not count
 - the model settings file is broken. The reason names the file and the problem
 
-A start by a subagent needs no `Role:` line, because skills such as `/code-review` start their own agents there. If its `Role:` line names a known role, the rules above apply. Any other such line is ignored. With a broken settings file, only the `fork` and `worktree` rules apply to it.
+A start by a subagent needs no `Role:` line, because skills such as `/code-review` start their own agents there. If its `Role:` line names a known role, the rules above apply. Any other such line is ignored. The `worktree` rule never applies to it, because a helper of `/simplify` or `/code-review` must see the tree of the worker that started it. With a broken settings file, only the `fork` rule applies to it.
 
 It never blocks another tool.
 
@@ -54,7 +54,9 @@ It saves each question as open before the dialog shows, and resolves it when the
 
 An answer is also kept as a decision, which `ledger.py find` searches. When a question is asked again with the same wording, an answer that starts with "work on it", "file it" or "drop it" sets the status `working`, `filed` or `dropped`. The match ignores case and spacing. Any other wording makes a second item.
 
-The hook saves only questions. A request of the user that is not finished goes in with `ledger.py add request`, and the watchdog adds the landings.
+An open request is asked again in the same way: a question with its saved wording updates the request and makes no second item. The three answers set its status too. With any other answer, the request stays open and the answer is saved on it, because only those three settle a request. The hook tells the session to act on the answer and then to resolve the request with `ledger.py resolve`.
+
+The hook adds only questions. A request of the user that is not finished goes in with `ledger.py add request`, and the watchdog adds the landings.
 
 ## 3. Due gate (Stop), key `due_gate`
 

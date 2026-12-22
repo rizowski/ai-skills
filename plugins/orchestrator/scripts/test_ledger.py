@@ -68,6 +68,15 @@ class Items(Base):
         self.led.resolve(a["id"], "dropped")
         self.assertNotEqual(self.led.add("question", "Add dark mode")["id"], a["id"])
 
+    def test_question_with_the_text_of_an_open_request_is_that_request(self):
+        r = self.led.add("request", "Add dark mode", now=0)
+        q = self.led.add("question", "add  dark mode", options=("Drop it",), now=50)
+        self.assertEqual((q["id"], q["kind"], q["asked"], q["last_asked"], q["options"]),
+                         (r["id"], "request", 2, 50, ["Drop it"]))
+        self.assertEqual(self.led.open_item("question", "Add dark mode"), q)
+        self.led.add("landing", "PR 7", now=0)
+        self.assertEqual(self.led.add("question", "PR 7")["id"], "Q-3")
+
     def test_answer_becomes_a_findable_decision(self):
         q = self.led.add("question", "Which isolation for the CI runners?")
         self.led.resolve(q["id"], "answered", answer="Shelve it")

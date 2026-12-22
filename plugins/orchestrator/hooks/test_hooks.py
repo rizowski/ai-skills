@@ -311,9 +311,15 @@ class AgentGuard(Base):
         return self.deny(prompt, subagent_type="general-purpose", model="sonnet", **ti)
 
     def test_writing_type_needs_worktree(self):
-        for extra in ({}, {"agent_id": "a1"}):
-            self.assertIn("worktree", self.build("Role: worker\nbuild it", **extra))
-            self.assertIsNone(self.build("Role: worker\nbuild it", isolation="worktree", **extra))
+        self.assertIn("worktree", self.build("Role: worker\nbuild it"))
+        self.assertIsNone(self.build("Role: worker\nbuild it", isolation="worktree"))
+
+    def test_subagent_helper_shares_the_tree_of_its_parent(self):
+        for prompt in ("Review the diff", "Role: worker\nbuild it"):
+            self.assertIsNone(self.build(prompt, agent_id="a1"), prompt)
+            self.assertIn("worktree", self.build(prompt), prompt)
+        self.write_settings("{broken")
+        self.assertIsNone(self.build("Review the diff", agent_id="a1"))
 
     def test_read_only_brief_exempts_without_background(self):
         for extra in ({}, {"run_in_background": True}):
@@ -327,7 +333,6 @@ class AgentGuard(Base):
         for head in ("Role: worker\n", "\n Role: worker\n\nHandoff failed: x\n\n"):
             for body in ("Change nothing. Report the callers.", "  **Read-only**: list files."):
                 self.assertIsNone(self.build(head + body), head + body)
-        self.assertIsNone(self.build("Read-only. List.", agent_id="a1"))
 
     def test_broken_settings_deny_the_main_session(self):
         self.write_settings("{broken")

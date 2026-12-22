@@ -165,11 +165,11 @@ The ledger keeps what I did not answer, across sessions. The hooks save each
 
 - Before you ask about something that may be settled, run `ledger.py find <words>`.
 - When you do not finish a request of mine in the same turn, run
-  `ledger.py add request "<what I asked>"`. Then `resolve <R-ID>` it as `done`, or as `working`
-  once a task tracks it.
-- To bring an open item back, ask it with its saved wording, word for word, because new
-  wording makes a second item. Offer: work on it, file it, or drop it. For a request, record my
-  choice with `resolve <ID> working|filed|dropped`. "File it" means that you create the task.
+  `ledger.py add request "<what I asked>"`. Once it is done, or a task tracks it, run
+  `ledger.py resolve <R-ID> done|working`.
+- To bring an open item back, ask it with its saved wording, word for word, and offer: work on
+  it, file it, or drop it. The hook records the choice. For "file it", you create the task. A
+  request with any other answer stays open: do what I said, then `resolve` it.
 
 Ask only what the request, the code or a sensible default cannot settle. Ask through
 `AskUserQuestion`, up to 4 questions in one call, the most blocking first. Name the task in each,
