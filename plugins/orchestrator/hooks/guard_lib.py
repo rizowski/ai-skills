@@ -47,18 +47,6 @@ def has_marker(session_id):
     return True
 
 
-def plugin_name(root):
-    """The plugin name from .claude-plugin/plugin.json. The folder name is a version in the cache."""
-    try:
-        with open(os.path.join(root, ".claude-plugin", "plugin.json"), encoding="utf-8") as f:
-            name = json.load(f).get("name")
-        if isinstance(name, str) and name:
-            return name
-    except (OSError, ValueError, AttributeError):
-        pass
-    return os.path.basename(os.path.normpath(root))
-
-
 def hook_enabled(cfg, name):
     """Config key `<name>` is true unless it is set to false."""
     return cfg.get(name, True) is not False

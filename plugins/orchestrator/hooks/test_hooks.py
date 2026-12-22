@@ -54,6 +54,9 @@ def agent_payload(sid="s1", **ti):
     return {"session_id": sid, "tool_name": "Agent", "tool_input": ti}
 
 
+ATHENA_SETTINGS = {"models": {"worker": "athena"}, "handoff": {"name": "athena", "skill": "athena-handoff"}}
+
+
 class Marker(Base):
     def test_no_marker_is_silent(self):
         rc, out = self.run_hook("agent_guard.py", agent_payload(subagent_type="fork"))
@@ -154,155 +157,156 @@ class Marker(Base):
 
 
 class AgentGuard(Base):
-    def go(self, **ti):
+    def go(self, agent_id=None, **ti):
         self.mark()
-        rc, out = self.run_hook("agent_guard.py", agent_payload(**ti))
+        payload = dict(agent_payload(**ti), cwd=self.state)
+        if agent_id:
+            payload["agent_id"] = agent_id
+        rc, out = self.run_hook("agent_guard.py", payload)
         self.assertEqual(rc, 0)
         return json.loads(out)["hookSpecificOutput"] if out else None
 
-    def test_fork_denied(self):
-        r = self.go(subagent_type="fork", model="sonnet")
+    def deny(self, prompt, **ti):
+        """The deny text for a start with this prompt, or None when it is allowed.
+        The type is a read-only one unless the test names another."""
+        ti.setdefault("subagent_type", "Explore")
+        r = self.go(prompt=prompt, **ti)
+        if r is None:
+            return None
         self.assertEqual(r["permissionDecision"], "deny")
-        self.assertIn("fork", r["permissionDecisionReason"])
+        return r["permissionDecisionReason"]
 
-    def test_missing_model_denied_for_unpinned_type(self):
-        r = self.go(subagent_type="Explore", prompt="x")
-        self.assertIn("model", r["permissionDecisionReason"])
+    def write_settings(self, content):
+        os.makedirs(os.path.join(self.nohome, ".claude"), exist_ok=True)
+        with open(os.path.join(self.nohome, ".claude", "orchestrator-settings.json"), "w") as f:
+            f.write(content if isinstance(content, str) else json.dumps(content))
 
-    def test_pinned_plugin_agents_need_no_model(self):
-        self.assertIsNone(self.go(subagent_type="orchestrator:scout", prompt="x"))
-        self.assertIsNone(self.go(subagent_type="orchestrator:worker", isolation="worktree"))
+    def test_right_role_and_model_is_allowed(self):
+        self.assertIsNone(self.deny("Role: review", model="sonnet"))
+        self.assertIsNone(self.deny("Role: lookup\nFind x", model="haiku", subagent_type="orchestrator:scout"))
 
-    def make_plugin(self, folder, agents):
-        root = os.path.join(self.state, "orchestrator", folder)
-        os.makedirs(os.path.join(root, ".claude-plugin"))
-        os.makedirs(os.path.join(root, "agents"))
-        with open(os.path.join(root, ".claude-plugin", "plugin.json"), "w") as f:
-            json.dump({"name": "orchestrator"}, f)
-        for name, model in agents.items():
-            with open(os.path.join(root, "agents", name + ".md"), "w") as f:
-                f.write(f"---\nname: {name}\ndescription: x\nmodel: {model}\n---\nbody\n")
-        return root
+    def test_role_model_mismatch(self):
+        self.assertIn('role "review" uses model "sonnet"', self.deny("Role: review", model="opus"))
 
-    def test_plugin_name_comes_from_plugin_json_not_folder(self):
-        root = self.make_plugin("3.9.0", {"scout": "haiku", "worker": "inherit"})
-        pinned = agent_guard.pinned_agents(root, home=self.nohome)
-        self.assertIn("orchestrator:scout", pinned)
-        self.assertNotIn("3.9.0:scout", pinned)
+    def test_missing_model_denied_even_for_a_pinned_agent(self):
+        reason = self.deny("Role: lookup", subagent_type="orchestrator:scout")
+        self.assertIn('set `model` to "haiku"', reason)
 
-    def test_model_inherit_is_not_pinned(self):
-        pinned = agent_guard.pinned_agents(self.make_plugin("3.9.0", {"scout": "haiku", "worker": "inherit"}), home=self.nohome)
-        self.assertNotIn("orchestrator:worker", pinned)
-        self.assertNotIn("worker", pinned)
+    def test_model_id_in_settings_matches_its_alias(self):
+        self.write_settings({"models": {"worker": "claude-opus-5-6"}})
+        self.assertIsNone(self.deny("Role: worker", model="opus"))
+        self.assertIn('role "worker" uses model "opus"', self.deny("Role: worker", model="sonnet"))
+
+    def test_missing_role_lists_roles(self):
+        self.write_settings({"models": {"docs": "claude-haiku-4-5", "worker": "athena"},
+                             "handoff": {"name": "athena", "skill": "athena-handoff"}})
+        reason = self.deny("Fix the bug", model="sonnet")
+        self.assertIn("Role: <", reason)
+        for text in ("docs haiku", "review sonnet", "advisor fable", "worker sonnet (handoff first: athena-handoff)"):
+            self.assertIn(text, reason)
+
+    def test_role_line_only_in_the_first_five_lines(self):
+        self.assertIsNone(self.deny("a\nb\nc\nd\n  ROLE :  Review  ", model="sonnet"))
+        self.assertIn("Role: <", self.deny("a\nb\nc\nd\ne\nRole: review", model="sonnet"))
+        self.assertIn("Role: <", self.deny("Your Role: review", model="sonnet"))
+
+    def test_unknown_role(self):
+        for extra in ({}, {"agent_id": "a1"}):
+            reason = self.deny("Role: builder", model="sonnet", **extra)
+            self.assertIn('unknown role "builder"', reason)
+            self.assertIn("worker sonnet", reason)
+        self.assertIn('unknown role ""', self.deny("Role:", model="sonnet"))
+
+    def test_two_different_role_lines_denied(self):
+        self.assertIsNone(self.deny("Role: review\nrole: review", model="sonnet"))
+        self.assertIn("2 different `Role:` lines", self.deny("Role: review\nRole: fix", model="sonnet"))
+
+    def test_handed_off_role(self):
+        self.write_settings(ATHENA_SETTINGS)
+        self.assertIn('load the skill "athena-handoff"', self.deny("Role: worker", model="sonnet"))
+        self.assertIsNone(self.deny("Role: worker\nHandoff failed: needs MCP", model="sonnet"))
+        self.assertIsNone(self.deny("Role: worker\n  handoff FAILED:  needs MCP  ", model="sonnet"))
+        self.assertIn('role "worker" uses model "sonnet"',
+                      self.deny("Role: worker\nHandoff failed: needs MCP", model="opus"))
+
+    def test_handoff_failed_needs_a_reason_in_the_first_five_lines(self):
+        self.write_settings(ATHENA_SETTINGS)
+        for prompt in ("Role: worker\nHandoff failed:  ", "Role: worker\nHandoff failed:\nneeds MCP",
+                       "Role: worker\n\n\n\n\nHandoff failed: needs MCP"):
+            self.assertIn('load the skill "athena-handoff"', self.deny(prompt, model="sonnet"), prompt)
+
+    def test_handoff_name_as_agent_model_denied(self):
+        self.write_settings(ATHENA_SETTINGS)
+        for extra in ({}, {"agent_id": "a1"}):
+            reason = self.deny("Role: worker", model="athena", **extra)
+            self.assertIn('"athena" is a handoff worker', reason)
+            self.assertIn('load the skill "athena-handoff"', reason)
+            self.assertIn('"sonnet"', reason)
+        self.assertIn('"athena" is a handoff worker', self.deny("x", model="athena", agent_id="a1"))
+
+    def test_handoff_name_fix_names_the_model_of_the_role(self):
+        self.write_settings({"models": {"docs": "haiku"},
+                             "handoff": {"name": "athena", "skill": "athena-handoff", "roles": ["docs"]}})
+        reason = self.deny("Role: docs\nHandoff failed: x", model="athena")
+        self.assertIn('set `model` to "haiku"', reason)
+        self.assertNotIn('"sonnet"', reason)
+
+    def test_all_problems_in_one_deny(self):
+        self.write_settings(ATHENA_SETTINGS)
+        reason = self.deny("Role: worker", model="opus", subagent_type="general-purpose")
+        for text in ('role "worker" uses model "sonnet"', 'load the skill "athena-handoff"',
+                     "Handoff failed: <reason>", 'isolation "worktree"'):
+            self.assertIn(text, reason)
+        reason = self.deny("x", subagent_type="fork")
+        self.assertIn("fork", reason)
+        self.assertIn("Role: <", reason)
+
+    def test_subagent_start_needs_no_role(self):
+        for kind in ("Explore", "Plan", "claude-code-guide"):
+            self.assertIsNone(self.deny("Review the diff", subagent_type=kind, agent_id="a1"), kind)
+        self.assertIn('role "review" uses model "sonnet"', self.deny("Role: review", model="opus", agent_id="a1"))
+
+    def test_fork_denied(self):
+        for extra in ({}, {"agent_id": "a1"}):
+            self.assertIn("fork", self.deny("Role: worker", subagent_type="fork", model="sonnet", **extra))
+
+    def build(self, prompt, **ti):
+        return self.deny(prompt, subagent_type="general-purpose", model="sonnet", **ti)
 
     def test_writing_type_needs_worktree(self):
-        r = self.go(subagent_type="general-purpose", model="sonnet", prompt="build it")
-        self.assertIn("worktree", r["permissionDecisionReason"])
-        self.assertIsNone(self.go(subagent_type="general-purpose", model="sonnet", isolation="worktree"))
+        for extra in ({}, {"agent_id": "a1"}):
+            self.assertIn("worktree", self.build("Role: worker\nbuild it", **extra))
+            self.assertIsNone(self.build("Role: worker\nbuild it", isolation="worktree", **extra))
 
     def test_read_only_brief_exempts_without_background(self):
         for extra in ({}, {"run_in_background": True}):
-            self.assertIsNone(self.go(subagent_type="general-purpose", model="sonnet",
-                                      prompt="Read-only. List files.", **extra))
-        self.assertIsNotNone(self.go(subagent_type="general-purpose", model="sonnet", prompt="Fix it."))
+            self.assertIsNone(self.build("Role: worker\nRead-only. List files.", **extra))
+        self.assertIsNotNone(self.build("Role: worker\nFix it."))
 
     def test_read_only_exemption_only_at_the_start(self):
-        for prompt in ("Fix the bug. Do not touch the read-only config.", "Fix it, then change nothing else."):
-            self.assertIsNotNone(self.go(subagent_type="general-purpose", model="sonnet", prompt=prompt), prompt)
-        for prompt in ("Change nothing. Report the callers.", "  **Read-only**: list files."):
-            self.assertIsNone(self.go(subagent_type="general-purpose", model="sonnet", prompt=prompt), prompt)
+        for body in ("Fix the bug. Do not touch the read-only config.", "Fix it, then change nothing else.",
+                     "Fix it.\nRead-only: the config."):
+            self.assertIsNotNone(self.build("Role: worker\n" + body), body)
+        for head in ("Role: worker\n", "\n Role: worker\n\nHandoff failed: x\n\n"):
+            for body in ("Change nothing. Report the callers.", "  **Read-only**: list files."):
+                self.assertIsNone(self.build(head + body), head + body)
+        self.assertIsNone(self.build("Read-only. List.", agent_id="a1"))
 
-    def test_undecodable_agent_file_is_skipped_not_fatal(self):
-        cwd, home = os.path.join(self.state, "proj"), os.path.join(self.state, "home")
-        folder = os.path.join(cwd, ".claude", "agents")
-        self.write_agent(folder, "good", "sonnet")
-        with open(os.path.join(folder, "bad.md"), "wb") as f:
-            f.write(b"---\nname: bad\nmodel: \xff\xfe\n---\n")
-        models = agent_guard.agent_models(self.make_plugin("3.9.0", {"scout": "haiku"}), cwd, home)
-        self.assertEqual(models["good"], "sonnet")
-        self.assertNotIn("bad", models)
-
-    def test_bare_name_follows_project_user_plugin_priority(self):
-        cwd, home = os.path.join(self.state, "proj"), os.path.join(self.state, "home")
-        self.write_agent(os.path.join(cwd, ".claude", "agents"), "scout")  # pins no model
-        self.write_agent(os.path.join(home, ".claude", "agents"), "worker")  # pins no model
-        self.write_agent(os.path.join(home, ".claude", "agents"), "scout", "opus")
-        models = agent_guard.agent_models(self.make_plugin("3.9.0", {"scout": "haiku", "worker": "sonnet"}), cwd, home)
-        self.assertIsNone(models["scout"])  # the project agent, not the user or plugin one
-        self.assertIsNone(models["worker"])  # the user agent, not the plugin one
-        self.assertEqual(models["orchestrator:scout"], "haiku")
-        self.assertEqual(models["orchestrator:worker"], "sonnet")
-
-    def write_agent(self, folder, name, model=None):
-        os.makedirs(folder, exist_ok=True)
-        line = f"model: {model}\n" if model else ""
-        with open(os.path.join(folder, name + ".md"), "w") as f:
-            f.write(f"---\nname: {name}\ndescription: x\n{line}---\nbody\n")
-
-    def test_project_user_and_other_plugin_agents_count_as_pinned(self):
-        cwd, home = os.path.join(self.state, "proj"), os.path.join(self.state, "home")
-        self.write_agent(os.path.join(cwd, ".claude", "agents"), "proj-agent", "sonnet")
-        self.write_agent(os.path.join(home, ".claude", "agents"), "user-agent", "haiku")
-        for v in ("1.9.0", "1.10.0"):
-            root = os.path.join(home, ".claude", "plugins", "cache", "mk", "other", v)
-            os.makedirs(os.path.join(root, ".claude-plugin"))
-            with open(os.path.join(root, ".claude-plugin", "plugin.json"), "w") as f:
-                json.dump({"name": "other"}, f)
-            self.write_agent(os.path.join(root, "agents"), "old-only" if v == "1.9.0" else "newest", "opus")
-        pinned = agent_guard.pinned_agents(self.make_plugin("3.9.0", {"scout": "haiku"}), cwd, home)
-        self.assertTrue({"proj-agent", "user-agent", "other:newest", "newest", "orchestrator:scout"} <= pinned)
-        self.assertNotIn("old-only", pinned)  # only the newest version is read
-
-    def test_unknown_type_allowed_defined_unpinned_and_builtin_need_model(self):
-        models = {"mine": None, "pinned": "sonnet"}
-        def deny(kind, **ti):
-            data = {"tool_name": "Agent", "tool_input": dict(subagent_type=kind, **ti)}
-            return agent_guard.decide(data, {"writing_agents": []}, models)
-        self.assertEqual(deny("never-heard-of-it"), [])
-        self.assertEqual(deny("pinned"), [])
-        self.assertEqual(deny("mine", model="haiku"), [])
-        for kind in ("mine", "general-purpose", "Explore", "Plan"):
-            reasons = deny(kind)
-            self.assertEqual(len(reasons), 1, kind)
-            self.assertNotIn("override", reasons[0])
-
-    def write_settings(self, text):
-        os.makedirs(os.path.join(self.nohome, ".claude"), exist_ok=True)
-        with open(os.path.join(self.nohome, ".claude", "orchestrator-settings.json"), "w") as f:
-            f.write(text)
-
-    def test_handoff_name_as_agent_model_denied(self):
-        self.write_settings('{"models": {"worker": "athena"}, "handoff": {"name": "athena", "skill": "athena-handoff"}}')
-        r = self.go(subagent_type="Explore", model="athena", prompt="x")
-        self.assertEqual(r["permissionDecision"], "deny")
-        self.assertIn("athena-handoff", r["permissionDecisionReason"])
-        self.assertIn('fallback model "sonnet"', r["permissionDecisionReason"])
-        self.assertIsNone(self.go(subagent_type="Explore", model="opus", prompt="x"))
-
-    def test_missing_model_reason_names_the_role_models_from_settings(self):
-        self.write_settings('{"models": {"worker": "claude-test"}}')
-        reason = self.go(subagent_type="Explore", prompt="x")["permissionDecisionReason"]
-        self.assertIn("worker claude-test", reason)
-        self.assertIn("review sonnet", reason)
-
-    def test_broken_settings_deny_loudly(self):
+    def test_broken_settings_deny_the_main_session(self):
         self.write_settings("{broken")
-        r = self.go(subagent_type="Explore", prompt="x")
-        self.assertEqual(r["permissionDecision"], "deny")
-        self.assertIn("model settings are broken", r["permissionDecisionReason"])
-        self.assertIn("orchestrator-settings.json", r["permissionDecisionReason"])
-
-    def test_broken_settings_allow_an_explicit_model(self):
-        self.write_settings("{broken")
-        self.assertIsNone(self.go(subagent_type="Explore", model="haiku", prompt="x"))
-        self.assertIsNone(self.go(subagent_type="orchestrator:scout", prompt="x"))
+        for extra in ({"model": "haiku"}, {"subagent_type": "orchestrator:scout"}):
+            reason = self.deny("Role: lookup", **extra)
+            self.assertIn("model settings are broken", reason)
+            self.assertIn("orchestrator-settings.json", reason)
+        self.assertIsNone(self.deny("x", subagent_type="Explore", agent_id="a1"))
+        self.assertIn("fork", self.deny("x", subagent_type="fork", agent_id="a1"))
 
     def test_config_writing_agents_and_switch(self):
         self.config(writing_agents=["custom"])
-        self.assertIsNone(self.go(subagent_type="general-purpose", model="sonnet"))
-        self.assertIsNotNone(self.go(subagent_type="custom", model="sonnet"))
+        self.assertIsNone(self.build("Role: worker"))
+        self.assertIsNotNone(self.deny("Role: worker", subagent_type="custom", model="sonnet"))
         self.config(agent_guard=False)
-        self.assertIsNone(self.go(subagent_type="fork"))
+        self.assertIsNone(self.deny("x", subagent_type="fork"))
 
     def test_other_tools_never_blocked(self):
         self.mark()
