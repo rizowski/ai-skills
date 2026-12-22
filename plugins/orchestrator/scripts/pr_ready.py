@@ -18,8 +18,8 @@ may fetch commits (never a local branch, the index or the checkout). Promotion i
 `promote()`, which only other scripts call.
 
 Every read of the rows is saved in the state folder. `status --max-age SECONDS` prints the saved
-rows, and asks GitHub nothing, when they are younger than that. `reviewed`, `hold` and `rework`
-drop the saved rows.
+rows, and asks GitHub nothing, when they are younger than that. `reviewed`, `hold`, `rework` and a
+promotion drop the saved rows.
 
 Exit codes: 0 done, 1 gh, git or the ledger failed, 2 bad usage.
 """
@@ -428,6 +428,7 @@ def promote(rows, now=None):
             done = step(row, Ledger(row["cwd"]))
             if done:
                 promoted.append(row["number"])
+                _forget_rows(row["cwd"])  # they still say draft
             if done or row["draft"]:
                 _note_attempt(row, now, done=done)
         except FAILURES as e:

@@ -631,6 +631,12 @@ class Promote(Stubbed):
         self.led.set_pr(12, promoted=None)
         self.assertEqual(promote([self.draft_ready()]), [12])
 
+    def test_saved_rows_do_not_still_say_draft_after_a_promotion(self):
+        row = self.draft_ready()
+        self.assertTrue(pr_ready.saved_rows(self.repo, row["since"], 120))
+        self.assertEqual(promote([row]), [12])
+        self.assertIsNone(pr_ready.saved_rows(self.repo, row["since"], 120))
+
 
 class Cli(Stubbed):
     def setUp(self):

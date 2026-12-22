@@ -19,15 +19,16 @@ export type Ask = { id: string; text: string; created: number }
 
 /**
  * What the pane draws. `loaded`, `ready` and `needsYou` are the last good reads.
- * `error` is set when the latest read of the tasks failed, `stateError` when the
- * latest read of the PRs or the ledger did; the next good read clears them.
+ * `error` and the two `is...Failed` flags say that the latest read of that part
+ * failed; its next good read clears them.
  */
 export type OrchView = {
   loaded: Loaded | null
   error: string | null
   ready: ReadyPr[]
   needsYou: Ask[]
-  stateError: string | null
+  isPrsFailed: boolean
+  isLedgerFailed: boolean
 }
 
 /** A question the person asked and the answer to it, kept until they dismiss it. */

@@ -43,6 +43,18 @@ type World = {
   open?: unknown[]
   /** `prs` or `ledger`: that script exits 1. */
   failing?: string[]
+  /** `timeout`: the PR script hangs until `timeOut` is called, as at its limit. `forever`: it never ends. */
+  hung?: 'timeout' | 'forever'
+  timeOut?: () => void
+  /** How many PR reads the engine cuts short, as when the draw that started one is replaced. */
+  cuts?: number
+  /** While true, a PR read waits for `release`, which answers it or cuts it. */
+  isHeld?: boolean
+  release?: (isCut: boolean) => void
+  /** The `timeoutMs` of each call of the PR script. */
+  limits?: (number | undefined)[]
+  /** What stands for the plugin's `question_ledger.py` hook on AskUserQuestion. */
+  onAnswer?: () => Promise<void>
   /** The script calls are refused, as with no python3. */
   isNoPython?: boolean
   agents?: { id: string; description: string; type: string; status: string; startTime: number; parentId?: string }[]
@@ -82,10 +94,41 @@ const start = async ($: Parameters<TestBody>[0], on: Parameters<TestBody>[1], w:
 
     return { value: w.label ?? 'task' }
   })
+  on('classic.PostToolUse', async () => {
+    await w.onAnswer?.()
+
+    return {}
+  })
+  on('classic.PostToolUseFailure', async () => {
+    await w.onAnswer?.()
+
+    return {}
+  })
   on('process.run', (_, e) => {
     w.calls.push([...e.argv])
     if (w.isNoPython) return { deny: 'spawn python3 ENOENT' }
     const isPrs = e.argv[2]?.endsWith('/scripts/pr_ready.py') === true
+    if (isPrs) w.limits?.push(e.init?.timeoutMs)
+    if (isPrs && w.hung === 'forever') return new Promise<never>(() => undefined)
+    if (isPrs && w.hung === 'timeout') {
+      return new Promise<{ deny: string }>(resolve => {
+        w.timeOut = () => resolve({ deny: 'the command timed out' })
+      })
+    }
+    const cut = { deny: 'orchestrator: $.process.run(python3) aborted' }
+    if (isPrs && (w.cuts ?? 0) > 0) {
+      w.cuts = (w.cuts ?? 0) - 1
+
+      return cut
+    }
+    if (isPrs && w.isHeld) {
+      return new Promise<ReturnType<typeof done> | typeof cut>(resolve => {
+        w.release = isCut => {
+          w.isHeld = false
+          resolve(isCut ? cut : done(JSON.stringify(w.prs ?? [])))
+        }
+      })
+    }
     if (w.failing?.includes(isPrs ? 'prs' : 'ledger')) return done('', 1, 'gh: not found')
 
     return done(JSON.stringify(isPrs ? (w.prs ?? []) : (w.open ?? [])))
@@ -98,8 +141,8 @@ const start = async ($: Parameters<TestBody>[0], on: Parameters<TestBody>[1], w:
 }
 
 /** Draws the pane and returns all of its text. `width` also makes the draw new input. */
-const text = async ($: Parameters<TestBody>[0], width = 60) => {
-  const ui = await $.ui.mount({ ...PANE, props: { ...PANE.props, bodyColumns: width }, surface: 'terminal' })
+const text = async ($: Parameters<TestBody>[0], width = 60, surface: 'terminal' | 'desktop' = 'terminal') => {
+  const ui = await $.ui.mount({ ...PANE, props: { ...PANE.props, bodyColumns: width }, surface })
   const all = (await ui.find({ type: 'Box' }))?.text ?? ''
   await ui.unmount()
 
@@ -152,9 +195,17 @@ test('draws only current work, ready PRs and questions', async ($, on) => {
 test('the scripts run isolated, from the plugin\'s own folder, with a 120 s age for the PR rows', async ($, on) => {
   const w = world()
   await start($, on, w)
+  expect(scripts(w)).toEqual(['ledger.py list --open --json'])
+  w.calls.length = 0
+  await text($)
+
+  // The first draw reads what session.start left out, and only that.
+  expect(scripts(w)).toEqual(['pr_ready.py status --json --max-age 120'])
+  w.calls.length = 0
+  await $.command.run({ command: 'orchestrator-tasks' })
 
   const runs = w.calls.map(argv => [argv[0], argv[1], argv[2]?.replace(/^\/.*\/scripts\//, ''), ...argv.slice(3)].join(' '))
-  expect(runs.sort()).toEqual(['python3 -I ledger.py list --open --json', 'python3 -I pr_ready.py status --json --max-age 120'])
+  expect(runs.sort()).toEqual(['python3 -I ledger.py list --open --json', 'python3 -I pr_ready.py status --json'])
   for (const argv of w.calls) expect(argv[2]).toMatch(/^\/.+\/scripts\/[a-z_]+\.py$/)
 })
 
@@ -230,6 +281,7 @@ test('a task in progress shows the active agent that names it, with its run time
 test('a failed read keeps the last good list, with one short error line', async ($, on) => {
   const w = world({ prs: [READY_625], open: [Q1] })
   const { clock } = await start($, on, w)
+  expect(await text($)).toContain('#625')
   w.failing = ['prs']
   w.open = []
   await clock.advance(2 * 60 * 1000)
@@ -436,3 +488,180 @@ test('the description of an agent line is cut to the pane, and the type and time
   expect(found).toMatch(/^z+… · worker · 4m12s$/)
   await ui.unmount()
 })
+
+test('an idle teammate is not current work; a waiting or pending agent is', async ($, on) => {
+  const w = world({
+    tasks: [doing('shop#1', 'Fix the probe')],
+    agents: [running('mate', 'resting on shop#1', { status: 'idle' }), running('other', 'waiting for mail', { status: 'idle' })],
+  })
+  const { clock } = await start($, on, w)
+  const all = await text($)
+  expect(all).not.toMatch(/mate|other|resting|waiting for mail/)
+
+  w.tasks = []
+  await clock.advance(2 * 60 * 1000)
+  expect(await text($, 61)).toContain('Nothing in progress.')
+
+  w.agents = [running('held', 'held by a dialog', { status: 'waiting' }), running('queued', 'not yet begun', { status: 'pending' })]
+  const after = await text($, 62)
+  expect(after).toContain('held by a dialog · held · 6m12s')
+  expect(after).toContain('not yet begun · queued · 6m12s')
+})
+
+test('session.start does not wait for the PR read', async ($, on) => {
+  const w = world({ hung: 'forever', tasks: [DOING], open: [Q1] })
+  // A session.start that waited for the hung script would never resolve here.
+  await start($, on, w)
+
+  expect(scripts(w)).toEqual(['ledger.py list --open --json'])
+})
+
+/** Draws while the PR script never ends, lets `ms` pass and returns the text. A draw that waited on would not return. */
+const drawAfter = async ($: Parameters<TestBody>[0], clock: ReturnType<typeof mock.clock>, ms: number) => {
+  const drawing = text($, 61)
+  await clock.settle()
+  await clock.advance(ms)
+
+  return drawing
+}
+
+test('a PR read that hangs ends before the draw budget, with the new tasks, the questions and its error line', async ($, on) => {
+  const w = world({ limits: [] })
+  const { clock } = await start($, on, w)
+  w.tasks = [DOING]
+  w.open = [Q1]
+  w.hung = 'timeout'
+  await clock.advance(2 * 60 * 1000)
+
+  const drawing = text($, 61)
+  await clock.settle()
+  // The limit is well under the 20 s budget of the draw, so the failure reaches it.
+  expect(w.limits).toEqual([15_000])
+  await clock.advance(15_000)
+  w.timeOut?.()
+  const all = await drawing
+  expect(all).toContain('Fix the probe')
+  expect(all).toContain('Needs you: isolation')
+  expect(all).toContain('Could not read pull requests.')
+})
+
+test('tasks and questions are drawn as they arrive, also when the PR read never ends', async ($, on) => {
+  const w = world()
+  const { clock } = await start($, on, w)
+  w.tasks = [DOING]
+  w.open = [Q1]
+  w.hung = 'forever'
+  await clock.advance(2 * 60 * 1000)
+
+  const all = await drawAfter($, clock, 21_000)
+  expect(all).toContain('Fix the probe')
+  expect(all).toContain('Needs you: isolation')
+})
+
+test('a read after a write shows the new questions while the PR read still runs, and keeps the drawn PRs', async ($, on) => {
+  const w = world({ prs: [READY_625] })
+  const { clock } = await start($, on, w)
+  expect(await text($)).toContain('#625')
+  w.open = [Q1]
+  w.hung = 'forever'
+
+  await $.tool.call({ tool: 'Bash', command: 'python3 -I scripts/ledger.py add question x' })
+  await clock.settle()
+
+  const all = await text($, 61)
+  expect(all).toContain('Needs you: isolation')
+  expect(all).toContain('#625')
+})
+
+test('a live read that fails stays live at the next read', async ($, on) => {
+  const w = world({ prs: [READY_625] })
+  const { clock } = await start($, on, w)
+  await text($)
+  w.failing = ['prs']
+  await $.tool.call({ tool: 'Bash', command: 'gh pr merge 625' })
+  await clock.settle()
+
+  w.failing = []
+  w.prs = []
+  w.calls.length = 0
+  await clock.advance(2 * 60 * 1000)
+  await text($, 61)
+  expect(scripts(w)).toContain('pr_ready.py status --json')
+
+  // Once it has worked, the saved rows are good again.
+  w.calls.length = 0
+  await clock.advance(2 * 60 * 1000)
+  await text($, 62)
+  expect(scripts(w)).toContain('pr_ready.py status --json --max-age 120')
+})
+
+for (const event of ['PostToolUse', 'PostToolUseFailure'] as const) {
+  test(`a question dialog reads the ledger again only after the ledger hook has run: ${event}`, async ($, on) => {
+    const w = world({ open: [Q1] })
+    const { clock } = await start($, on, w)
+    let release = () => undefined as void
+    w.onAnswer = () =>
+      new Promise<void>(resolve => {
+        release = () => {
+          w.open = []
+          resolve()
+        }
+      })
+    w.calls.length = 0
+
+    const asked = $.classic[event]({ tool_name: 'AskUserQuestion', tool_input: {}, tool_response: {}, tool_use_id: 'u1', error: 'closed' } as never)
+    await clock.settle()
+    expect(w.calls).toEqual([])
+    release()
+    await asked
+    await clock.settle()
+
+    expect(scripts(w)).toContain('ledger.py list --open --json')
+    expect(await text($, 61)).not.toContain('Needs you')
+  })
+}
+
+test('a dialog of a subagent, or another tool, reads nothing', async ($, on) => {
+  const w = world()
+  const { clock } = await start($, on, w)
+  w.calls.length = 0
+  const done_ = { tool_input: {}, tool_response: {}, tool_use_id: 'u1' }
+  await $.classic.PostToolUse({ ...done_, tool_name: 'AskUserQuestion', agent_id: 'a1' } as never)
+  await $.classic.PostToolUse({ ...done_, tool_name: 'Read' } as never)
+  await clock.settle()
+
+  expect(w.calls).toEqual([])
+})
+
+const prReads = (w: World) => scripts(w).filter(run => run.startsWith('pr_ready.py'))
+
+test('a PR read that the engine cut is read again by the next draw, not a period later', async ($, on) => {
+  const w = world({ prs: [READY_625], cuts: 1 })
+  await start($, on, w)
+
+  expect(await text($)).not.toMatch(/#625|Could not/)
+  expect(await text($, 61)).toContain('#625')
+  expect(prReads(w)).toHaveLength(2)
+  // It worked, so the next draw of the same period reads nothing.
+  await text($, 62)
+  expect(prReads(w)).toHaveLength(2)
+})
+
+for (const isCut of [true, false]) {
+  test(`a draw during a PR read waits for it, and reads again only when it was cut: ${isCut}`, async ($, on) => {
+    const w = world({ prs: [READY_625], isHeld: true })
+    const { clock } = await start($, on, w)
+    const first = text($, 61)
+    await clock.settle()
+    // On another surface, since the kit cannot supersede a draw that is still running.
+    const second = text($, 62, 'desktop')
+    await clock.settle()
+    expect(prReads(w)).toHaveLength(1)
+
+    w.release?.(isCut)
+    const [, after] = await Promise.all([first, second])
+
+    expect(after).toContain('#625')
+    expect(prReads(w)).toHaveLength(isCut ? 2 : 1)
+  })
+}
