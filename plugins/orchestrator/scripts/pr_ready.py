@@ -334,6 +334,16 @@ def _finish_label(row, led):
     return not marker["reported"]
 
 
+def _keep_error(row, error):
+    """Remember, or with None forget, why the PR of this row could not be marked ready."""
+    try:
+        led = Ledger(row["cwd"])
+        if error is not None or "promote_error" in led.pr(row["number"]):
+            led.set_pr(row["number"], promote_error=error)
+    except FAILURES as e:
+        print("pr_ready: #%d: %s" % (row["number"], e), file=sys.stderr)
+
+
 def promote(rows):
     """Mark each ready draft as ready for review, and finish labels that failed before.
 
@@ -346,8 +356,10 @@ def promote(rows):
         try:
             if step(row, Ledger(row["cwd"])):
                 promoted.append(row["number"])
+            _keep_error(row, None)
         except FAILURES as e:
             print("pr_ready: #%d was not marked ready: %s" % (row["number"], e), file=sys.stderr)
+            _keep_error(row, " ".join(str(e).split())[:200])
     return promoted
 
 

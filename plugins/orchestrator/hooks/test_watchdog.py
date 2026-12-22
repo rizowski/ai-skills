@@ -126,6 +126,38 @@ class Ticks(Temp):
         self.quiet_pr()
         self.assertEqual([self.tick(m) for m in (0, 60, 600)], [[], [], []])
 
+    STUCK = "#476 is ready but still a draft: `gh pr ready` keeps failing. %s (last error: ready boom)" % URL
+
+    def stuck_draft(self):
+        self.reviewed()
+        self.gh.fail.add("ready")
+        self.assertEqual(self.tick(), [])
+
+    def test_a_ready_draft_that_cannot_be_promoted_stalls(self):
+        self.stuck_draft()
+        wakes = {m: lines for m in (59, 60, 61, 179, 180, 419, 420, 659, 660) if (lines := self.tick(m))}
+        self.assertEqual(wakes, {m: [self.STUCK] for m in (60, 180, 420, 660)})
+
+    def test_one_unknown_pass_does_not_restart_the_stuck_draft_clock(self):
+        self.stuck_draft()
+        for minute, mergeable in ((30, "UNKNOWN"), (31, "MERGEABLE"), (60, "UNKNOWN")):
+            self.gh.prs[476] = node(476, mergeable=mergeable)
+            self.assertEqual(self.tick(minute), [], minute)
+        self.gh.prs[476] = node(476)
+        self.assertEqual(self.tick(61), [self.STUCK])
+
+    def test_a_lasting_unknown_is_not_silent(self):
+        self.stuck_draft()
+        self.gh.prs[476] = node(476, mergeable="UNKNOWN")
+        self.assertEqual([self.tick(30), self.tick(31)], [[], []])
+        self.assertIn("checks running", self.tick(95)[0])
+
+    def test_a_stuck_draft_that_gets_promoted_only_says_it_is_ready(self):
+        self.stuck_draft()
+        self.gh.fail.clear()
+        self.assertEqual(self.tick(90), ["#476 is ready to merge: %s" % URL])
+        self.assertNotIn("promote_error", self.led.pr(476))
+
     def test_one_unknown_pass_on_a_ready_pr_is_no_news(self):
         self.quiet_pr()
         self.tick()
@@ -239,7 +271,8 @@ class Ticks(Temp):
         self.assertEqual(len(lines), 1)
         self.assertIn("#476 is back in draft", lines[0])
         self.assertIn(URL, lines[0])
-        self.assertEqual([self.tick(2), self.tick(600)], [[], []])
+        # Someone chose the draft state: it does not stall as a stuck promotion.
+        self.assertEqual([self.tick(m) for m in (2, 60, 180, 600)], [[]] * 4)
         self.assertEqual(len(self.gh.writes()), 2)
 
     def test_gh_failure_is_quiet_until_the_tenth(self):

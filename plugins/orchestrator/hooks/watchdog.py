@@ -5,7 +5,7 @@ One instance per session. Every poll marks reviewed PRs ready (pr_ready) and loo
   - a PR that left draft, merged (opens a landing in the ledger) or closed
   - a failed check, a merge conflict, or review activity by someone other than the viewer
   - a PR put back in draft after it was marked ready
-  - a PR with the same blocker for 60 minutes; repeats double up to 4 hours
+  - a PR with the same blocker for 60 minutes, or ready and still a draft because `gh pr ready`\n    keeps failing; repeats double up to 4 hours
   - `gh` failing 10 polls in a row (once per outage)
 News goes to stderr with exit 2, which wakes the session; the next Stop starts the watchdog
 again. It exits 0 when claude is gone, the marker is removed, or anything here fails, so a bug
@@ -39,6 +39,7 @@ POLL = 60
 RECYCLE = 1800
 STALL = 3600
 STALL_CAP = 4 * 3600
+STUCK = "ready draft"  # the stall of a PR that is ready but that promote() cannot take out of draft
 REPEAT_GAP = 3600  # the same news is not said twice within this time
 OUTAGE = 10
 SWEEP_GAP = 3600
@@ -156,20 +157,40 @@ def _put_back(state, rows):
     return news
 
 
-def _stalls(state, led, rows, now):
+def _stalls(state, led, rows, prs, promoted, now):
     asked = {"held by question %s" % i["id"] for i in led.open_items() if i["kind"] == "question"}
     stalls, news = {}, []
     for row in rows:
-        if row["blocker"] == "ready" or row["blocker"] in asked:
-            continue
         number = str(row["number"])
         entry = state.get("stalls", {}).get(number)
-        if not entry or (entry["blocker"], entry["since"]) != (row["blocker"], row["since"]):
-            entry = {"blocker": row["blocker"], "since": row["since"], "wait": STALL, "next": row["since"] + STALL}
+        # One pass of UNKNOWN turns a ready row into "checks running": the stuck draft keeps its clock.
+        if (entry and entry["blocker"] == STUCK and not entry.get("unknown") and entry["head"] == row["head"]
+                and row["blocker"] == "checks running" and prs[row["number"]]["mergeable"] == "UNKNOWN"):
+            stalls[number] = dict(entry, unknown=True)
+            continue
+        if row["blocker"] == "ready":
+            # A draft that someone put back has its own line, and any other ready PR waits for the user.
+            if not row["draft"] or row["undone"] or row["number"] in promoted:
+                continue
+            blocker, mark = STUCK, ("head", row["head"])
+        elif row["blocker"] in asked:
+            continue
+        else:
+            blocker, mark = row["blocker"], ("since", row["since"])
+        if not entry or entry["blocker"] != blocker or entry.get(mark[0]) != mark[1]:
+            entry = {"blocker": blocker, mark[0]: mark[1], "wait": STALL, "next": row["since"] + STALL}
+        entry["unknown"] = False
         if now >= entry["next"]:
-            text = "#%s is stalled: %s for %s: %s" % (number, row["blocker"], pr_ready._age(now - row["since"]),
-                                                      row["url"])
-            news.append((text, text))
+            if blocker == STUCK:
+                text = "#%s is ready but still a draft: `gh pr ready` keeps failing. %s" % (number, row["url"])
+                error = led.pr(row["number"]).get("promote_error")
+                if error:
+                    text += " (last error: %s)" % error[:150]
+                news.append(("%s %s" % (text, row["head"]), text))
+            else:
+                text = "#%s is stalled: %s for %s: %s" % (number, blocker, pr_ready._age(now - row["since"]),
+                                                          row["url"])
+                news.append((text, text))
             entry["wait"] = min(entry["wait"] * 2, STALL_CAP)
             entry["next"] = now + entry["wait"]
         stalls[number] = entry
@@ -198,12 +219,13 @@ def _poll(state, now):
         rows = pr_ready.refresh(cwd, slug, now, prs=prs)
         led = Ledger(cwd)
         by_number = {r["number"]: r for r in rows}
+        promoted = pr_ready.promote(rows)
         news = [("%s %s" % (_promotion(by_number[n]), by_number[n]["head"]), _promotion(by_number[n]))
-                for n in pr_ready.promote(rows)]
+                for n in promoted]
         news += _finished(led, slug, prs, now)
         news += _changes(state, slug, prs)
         news += _put_back(state, rows)
-        news += _stalls(state, led, rows, now)
+        news += _stalls(state, led, rows, prs, promoted, now)
     return news
 
 
