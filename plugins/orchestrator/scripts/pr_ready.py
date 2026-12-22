@@ -3,13 +3,15 @@
 
 Usage: python3 -I pr_ready.py status [--json]
        python3 -I pr_ready.py reviewed N --head SHA [--risk TEXT]
-       python3 -I pr_ready.py hold N --after PR|Q-ID
+       python3 -I pr_ready.py hold N --after PR|Q-ID|none
        python3 -I pr_ready.py rework N
 
 The blocker is the first of: conflict, checks failing, needs review, held by #N,
-held by question Q-N, checks running; else ready. `reviewed` records a full review
+held by question Q-N, checks running; else ready. A PR is not ready until its head
+has been seen for 120 s. `reviewed` records a full review
 of one commit. Later commits keep that review while they change fewer than 150
-lines of code. `rework` clears the review and puts the PR back in draft.
+lines of code. `rework` clears the review, puts the PR back in draft and labels it
+`step: fixing review`. `hold N --after none` removes a hold.
 
 `status` changes nothing on GitHub. It writes the ledger, and for a reviewed PR it
 may fetch commits (never a local branch, the index or the checkout). Promotion is
@@ -32,11 +34,12 @@ import pr_watch  # noqa: E402
 from ledger import Ledger  # noqa: E402
 
 FOLLOW_UP_LIMIT = 150
-NO_CHECKS_WAIT = 120
+HEAD_WAIT = 120
 GIT_TIMEOUT = 60
 SKIPPED = ("*.md", "*.lock", "*lock.json", "*lock.yaml", "*_snapshot.json", "*.snap")
 SETTLED = ("answered", "done", "dropped")
 READY_LABEL = "ready for review"
+FIXING_LABEL = "step: fixing review"
 FAILURES = (RuntimeError, ValueError, KeyError, OSError, subprocess.TimeoutExpired)
 
 
@@ -197,8 +200,8 @@ def refresh(cwd, slug, now):
             covered = review_covers(cwd, reviewed, head, pr["base"])
         head_since = rec["head_since"] if rec.get("head") == head else now
         word = blocker(pr, rec, open_questions, open_numbers, covered)
-        # CI may not have registered its checks yet on a new head.
-        if word == "ready" and pr["checks"] == "NONE" and now - head_since < NO_CHECKS_WAIT:
+        # On a new head CI may not have registered all of its checks yet.
+        if word == "ready" and now - head_since < HEAD_WAIT:
             word = "checks running"
         since = rec["since"] if rec.get("blocker") == word else now
         led.set_pr(number, blocker=word, since=since, head=head, head_since=head_since)
@@ -223,11 +226,12 @@ def _still_ready(row, led):
     return None
 
 
-def _swap_labels(slug, pr):
-    args = ["pr", "edit", str(pr["number"]), "-R", slug, "--add-label", READY_LABEL]
-    for label in pr["labels"]:
-        if label.startswith("step:"):
-            args += ["--remove-label", label]
+def _relabel(slug, pr, label):
+    """Make `label` the PR's only workflow label: drop the other `step:` labels and `ready for review`."""
+    args = ["pr", "edit", str(pr["number"]), "-R", slug, "--add-label", label]
+    for old in pr["labels"]:
+        if old != label and (old.startswith("step:") or old == READY_LABEL):
+            args += ["--remove-label", old]
     pr_watch.gh(args)
 
 
@@ -248,7 +252,7 @@ def promote(rows):
             print("pr_ready: #%d was not marked ready: %s" % (number, e), file=sys.stderr)
             continue
         promoted.append(number)
-        for step in (lambda: led.set_pr(number, promoted=row["head"]), lambda: _swap_labels(row["slug"], pr)):
+        for step in (lambda: led.set_pr(number, promoted=row["head"]), lambda: _relabel(row["slug"], pr, READY_LABEL)):
             try:
                 step()
             except FAILURES as e:
@@ -278,7 +282,21 @@ def _reviewed(cwd, led, args):
     led.set_pr(args.number, reviewed=p.stdout.decode().strip(), risk=args.risk or None, promoted=None)
 
 
+def _rework(led, number):
+    # The review goes first: if gh then fails, the PR still cannot be promoted.
+    led.set_pr(number, reviewed=None, risk=None, promoted=None)
+    pr_watch.gh(["pr", "ready", str(number), "--undo"])
+    try:
+        slug = pr_watch.repo_slug(None)
+        _relabel(slug, pr_watch.fetch(slug, [number])[number], FIXING_LABEL)
+    except FAILURES as e:
+        print("pr_ready: #%d is back in draft, but its labels were not changed: %s" % (number, e), file=sys.stderr)
+
+
 def _hold(led, args):
+    if args.after.lower() == "none":
+        led.set_pr(args.number, held_by=None)
+        return
     question = re.fullmatch(r"[Qq]-\d+", args.after)
     if question:
         held_by = args.after.upper()
@@ -288,7 +306,7 @@ def _hold(led, args):
         match = re.fullmatch(r"#?(\d+)", args.after)
         held_by = int(match.group(1)) if match else 0
         if held_by in (0, args.number):
-            raise ValueError("--after takes another PR number or a question id, not %r" % args.after)
+            raise ValueError("--after takes another PR number, a question id or none, not %r" % args.after)
     led.set_pr(args.number, held_by=held_by)
 
 
@@ -302,7 +320,7 @@ def main(argv=None):
     reviewed.add_argument("--risk")
     hold = sub.add_parser("hold")
     hold.add_argument("number", type=int)
-    hold.add_argument("--after", required=True)
+    hold.add_argument("--after", required=True, metavar="PR|Q-ID|none")
     sub.add_parser("rework").add_argument("number", type=int)
     try:
         args = ap.parse_args(argv)
@@ -327,9 +345,7 @@ def main(argv=None):
         elif args.cmd == "hold":
             _hold(led, args)
         else:
-            # The review goes first: if gh then fails, the PR still cannot be promoted.
-            led.set_pr(args.number, reviewed=None, risk=None, promoted=None)
-            pr_watch.gh(["pr", "ready", str(args.number), "--undo"])
+            _rework(led, args.number)
     except ValueError as e:
         # A gh answer that is not JSON is a ValueError too, but not bad usage.
         print("pr_ready: %s" % e, file=sys.stderr)

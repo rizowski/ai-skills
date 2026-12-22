@@ -240,6 +240,10 @@ class Stubbed(Temp):
         patcher.start()
         self.addCleanup(patcher.stop)
 
+    def seen(self, head=SHA):
+        """As if refresh first saw this head long ago."""
+        self.led.set_pr(12, head=head, head_since=0)
+
     def rows(self, now=1000):
         return {r["number"]: r for r in refresh(self.repo, "acme/widgets", now)}
 
@@ -262,18 +266,27 @@ class Refresh(Stubbed):
         self.assertEqual(self.led.pr(12)["blocker"], "ready")
         self.assertEqual(self.gh.writes(), [])
 
-    def test_no_checks_must_last_120_seconds_on_one_head(self):
-        self.gh.prs[12] = node(12, checks="NONE")
+    def test_ready_needs_the_same_head_for_120_seconds(self):
+        for checks in ("SUCCESS", "NONE"):
+            self.led.set_pr(12, reviewed=SHA, head=None, blocker=None)
+            self.gh.prs[12] = node(12, checks=checks)
+            self.assertEqual(self.rows(1000)[12]["blocker"], "checks running", checks)
+            self.assertEqual(self.rows(1119)[12]["blocker"], "checks running", checks)
+            self.assertEqual(self.rows(1120)[12]["blocker"], "ready", checks)
+
+    def test_a_new_head_restarts_the_wait(self):
         self.led.set_pr(12, reviewed=SHA)
-        self.assertEqual(self.rows(1000)[12]["blocker"], "checks running")
-        self.assertEqual(self.rows(1119)[12]["blocker"], "checks running")
+        self.rows(1000)
         self.assertEqual(self.rows(1120)[12]["blocker"], "ready")
-        self.gh.prs[12] = node(12, checks="NONE", sha="b" * 40)
+        self.gh.prs[12] = node(12, sha="b" * 40)
         self.led.set_pr(12, reviewed="b" * 40)
         self.assertEqual(self.rows(1121)[12]["blocker"], "checks running")
+        self.assertEqual(self.rows(1240)[12]["blocker"], "checks running")
+        self.assertEqual(self.rows(1241)[12]["blocker"], "ready")
 
     def test_hold_on_a_pr_clears_only_when_it_is_known_done(self):
         self.led.set_pr(12, reviewed=SHA, held_by=476)
+        self.seen()
         self.assertEqual(self.rows()[12]["blocker"], "held by #476")  # the fetch by number fails
         self.gh.prs[476] = node(476)
         self.gh.fail.add("number")
@@ -295,6 +308,7 @@ class Refresh(Stubbed):
     def test_hold_on_a_question_clears_when_it_is_answered(self):
         q = self.led.add("question", "Ship it?")["id"]
         self.led.set_pr(12, reviewed=SHA, held_by=q)
+        self.seen()
         self.assertEqual(self.rows()[12]["blocker"], "held by question %s" % q)
         self.led.resolve(q, "working")
         self.assertEqual(self.rows()[12]["blocker"], "held by question %s" % q)
@@ -334,6 +348,7 @@ class Fetching(Stubbed):
         git(other, "push", "-q", "origin", "HEAD:refs/pull/12/head")
         self.gh.prs[12] = node(12, sha=self.head, base_sha=self.base_sha)
         self.led.set_pr(12, reviewed=self.reviewed)
+        self.seen(self.head)
 
     def state(self):
         return [git(self.repo, *a) for a in (["rev-parse", "HEAD"], ["for-each-ref", "refs/heads"],
@@ -370,6 +385,7 @@ class Promote(Stubbed):
     def setUp(self):
         super().setUp()
         self.led.set_pr(12, reviewed=SHA)
+        self.seen()
 
     def draft_ready(self):
         row = self.rows()[12]
@@ -442,6 +458,7 @@ class Cli(Stubbed):
 
     def test_reviewed_takes_a_short_sha_and_status_shows_the_risk(self):
         self.led.set_pr(12, promoted=self.head)
+        self.seen(self.head)
         self.assertEqual(self.run_cli("reviewed", "12", "--head", self.head[:8], "--risk", "drops a column")[0], 0)
         self.assertEqual((self.led.pr(12)["reviewed"], self.led.pr(12).get("promoted")), (self.head, None))
         code, out = self.run_cli("status", "--json")
@@ -466,15 +483,42 @@ class Cli(Stubbed):
             self.assertEqual(self.run_cli("hold", "12", "--after", bad)[0], 2, bad)
         self.assertEqual(self.led.pr(12)["held_by"], q)
 
-    def test_rework_clears_the_review_and_returns_to_draft(self):
+    def test_rework_clears_the_review_and_swaps_the_labels(self):
+        self.gh.prs[12] = node(12, labels=("ready for review", "step: code review", "bug"))
         self.led.set_pr(12, reviewed=self.head, risk="r", promoted=self.head, held_by=476)
         self.assertEqual(self.run_cli("rework", "12")[0], 0)
         self.assertEqual(self.led.pr(12), {"held_by": 476})
-        self.assertEqual(self.gh.writes(), [["pr", "ready", "12", "--undo"]])
+        self.assertEqual(self.gh.writes(), [
+            ["pr", "ready", "12", "--undo"],
+            ["pr", "edit", "12", "-R", "acme/widgets", "--add-label", "step: fixing review",
+             "--remove-label", "ready for review", "--remove-label", "step: code review"]])
+
+    def test_rework_keeps_the_fixing_label_it_already_has(self):
+        self.gh.prs[12] = node(12, labels=("step: fixing review",))
+        self.assertEqual(self.run_cli("rework", "12")[0], 0)
+        self.assertEqual(self.gh.writes()[1][5:], ["--add-label", "step: fixing review"])
+
+    def test_rework_with_a_failed_label_swap_still_clears_the_review(self):
+        for what in ("edit", "number"):
+            self.led.set_pr(12, reviewed=self.head)
+            self.gh.fail = {what}
+            self.assertEqual(self.run_cli("rework", "12")[0], 0, what)
+            self.assertIn("%s boom" % what, self.err)
+            self.assertNotIn("reviewed", self.led.pr(12))
+
+    def test_rework_with_a_failed_undo_leaves_the_labels(self):
         self.led.set_pr(12, reviewed=self.head)
         self.gh.fail.add("ready")
         self.assertEqual(self.run_cli("rework", "12")[0], 1)
+        self.assertEqual(self.gh.writes(), [["pr", "ready", "12", "--undo"]])
         self.assertNotIn("reviewed", self.led.pr(12))
+
+    def test_hold_after_none_removes_the_hold(self):
+        self.led.set_pr(12, reviewed=self.head, held_by=476)
+        for word in ("none", "None"):
+            self.led.set_pr(12, held_by=476)
+            self.assertEqual(self.run_cli("hold", "12", "--after", word)[0], 0, word)
+            self.assertEqual(self.led.pr(12), {"reviewed": self.head})
 
     def test_gh_failure_is_not_an_empty_list(self):
         self.gh.fail.add("search")
