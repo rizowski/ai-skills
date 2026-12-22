@@ -41,8 +41,10 @@ class ThreadGh(Gh):
         return super().__call__(args, timeout)
 
 
-def thread(mine, at, resolved=False):
-    return {"isResolved": resolved, "comments": {"nodes": [{"viewerDidAuthor": mine, "createdAt": at}]}}
+def thread(name, mine, reply=1, resolved=False):
+    """A review thread as the thread query answers it. `reply` numbers its latest comment."""
+    return {"id": name, "isResolved": resolved,
+            "comments": {"nodes": [{"id": "%s-%d" % (name, reply), "viewerDidAuthor": mine}]}}
 
 
 def activity(n, comments=0, reviews=0, mine=False, threads=0):
@@ -138,6 +140,23 @@ class Ticks(Temp):
         wakes = {m: lines for m in (59, 60, 61, 179, 180, 419, 420, 659, 660) if (lines := self.tick(m))}
         self.assertEqual(wakes, {m: [self.STUCK] for m in (60, 180, 420, 660)})
 
+    def test_the_stuck_draft_clock_starts_at_the_first_failed_attempt(self):
+        self.reviewed(blocker="ready", since=100000 - 7200)  # ready long before anyone tried
+        self.gh.fail.add("ready")
+        self.assertEqual([self.tick(), self.tick(59)], [[], []])
+        other = {"cwd": self.repo}  # a session that starts later shares the clock
+        with mock.patch.object(sys, "stderr", io.StringIO()):
+            self.assertEqual(watchdog.tick(other, 100000 + 60 * 60), [self.STUCK])
+
+    def test_gh_pr_ready_is_blamed_only_when_it_ran(self):
+        self.reviewed()
+        self.gh.fail.add("number")  # the read before the call fails, so there is no call
+        self.tick()
+        lines = self.tick(60)
+        self.assertEqual(lines, ["#476 is ready but still a draft: it could not be marked ready. %s "
+                                 "(last error: number boom)" % URL])
+        self.assertEqual(self.gh.writes(), [])
+
     def test_one_unknown_pass_does_not_restart_the_stuck_draft_clock(self):
         self.stuck_draft()
         for minute, mergeable in ((30, "UNKNOWN"), (31, "MERGEABLE"), (60, "UNKNOWN")):
@@ -156,7 +175,7 @@ class Ticks(Temp):
         self.stuck_draft()
         self.gh.fail.clear()
         self.assertEqual(self.tick(90), ["#476 is ready to merge: %s" % URL])
-        self.assertNotIn("promote_error", self.led.pr(476))
+        self.assertNotIn("promote_failed", self.led.pr(476))
 
     def test_one_unknown_pass_on_a_ready_pr_is_no_news(self):
         self.quiet_pr()
@@ -245,23 +264,106 @@ class Ticks(Temp):
         self.gh.prs[476] = node(476, draft=False, sha="b" * 40)
         self.assertEqual(self.tick(1), [])
 
+    def threads_are(self, *threads, **counts):
+        """GitHub now has these threads and these comment and review counts."""
+        self.gh.threads = list(threads)
+        unresolved = sum(1 for t in threads if not t["isResolved"])
+        self.gh.prs[476] = activity(node(476, draft=False), threads=unresolved, **counts)
+
     def test_own_comment_review_and_thread_stay_quiet(self):
         self.quiet_pr()
         self.tick()
-        self.gh.threads = [thread(True, "2026-01-02T00:00:00Z"), thread(False, "2026-01-01T00:00:00Z")]
-        self.gh.prs[476] = activity(node(476, draft=False), comments=1, reviews=1, mine=True, threads=1)
+        self.threads_are(thread("T1", True), comments=1, reviews=1, mine=True)
         self.assertEqual(self.tick(1), [])
+        self.threads_are(thread("T1", True, reply=2), comments=1, reviews=2, mine=True)
+        self.assertEqual(self.tick(2), [])
 
     def test_others_comment_review_and_thread_wake(self):
         self.quiet_pr()
         self.tick()
-        self.gh.prs[476] = activity(node(476, draft=False), comments=1)
+        self.threads_are(comments=1)
         self.assertEqual(self.tick(1), ["#476 new comment: %s" % URL])
-        self.gh.prs[476] = activity(node(476, draft=False), comments=1, reviews=1)
+        self.threads_are(comments=1, reviews=1)
         self.assertEqual(self.tick(2), ["#476 new review: %s" % URL])
-        self.gh.threads = [thread(False, "2026-01-02T00:00:00Z"), thread(True, "2026-01-03T00:00:00Z", True)]
-        self.gh.prs[476] = activity(node(476, draft=False), comments=1, reviews=1, threads=1)
+        self.threads_are(thread("T1", False), comments=1, reviews=1)
         self.assertEqual(self.tick(3), ["#476 new unresolved thread: %s" % URL])
+
+    def test_anothers_new_thread_wakes_although_the_viewer_replied_elsewhere(self):
+        self.quiet_pr()
+        self.threads_are(thread("T1", False), reviews=1)
+        self.tick()
+        self.threads_are(thread("T1", True, reply=2), thread("T2", False), reviews=3, mine=True)
+        self.assertEqual(self.tick(1), ["#476 new unresolved thread: %s" % URL])
+        self.assertEqual(self.tick(2), [])
+
+    def test_anothers_reply_in_an_old_thread_wakes_although_the_viewer_wrote_last(self):
+        self.quiet_pr()
+        self.threads_are(thread("T1", True), thread("T2", True), reviews=2, mine=True)
+        self.tick()
+        self.threads_are(thread("T1", False, reply=2), thread("T2", True, reply=2), reviews=4, mine=True)
+        self.assertEqual(self.tick(1), ["#476 new reply in an unresolved thread: %s" % URL])
+
+    def test_unreadable_threads_are_not_taken_as_quiet(self):
+        self.quiet_pr()
+        self.tick()
+        self.threads_are(thread("T1", False), reviews=1, mine=True)
+        with mock.patch.object(watchdog.pr_watch, "thread_heads", side_effect=RuntimeError("boom")):
+            self.assertEqual(self.tick(1), ["#476 new unresolved thread: %s" % URL])
+
+    def test_a_second_comment_within_the_hour_wakes(self):
+        self.quiet_pr()
+        self.tick()
+        woke = []
+        for minute, count in ((1, 1), (20, 2), (40, 3), (50, 3)):
+            self.threads_are(comments=count)
+            woke.append(bool(self.tick(minute)))
+        self.assertEqual(woke, [True, True, True, False])
+
+    def test_a_second_failure_and_conflict_within_the_hour_wake(self):
+        self.quiet_pr()
+        self.tick()
+        for kind, bad, good, line in (("checks", "FAILURE", "PENDING", "#476 check failed: %s"),
+                                      ("mergeable", "CONFLICTING", "MERGEABLE", "#476 has a merge conflict: %s")):
+            woke = []
+            for minute, value in ((1, bad), (10, good), (20, bad), (30, bad)):
+                self.gh.prs[476] = node(476, draft=False, **{kind: value})
+                woke.append(self.tick(minute))
+            self.assertEqual(woke, [[line % URL], [], [line % URL], []], kind)
+
+    def search_misses(self, minute, unreadable=False):
+        """One poll whose search answer lacks every PR."""
+        self.gh.others.add(476)
+        if unreadable:
+            self.gh.fail.add("number")
+        try:
+            return self.tick(minute)
+        finally:
+            self.gh.others.clear()
+            self.gh.fail.discard("number")
+
+    def test_a_pr_missing_from_one_search_keeps_its_stall_clock(self):
+        for unreadable in (False, True):
+            self.st = {"cwd": self.repo}
+            self.led.set_pr(476, blocker=None)
+            self.tick()
+            self.assertTrue(self.tick(60))
+            self.assertEqual(self.search_misses(125, unreadable), [], unreadable)
+            self.assertEqual([self.tick(126), self.tick(179)], [[], []], unreadable)
+            self.assertTrue(self.tick(180), unreadable)
+
+    def test_news_around_a_search_that_misses_the_pr_is_reported(self):
+        for unreadable, comments in ((False, 1), (True, 2)):
+            self.quiet_pr()
+            self.tick(comments * 10)
+            self.assertEqual(self.search_misses(comments * 10 + 1, unreadable), [])
+            self.threads_are(comments=comments)
+            self.assertEqual(self.tick(comments * 10 + 2), ["#476 new comment: %s" % URL], unreadable)
+
+    def test_a_tracked_pr_of_another_author_is_never_promoted(self):
+        self.reviewed()
+        self.gh.others.add(476)  # not in the user's search, never seen there
+        self.assertEqual(self.tick(), [])
+        self.assertEqual(self.gh.writes(), [])
 
     def test_draft_again_at_the_promoted_head_is_told_once(self):
         self.reviewed()
@@ -271,6 +373,8 @@ class Ticks(Temp):
         self.assertEqual(len(lines), 1)
         self.assertIn("#476 is back in draft", lines[0])
         self.assertIn(URL, lines[0])
+        other = {"cwd": self.repo}
+        self.assertEqual(watchdog.tick(other, 100000 + 600), [])  # another session does not say it again
         # Someone chose the draft state: it does not stall as a stuck promotion.
         self.assertEqual([self.tick(m) for m in (2, 60, 180, 600)], [[]] * 4)
         self.assertEqual(len(self.gh.writes()), 2)
@@ -298,6 +402,34 @@ class Ticks(Temp):
         self.led.set_pr(476, reviewed="b" * 40)
         self.assertTrue(self.tick(3))  # the same words about a new head are news
 
+    def test_an_error_keeps_the_news_found_before_it(self):
+        self.quiet_pr()
+        self.tick()
+        self.gh.prs[476] = node(476, state="MERGED")
+        with mock.patch.object(Ledger, "open_items", side_effect=RuntimeError("could not lock")):
+            self.assertEqual(self.tick(1), ["#476 merged. Follow the deploy, then close its task (L-1)."])
+        self.assertEqual(self.tick(2), [])
+
+    def test_errors_are_quiet_until_the_tenth_in_a_row(self):
+        self.quiet_pr()
+        broken = mock.patch.object(Ledger, "open_items", side_effect=RuntimeError("could not lock"))
+        with broken:
+            lines = [self.tick(m) for m in range(30)]
+        self.assertEqual([bool(x) for x in lines], [False] * 9 + [True] + [False] * 20)
+        self.assertIn("10 polls in a row", lines[9][0])
+        self.assertIn("could not lock", lines[9][0])
+        self.assertEqual(self.tick(30), [])  # recovered
+        with broken:
+            self.assertEqual([bool(self.tick(m)) for m in range(31, 41)], [False] * 9 + [True])
+
+    def test_no_sweep_on_a_tick_with_news(self):
+        self.reviewed()
+        self.assertTrue(self.tick())
+        self.assertEqual(self.sweep.call_count, 0)
+        self.gh.prs[476] = node(476, draft=False)
+        self.tick(1)
+        self.assertEqual(self.sweep.call_count, 1)
+
     def test_a_poll_another_session_holds_is_skipped(self):
         self.reviewed()
         with orch_state.file_lock(watchdog.repo_path(self.repo, "lock"), 0) as locked:
@@ -307,6 +439,7 @@ class Ticks(Temp):
         self.assertTrue(self.tick(1))
 
     def test_sweep_runs_once_an_hour_per_repo(self):
+        self.quiet_pr()
         self.tick()
         self.tick(59)
         watchdog.tick({"cwd": self.repo}, 100000 + 120)
@@ -334,11 +467,48 @@ class Wake(Temp):
 
 class Sweep(unittest.TestCase):
     def test_runs_the_stale_sweep_and_ignores_a_failure(self):
-        with mock.patch.object(watchdog.subprocess, "run", side_effect=OSError("boom")) as run:
-            watchdog.run_sweep("/tmp")
-        args = run.call_args[0][0]
+        with mock.patch.object(watchdog.subprocess, "Popen", side_effect=OSError("boom")) as popen:
+            watchdog.run_sweep("/tmp", None)
+        args = popen.call_args[0][0]
         self.assertEqual(args[-6:], ["--stale", "1", "--apply", "--quiet", "--budget", "60"])
         self.assertTrue(args[2].endswith("worktree_sweep.py"))
+
+    def test_stops_waiting_when_claude_is_gone_and_never_stops_the_sweep(self):
+        with mock.patch.object(watchdog.subprocess, "Popen") as popen, \
+                mock.patch.object(watchdog, "_alive", side_effect=[True, True, False]):
+            popen.return_value.poll.return_value = None  # still removing
+            watchdog.run_sweep("/tmp", 4242)
+        self.assertTrue(popen.call_args[1]["start_new_session"])
+        process = popen.return_value
+        self.assertEqual((process.kill.call_count, process.terminate.call_count), (0, 0))
+
+
+class HookCommand(unittest.TestCase):
+    def setUp(self):
+        with open(os.path.join(HERE, "hooks.json")) as f:
+            found = [h for group in json.load(f)["hooks"]["Stop"] for h in group["hooks"]
+                     if "watchdog.py" in h["command"]]
+        (self.hook,) = found
+
+    def run_command(self, root):
+        return subprocess.run(["/bin/sh", "-c", self.hook["command"]], input="{}", capture_output=True, text=True,
+                              env=dict(os.environ, CLAUDE_PLUGIN_ROOT=root), timeout=20)
+
+    def test_a_missing_script_does_not_wake(self):
+        with tempfile.TemporaryDirectory() as gone:
+            out = self.run_command(os.path.join(gone, "removed by an update"))
+        self.assertEqual((out.returncode, out.stderr), (0, ""))
+
+    def test_a_present_script_runs_with_its_own_exit_code(self):
+        with tempfile.TemporaryDirectory() as root:
+            os.makedirs(os.path.join(root, "with space", "hooks"))
+            with open(os.path.join(root, "with space", "hooks", "watchdog.py"), "w") as f:
+                f.write("import sys\nsys.stderr.write(sys.stdin.read())\nsys.exit(2)\n")
+            out = self.run_command(os.path.join(root, "with space"))
+        self.assertEqual((out.returncode, out.stderr), (2, "{}"))
+
+    def test_the_time_limit_matches_the_script(self):
+        self.assertEqual((self.hook["timeout"], self.hook["asyncRewake"]), (watchdog.HOOK_TIMEOUT, True))
 
 
 class SessionPid(unittest.TestCase):
@@ -486,6 +656,29 @@ class Process(Temp):
             parent.kill()
             parent.wait()
             self.assertTrue(self.until(lambda: not self.held()), name)
+
+    def hook_command(self):
+        with open(os.path.join(HERE, "hooks.json")) as f:
+            (hook,) = [h for g in json.load(f)["hooks"]["Stop"] for h in g["hooks"] if "watchdog" in h["command"]]
+        self.env["CLAUDE_PLUGIN_ROOT"] = os.path.dirname(HERE)
+        return ["/bin/sh", "-c", hook["command"]]
+
+    def test_exits_when_the_parent_dies_under_the_hook_command(self):
+        parent = self.fake_claude(self.hook_command())
+        self.assertTrue(self.until(self.held))
+        parent.kill()
+        parent.wait()
+        self.assertTrue(self.until(lambda: not self.held()))
+
+    def test_says_so_before_the_hook_time_limit_also_after_a_recycle(self):
+        self.env.update(ORCHESTRATOR_WATCHDOG_RECYCLE="0.3", ORCHESTRATOR_WATCHDOG_LIMIT="2")
+        began = time.monotonic()
+        p = self.start()
+        self.assertEqual(p.wait(timeout=10), 2)
+        self.assertGreaterEqual(time.monotonic() - began, 2)
+        err = p.stderr.read().strip().splitlines()
+        self.assertEqual(len(err), 1, err)
+        self.assertIn("time limit", err[0])
 
     def test_recycles_and_keeps_its_parent_and_state(self):
         self.env["ORCHESTRATOR_WATCHDOG_RECYCLE"] = "0.2"

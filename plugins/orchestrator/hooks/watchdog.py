@@ -5,17 +5,19 @@ One instance per session. Every poll marks reviewed PRs ready (pr_ready) and loo
   - a PR that left draft, merged (opens a landing in the ledger) or closed
   - a failed check, a merge conflict, or review activity by someone other than the viewer
   - a PR put back in draft after it was marked ready
-  - a PR with the same blocker for 60 minutes, or ready and still a draft because `gh pr ready`\n    keeps failing; repeats double up to 4 hours
-  - `gh` failing 10 polls in a row (once per outage)
+  - a PR with the same blocker for 60 minutes, or ready and still a draft because it cannot be
+    marked ready; repeats double up to 4 hours
+  - `gh`, or a poll itself, failing 10 polls in a row (once per outage)
 News goes to stderr with exit 2, which wakes the session; the next Stop starts the watchdog
-again. It exits 0 when claude is gone, the marker is removed, or anything here fails, so a bug
-never wakes the session in a loop.
+again. It also says so and exits 2 shortly before the hook's time limit. It exits 0 when claude
+is gone, the marker is removed, or the state cannot be saved, so a bug never wakes the session
+in a loop.
 
 State is in watchdog/ in the state folder: <session>.json (what was already seen and said),
 <session>.lock, and per repo a .lock (one poll at a time) and a .sweep stamp.
 Config key to switch it off: "watchdog": false ("stop_watch": false does the same).
 Environment: ORCHESTRATOR_WATCHDOG_POLL and ORCHESTRATOR_WATCHDOG_RECYCLE (seconds),
-ORCHESTRATOR_GH (the gh program).
+ORCHESTRATOR_WATCHDOG_LIMIT (seconds until it asks for a restart), ORCHESTRATOR_GH (the gh program).
 """
 
 import contextlib
@@ -37,6 +39,8 @@ from ledger import Ledger  # noqa: E402
 
 POLL = 60
 RECYCLE = 1800
+HOOK_TIMEOUT = 86400  # the "timeout" of this hook in hooks.json; the harness stops the process then
+LIMIT_MARGIN = 600
 STALL = 3600
 STALL_CAP = 4 * 3600
 STUCK = "ready draft"  # the stall of a PR that is ready but that promote() cannot take out of draft
@@ -52,15 +56,21 @@ def repo_path(cwd, suffix):
     return os.path.join(guard_lib.state_dir(), "watchdog", "%s.%s" % (orch_state.project_slug(cwd), suffix))
 
 
-def run_sweep(cwd):
-    """Remove stale agent worktrees. A failure, such as a sweep without --stale, is ignored."""
+def run_sweep(cwd, parent):
+    """Remove stale agent worktrees. A failure, such as a sweep without --stale, is ignored.
+
+    The sweep is never killed: its --budget ends it between two worktrees. When claude is gone
+    this only stops waiting for it."""
     script = os.path.join(os.path.dirname(HERE), "scripts", "worktree_sweep.py")
     try:
-        subprocess.run([sys.executable, "-I", script, "--stale", "1", "--apply", "--quiet",
-                        "--budget", str(SWEEP_BUDGET)],
-                       cwd=cwd, capture_output=True, timeout=2 * SWEEP_BUDGET)
+        process = subprocess.Popen([sys.executable, "-I", script, "--stale", "1", "--apply", "--quiet",
+                                    "--budget", str(SWEEP_BUDGET)], cwd=cwd, start_new_session=True,
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError):
-        pass
+        return
+    end = time.monotonic() + 2 * SWEEP_BUDGET
+    while process.poll() is None and time.monotonic() < end and (parent is None or _alive(parent)):
+        time.sleep(0.2)
 
 
 def _sweep_is_due(cwd, now):
@@ -80,20 +90,27 @@ def _promotion(row):
     return text + (". Risk: %s" % " ".join(row["risk"].split()) if row["risk"] else "")
 
 
-def _finished(led, slug, open_prs, now):
+def _lookup(slug, numbers):
+    """Each of these PRs read by number, None for one that could not be read."""
+    found = {}
+    for number in numbers:
+        try:
+            found[number] = pr_watch.fetch(slug, [number])[number]
+        except pr_ready.FAILURES:
+            found[number] = None
+    return found
+
+
+def _finished(led, open_prs, found, now, news):
     """News of tracked PRs that left the open list. The ledger remembers them, so a merge that
     happened while no session ran is still found, and only one session reports it."""
-    news = []
     for number, rec in sorted(led.prs().items()):
         if number in open_prs:
             if rec.get("closed"):
                 led.set_pr(number, closed=None)  # reopened
             continue
-        if rec.get("closed"):
-            continue
-        try:
-            pr = pr_watch.fetch(slug, [number])[number]
-        except pr_ready.FAILURES:
+        pr = found.get(number)
+        if rec.get("closed") or pr is None:
             continue
         if pr["state"] == "MERGED":
             # The landing goes first: after a crash in between, add() finds the open item again.
@@ -106,132 +123,193 @@ def _finished(led, slug, open_prs, now):
             text = "#%d was closed without merging: %s" % (number, pr["url"])
         else:
             continue
-        news.append((text, text))
-    return news
+        # The ledger's `closed` flag stops a repeat, so a PR closed a second time is news again.
+        news.append(("%s %s" % (text, now), text))
 
 
-def _mute_own(old, new, slug):
-    """`old` with the counts of the viewer's own comments, reviews and threads brought up to date."""
-    quiet = {}
-    for number, before in old.items():
-        before, after = dict(before), new.get(number)
-        if after is not None:
-            for kind in ("comments", "reviews"):
-                if after[kind] > before[kind] and after[kind + "_mine"]:
-                    before[kind] = after[kind]
-            if after["threads"] > before["threads"]:
-                try:
-                    if pr_watch.newest_thread_is_mine(slug, number):
-                        before["threads"] = after["threads"]
-                except pr_ready.FAILURES + (TypeError,):
-                    pass  # unknown author: report it
-        quiet[number] = before
-    return quiet
+def _threads(slug, number, before, after):
+    """What is new in the review threads: "thread", "reply" or None.
+
+    `after` gets the latest comment id of each thread, for the next poll. `before` has its thread
+    count brought up to date when the threads were judged here, so the count alone says nothing."""
+    seen = before.get("threads_seen") if before else None
+    moved = (not before or seen is None or before.get("threads_retry")
+             or (before["reviews"], before["threads"]) != (after["reviews"], after["threads"]))
+    after["threads_seen"] = seen
+    if not moved:
+        return None
+    if seen is None and not after["threads"]:
+        after["threads_seen"] = {}
+        return None
+    try:
+        heads = pr_watch.thread_heads(slug, number)
+    except pr_ready.FAILURES + (TypeError,):
+        after["threads_retry"] = True  # the counts speak for this poll, and the next one looks again
+        return None
+    after["threads_seen"] = {name: head[0] for name, head in heads.items()}
+    if seen is None:
+        return None
+    before["threads"] = after["threads"]
+    fresh = [name for name, (comment, mine, resolved) in heads.items()
+             if not mine and not resolved and seen.get(name) != comment]
+    if not fresh:
+        return None
+    return "thread" if any(name not in seen for name in fresh) else "reply"
 
 
-def _changes(state, slug, prs):
+def _changes(state, slug, prs, unread, news):
+    """What happened to each PR since the last poll. `unread` PRs keep what was known."""
     old = {int(n): p for n, p in state.get("snapshot", {}).items()}
     new = {n: dict(p) for n, p in prs.items()}  # a copy: refresh needs the live UNKNOWN
     pr_watch.keep_known_mergeable(old, new)
+    quiet, threads = {}, {}
+    for number, after in new.items():
+        before = dict(old[number]) if number in old else None
+        failing = after["checks"] in ("FAILURE", "ERROR")
+        conflict = after["mergeable"] == "CONFLICTING"
+        # How often it turned bad, so that the next failure of the same head is other news.
+        after["failed"] = (before or {}).get("failed", 0) + bool(
+            before and failing and before["checks"] not in ("FAILURE", "ERROR"))
+        after["conflicted"] = (before or {}).get("conflicted", 0) + bool(
+            before and conflict and before["mergeable"] != "CONFLICTING")
+        found = _threads(slug, number, before, after)  # before the muting: it needs the old counts
+        if found:
+            threads[number] = found
+        if before:
+            for kind in ("comments", "reviews"):
+                if after[kind] > before[kind] and after[kind + "_mine"]:
+                    before[kind] = after[kind]  # the viewer's own, so no news
+            quiet[number] = before
+    hits = [(int(reason.split()[0][1:]), code, reason) for code, reason in pr_watch.diff(quiet, new)
+            if code in WAKE_CODES]
+    spoken = {number for number, code, _ in hits if code == 11}
+    hits += [(number, 11, "#%d %s" % (number, "new unresolved thread" if kind == "thread"
+                                      else "new reply in an unresolved thread"))
+             for number, kind in threads.items() if number not in spoken]
+    for number, _, reason in hits:
+        pr = new[number]
+        text = "%s: %s" % (reason, pr["url"])
+        what = [pr[k] for k in ("sha", "comments", "reviews", "threads", "review", "failed", "conflicted",
+                                "threads_seen")]
+        news.append(("%s %s" % (text, json.dumps(what, sort_keys=True)), text))
+    new.update({n: old[n] for n in unread if n in old})
     state["snapshot"] = new
-    news = []
-    for code, reason in pr_watch.diff(_mute_own(old, new, slug), new):
-        if code in WAKE_CODES:
-            pr = new[int(reason.split()[0][1:])]
-            text = "%s: %s" % (reason, pr["url"])
-            news.append(("%s %s" % (text, pr["sha"]), text))
-    return news
 
 
-def _put_back(state, rows):
-    """Tell once that a PR which someone put back in draft will not be marked ready again."""
-    told, news = state.setdefault("told_draft", {}), []
+def _put_back(led, rows, news):
+    """Say once that a PR which someone put back in draft will not be marked ready again."""
     for row in rows:
-        number = str(row["number"])
-        if not (row["undone"] and row["blocker"] == "ready") or told.get(number) == row["head"]:
+        number = row["number"]
+        if not (row["undone"] and row["blocker"] == "ready") or led.pr(number).get("told_draft") == row["head"]:
             continue
-        told[number] = row["head"]
-        text = ("#%s is back in draft after it was marked ready, and it will not be marked ready again "
+        led.set_pr(number, told_draft=row["head"])
+        text = ("#%d is back in draft after it was marked ready, and it will not be marked ready again "
                 "unless its review is recorded again (pr_ready.py reviewed): %s" % (number, row["url"]))
-        news.append(("%s %s" % (text, row["head"]), text))
-    return news
+        news.append(("%s %s %s" % (text, row["head"], row["since"]), text))
 
 
-def _stalls(state, led, rows, prs, promoted, now):
+def _stuck_line(row, failed):
+    what = "`gh pr ready` keeps failing" if failed["called"] else "it could not be marked ready"
+    text = "#%d is ready but still a draft: %s. %s" % (row["number"], what, row["url"])
+    return text + (" (last error: %s)" % failed["error"][:150] if failed["error"] else "")
+
+
+def _stalls(state, led, rows, prs, promoted, unread, now, news):
     asked = {"held by question %s" % i["id"] for i in led.open_items() if i["kind"] == "question"}
-    stalls, news = {}, []
+    old = state.get("stalls", {})
+    stalls = {str(n): old[str(n)] for n in unread if str(n) in old}  # not seen is not gone
     for row in rows:
         number = str(row["number"])
-        entry = state.get("stalls", {}).get(number)
+        entry = old.get(number)
         # One pass of UNKNOWN turns a ready row into "checks running": the stuck draft keeps its clock.
         if (entry and entry["blocker"] == STUCK and not entry.get("unknown") and entry["head"] == row["head"]
                 and row["blocker"] == "checks running" and prs[row["number"]]["mergeable"] == "UNKNOWN"):
             stalls[number] = dict(entry, unknown=True)
             continue
+        failed = None
         if row["blocker"] == "ready":
             # A draft that someone put back has its own line, and any other ready PR waits for the user.
-            if not row["draft"] or row["undone"] or row["number"] in promoted:
+            failed = led.pr(row["number"]).get("promote_failed")
+            if (not row["draft"] or row["undone"] or row["number"] in promoted
+                    or not failed or failed["head"] != row["head"]):
                 continue
-            blocker, mark = STUCK, ("head", row["head"])
+            blocker, mark, since = STUCK, ("head", row["head"]), failed["at"]
         elif row["blocker"] in asked:
             continue
         else:
-            blocker, mark = row["blocker"], ("since", row["since"])
+            blocker, mark, since = row["blocker"], ("since", row["since"]), row["since"]
         if not entry or entry["blocker"] != blocker or entry.get(mark[0]) != mark[1]:
-            entry = {"blocker": blocker, mark[0]: mark[1], "wait": STALL, "next": row["since"] + STALL}
+            entry = {"blocker": blocker, mark[0]: mark[1], "wait": STALL, "next": since + STALL}
         entry["unknown"] = False
         if now >= entry["next"]:
-            if blocker == STUCK:
-                text = "#%s is ready but still a draft: `gh pr ready` keeps failing. %s" % (number, row["url"])
-                error = led.pr(row["number"]).get("promote_error")
-                if error:
-                    text += " (last error: %s)" % error[:150]
+            if failed:
+                text = _stuck_line(row, failed)
                 news.append(("%s %s" % (text, row["head"]), text))
             else:
-                text = "#%s is stalled: %s for %s: %s" % (number, blocker, pr_ready._age(now - row["since"]),
-                                                          row["url"])
+                text = "#%s is stalled: %s for %s: %s" % (number, blocker, pr_ready._age(now - since), row["url"])
                 news.append((text, text))
             entry["wait"] = min(entry["wait"] * 2, STALL_CAP)
             entry["next"] = now + entry["wait"]
         stalls[number] = entry
     state["stalls"] = stalls
-    return news
 
 
-def _poll(state, now):
-    """One look at GitHub, under the repo's lock. Returns [(key, line)]."""
+def _poll(state, now, news):
+    """One look at GitHub, under the repo's lock. Adds (key, line) to `news` as each is found, so an
+    error keeps what came before it. True when the whole poll ran."""
     cwd = state["cwd"]
     with orch_state.file_lock(repo_path(cwd, "lock"), 0) as locked:
         if not locked:
-            return []  # another session is polling; the next poll is soon enough
+            return False  # another session is polling; the next poll is soon enough
         try:
             slug = state.get("slug") or pr_watch.repo_slug(None)
             prs = pr_watch.fetch(slug, [])
         except pr_ready.FAILURES as e:
             state["failures"] = state.get("failures", 0) + 1
-            if state["failures"] != OUTAGE:
-                return []
-            text = ("gh failed %d times in a row, so pull requests are not watched until it works again: %s"
-                    % (OUTAGE, " ".join(str(e).split())))
-            return [("%s %s" % (text, now), text)]
+            if state["failures"] == OUTAGE:
+                text = ("gh failed %d times in a row, so pull requests are not watched until it works again: %s"
+                        % (OUTAGE, " ".join(str(e).split())))
+                news.append(("%s %s" % (text, now), text))
+            return False
         state["slug"], state["failures"] = slug, 0
         prs = {n: p for n, p in prs.items() if p["state"] == "OPEN"}
-        rows = pr_ready.refresh(cwd, slug, now, prs=prs)
         led = Ledger(cwd)
+        records = led.prs()
+        # One search answer can lack a PR, so what is missing is read by number before it counts as gone.
+        known = {int(n) for n in state.get("snapshot", {})}
+        closed = {n for n, rec in records.items() if rec.get("closed")}
+        found = _lookup(slug, sorted((known | set(records)) - set(prs) - closed))
+        # Only a PR that the search has shown joins: a record can be of another author's PR.
+        prs.update({n: p for n, p in found.items() if n in known and p and p["state"] == "OPEN"})
+        unread = {n for n, p in found.items() if n in known and p is None}
+        rows = pr_ready.refresh(cwd, slug, now, prs=prs)
         by_number = {r["number"]: r for r in rows}
-        promoted = pr_ready.promote(rows)
-        news = [("%s %s" % (_promotion(by_number[n]), by_number[n]["head"]), _promotion(by_number[n]))
-                for n in promoted]
-        news += _finished(led, slug, prs, now)
-        news += _changes(state, slug, prs)
-        news += _put_back(state, rows)
-        news += _stalls(state, led, rows, prs, promoted, now)
-    return news
+        promoted = pr_ready.promote(rows, now)
+        for number in promoted:
+            row = by_number[number]
+            news.append(("%s %s %s" % (_promotion(row), row["head"], row["since"]), _promotion(row)))
+        _finished(led, prs, found, now, news)
+        _changes(state, slug, prs, unread, news)
+        _put_back(led, rows, news)
+        _stalls(state, led, rows, prs, promoted, unread, now, news)
+    return True
 
 
 def tick(state, now):
     """Poll once. `state` holds the repo's folder in "cwd" and is updated; returns the lines to wake with."""
-    news = _poll(state, now)
+    news = []
+    try:
+        whole = _poll(state, now, news)
+        if not news and _sweep_is_due(state["cwd"], now):
+            run_sweep(state["cwd"], state.get("parent"))
+        if whole:
+            state["errors"] = 0
+    except Exception as e:  # noqa: BLE001 - one bad poll must not end the watch of an idle session
+        state["errors"] = state.get("errors", 0) + 1
+        if state["errors"] == OUTAGE:
+            text = ("the pull request watch hit an error %d polls in a row, so some news may be missing: %s: %s"
+                    % (OUTAGE, type(e).__name__, " ".join(str(e).split())))
+            news.append(("%s %s" % (text, now), text))
     said = {k: t for k, t in state.get("said", {}).items() if 0 <= now - t < REPEAT_GAP}
     lines = []
     for key, text in news:
@@ -239,8 +317,6 @@ def tick(state, now):
             said[key] = now
             lines.append(text)
     state["said"] = said
-    if _sweep_is_due(state["cwd"], now):
-        run_sweep(state["cwd"])
     return lines
 
 
@@ -337,7 +413,7 @@ def _start():
     main_cwd = settings.main_checkout(cwd)
     if state.get("cwd") != main_cwd:
         state = {"cwd": main_cwd}
-    state.update(session=sid, parent=_claude_pid())
+    state.update(session=sid, parent=_claude_pid(), started=time.time())
     return path, state
 
 
@@ -345,7 +421,9 @@ def _watch(path, state, resumed):
     """Poll until there is news (exit 2), the session is over (return), or it is time to recycle."""
     poll = _seconds("ORCHESTRATOR_WATCHDOG_POLL", POLL)
     recycle = _seconds("ORCHESTRATOR_WATCHDOG_RECYCLE", RECYCLE)
+    lifetime = _seconds("ORCHESTRATOR_WATCHDOG_LIMIT", HOOK_TIMEOUT - LIMIT_MARGIN)
     sid, parent, started = state["session"], state["parent"], time.monotonic()
+    began = state.get("started") or time.time()  # of the process, which keeps its time limit through a recycle
     with orch_state.file_lock(path[:-len(".json")] + ".lock", 1 if resumed else 0) as locked:
         if not locked:
             return
@@ -354,7 +432,7 @@ def _watch(path, state, resumed):
             # Read again under the lock: the instance before this one may have written since.
             stored = _load(path)
             if stored.get("cwd") == state["cwd"]:
-                state = dict(stored, session=sid, parent=parent)
+                state = dict(stored, session=sid, parent=parent, started=began)
         os.chdir(state["cwd"])  # gh and the ledger work on the folder they are run in
         while _alive(parent) and guard_lib.has_marker(sid) and _enabled():
             # A wake shows all of stderr, so the warnings of the scripts must not get into it.
@@ -365,6 +443,12 @@ def _watch(path, state, resumed):
             if lines:
                 if _alive(parent):
                     sys.stderr.write("\n".join(lines) + "\n")
+                    sys.exit(2)
+                return
+            if time.time() - began >= lifetime:
+                if _alive(parent):
+                    sys.stderr.write("The pull request watch is near its time limit; it starts again "
+                                     "after your next stop.\n")
                     sys.exit(2)
                 return
             if time.monotonic() - started >= recycle:

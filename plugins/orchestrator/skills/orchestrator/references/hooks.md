@@ -41,7 +41,7 @@ It never blocks another tool.
 
 ## 2. Watchdog (Stop, `asyncRewake`), key `watchdog`
 
-`hooks/watchdog.py` runs in the background after each stop, one per session. It polls the user's open PRs, marks reviewed PRs ready, and wakes the idle session only for news: a PR that became ready, merged or closed, a failed check, a conflict, review activity by someone else, a PR stalled on one blocker, a ready PR that cannot be taken out of draft, or a `gh` outage. It exits when the session ends or the marker is removed. The old key `stop_watch` set to `false` also turns it off.
+`hooks/watchdog.py` runs in the background after each stop, one per session. It polls the user's open PRs, marks reviewed PRs ready, and wakes the idle session only for news: a PR that became ready, merged or closed, a failed check, a conflict, review activity by someone else, a PR stalled on one blocker, a ready PR that cannot be taken out of draft, or a `gh` outage. Shortly before its one day hook time limit it says so, and the next stop starts it again. It exits when the session ends or the marker is removed. The old key `stop_watch` set to `false` also turns it off.
 
 ## 3. Report check (SubagentStop), key `report_check`
 

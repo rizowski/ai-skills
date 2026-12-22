@@ -100,20 +100,23 @@ def fetch(slug, numbers, timeout=None):
 QUERY_THREADS = """
 query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) { pullRequest(number: $number) {
-    reviewThreads(last: 100) { nodes { isResolved comments(last: 1) { nodes { viewerDidAuthor createdAt } } } } } }
+    reviewThreads(last: 100) { nodes { id isResolved comments(last: 1) { nodes { id viewerDidAuthor } } } } } }
 }
 """
 
 
-def newest_thread_is_mine(slug, number, timeout=None):
-    """True when the last entry of the unresolved threads is by the viewer. Asked only when the count
-    grew: the authors of every thread of every PR would make each poll cost far more of the rate limit."""
+def thread_heads(slug, number, timeout=None):
+    """{thread id: (id of its latest comment, that comment is by the viewer, resolved)}. Asked only when
+    a count moved: the threads of every PR in every poll would cost far more of the rate limit."""
     owner, name = slug.split("/", 1)
     out = gh(["api", "graphql", "-f", f"owner={owner}", "-f", f"name={name}", "-F", f"number={int(number)}",
               "-f", f"query={QUERY_THREADS}"], timeout)
     nodes = json.loads(out)["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"]
-    last = [c for t in nodes if not t["isResolved"] for c in t["comments"]["nodes"]]
-    return bool(last) and bool(max(last, key=lambda c: c["createdAt"])["viewerDidAuthor"])
+    heads = {}
+    for t in nodes:
+        for c in t["comments"]["nodes"][-1:]:
+            heads[t["id"]] = (c["id"], bool(c["viewerDidAuthor"]), bool(t["isResolved"]))
+    return heads
 
 
 def _mine(connection):

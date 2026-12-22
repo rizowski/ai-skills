@@ -92,7 +92,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/watchdog.py\"",
+            "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/watchdog.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\"",
             "asyncRewake": true,
             "timeout": 86400
           }

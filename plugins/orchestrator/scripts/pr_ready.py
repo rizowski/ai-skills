@@ -309,6 +309,7 @@ def _mark_ready(row, led):
         led.set_pr(number, pending_label=None)
         return False
     if failed:
+        failed.from_ready_call = True
         raise failed
     try:
         led.set_pr(number, promoted=row["head"], pending_label={"reported": True})
@@ -334,32 +335,48 @@ def _finish_label(row, led):
     return not marker["reported"]
 
 
-def _keep_error(row, error):
-    """Remember, or with None forget, why the PR of this row could not be marked ready."""
+def _note_attempt(row, now, error=None, done=False):
+    """Keep in the PR's record since when this head could not be marked ready, or forget it when done.
+
+    `called` says that `gh pr ready` itself ran and failed."""
     try:
         led = Ledger(row["cwd"])
-        if error is not None or "promote_error" in led.pr(row["number"]):
-            led.set_pr(row["number"], promote_error=error)
+        old = led.pr(row["number"]).get("promote_failed")
+        if done:
+            if old:
+                led.set_pr(row["number"], promote_failed=None)
+            return
+        if not old or old["head"] != row["head"]:
+            old = {"head": row["head"], "at": now, "called": False, "error": None}
+        called = bool(getattr(error, "from_ready_call", False))
+        if error is not None and (called or not old["called"]):
+            old["error"] = " ".join(str(error).split())[:200]
+        old["called"] = old["called"] or called
+        led.set_pr(row["number"], promote_failed=old)
     except FAILURES as e:
         print("pr_ready: #%d: %s" % (row["number"], e), file=sys.stderr)
 
 
-def promote(rows):
+def promote(rows, now=None):
     """Mark each ready draft as ready for review, and finish labels that failed before.
 
     Returns the numbers that left draft, each one once."""
+    now = time.time() if now is None else now
     promoted = []
     for row in rows:
         if row["blocker"] != "ready":
             continue
         step = _mark_ready if row["draft"] else _finish_label
         try:
-            if step(row, Ledger(row["cwd"])):
+            done = step(row, Ledger(row["cwd"]))
+            if done:
                 promoted.append(row["number"])
-            _keep_error(row, None)
+            if done or row["draft"]:
+                _note_attempt(row, now, done=done)
         except FAILURES as e:
             print("pr_ready: #%d was not marked ready: %s" % (row["number"], e), file=sys.stderr)
-            _keep_error(row, " ".join(str(e).split())[:200])
+            if row["draft"]:
+                _note_attempt(row, now, error=e)
     return promoted
 
 
@@ -406,12 +423,14 @@ def _own_commit(cwd, number, sha):
 
 def _reviewed(cwd, led, args):
     full = _own_commit(cwd, args.number, args.head)
-    led.set_pr(args.number, reviewed=full, risk=args.risk or None, promoted=None)
+    led.set_pr(args.number, reviewed=full, risk=args.risk or None, promoted=None, promote_failed=None,
+               told_draft=None)
 
 
 def _rework(led, number):
     # The review goes first: if gh then fails, the PR still cannot be promoted.
-    led.set_pr(number, reviewed=None, risk=None, promoted=None, pending_label=None)
+    led.set_pr(number, reviewed=None, risk=None, promoted=None, pending_label=None, promote_failed=None,
+               told_draft=None)
     pr_watch.gh(["pr", "ready", str(number), "--undo"])
     try:
         slug = pr_watch.repo_slug(None)
