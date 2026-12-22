@@ -564,8 +564,7 @@ class SweepForReal(unittest.TestCase):
             git("worktree", "add", "-q", "--detach", tree)
             gitdir = subprocess.run(["git", "-C", tree, "rev-parse", "--absolute-git-dir"], check=True,
                                     capture_output=True, text=True).stdout.strip()
-            for name in ("HEAD", "index"):
-                os.utime(os.path.join(gitdir, name), (old, old))
+            os.utime(os.path.join(gitdir, "commondir"), (old, old))
             with mock.patch.dict(os.environ, {"ORCHESTRATOR_STATE_DIR": os.path.join(tmp, "state")}):
                 watchdog.run_sweep(repo, None)
             self.assertFalse(os.path.exists(tree))

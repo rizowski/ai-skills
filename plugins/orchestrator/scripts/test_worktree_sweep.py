@@ -813,7 +813,7 @@ OLD_DAYS = 30
 
 
 class StaleFixture(RepoFixture):
-    """Agent trees whose commits, HEAD, index and files are all OLD_DAYS old."""
+    """Agent trees whose commits, HEAD reflog, creation and files are all OLD_DAYS old."""
 
     def setUp(self):
         stamp = f"@{int(time.time()) - OLD_DAYS * 86400} +0000"
@@ -832,12 +832,18 @@ class StaleFixture(RepoFixture):
     def gitdir(self, path):
         return out_of(path, "rev-parse", "--absolute-git-dir").strip()
 
-    def old(self, path):
-        """Make the whole tree and its HEAD and index look untouched."""
-        self.age(path, OLD_DAYS)
-        stamp = time.time() - OLD_DAYS * 86400
-        for name in ("HEAD", "index"):
-            os.utime(os.path.join(self.gitdir(path), name), (stamp, stamp))
+    def old(self, path, days=OLD_DAYS):
+        """Make the files and the creation of the tree look DAYS old. The commit and reflog
+        times are old already (see setUp). HEAD and index mtimes stay fresh: they do not count."""
+        self.age(path, days)
+        stamp = time.time() - days * 86400
+        os.utime(os.path.join(self.gitdir(path), "commondir"), (stamp, stamp))
+
+    def git_an_hour_ago(self, path, *args):
+        """A git command whose reflog entry is one hour old."""
+        stamp = f"@{int(time.time()) - 3600} +0000"
+        with mock.patch.dict(os.environ, {"GIT_COMMITTER_DATE": stamp}):
+            git(path, *args)
 
     def stale(self, *args, code=0):
         got, out = self.run_sweep("--stale", "1", *args)
@@ -1004,11 +1010,84 @@ class StaleTest(StaleFixture):
     # Candidates.
 
     def test_is_agent_tree(self):
-        yes = os.path.join(self.tmp, "r", ".claude", "worktrees", "agent-x")
-        self.assertTrue(worktree_sweep.is_agent_tree(yes))
-        for no in ("r/.claude/worktrees/preview", "r/.claude/worktrees/x/agent-y", "r/worktrees/agent-x",
-                   ".claude/worktrees/repo/agent-x", "r/repo-preview"):
-            self.assertFalse(worktree_sweep.is_agent_tree(os.path.join(self.tmp, no)), no)
+        root = os.path.join(self.tmp, "r")
+        for yes in (".claude/worktrees/agent-x", ".claude/worktrees/the-monorepo/agent-x",
+                    ".claude/worktrees/agent-tools/agent-x",
+                    ".claude/worktrees/agent-a/.claude/worktrees/agent-b"):
+            self.assertTrue(worktree_sweep.is_agent_tree(os.path.join(root, yes)), yes)
+        for no in (".claude/worktrees/preview", ".claude/worktrees/agent-x/preview", "worktrees/agent-x",
+                   ".claude/agent-x", "claude/worktrees/agent-x", ".claude/x/worktrees/agent-x", "repo-preview"):
+            self.assertFalse(worktree_sweep.is_agent_tree(os.path.join(root, no)), no)
+
+    def test_folder_below_an_agent_tree_is_not_an_agent_tree(self):
+        tree = self.agent()
+        below = os.path.join(tree, "src", "agent-runtime")
+        os.makedirs(below)
+        self.assertFalse(worktree_sweep.is_agent_tree(below))
+
+    def test_agent_tree_deeper_under_a_claude_worktrees_folder_is_removed(self):
+        base = os.path.join(self.tmp, "home", ".claude", "worktrees", "repo")
+        path = self.agent("agent-h1", path=os.path.join(base, "agent-h1"))
+        preview = self.agent("preview", path=os.path.join(base, "preview"))
+        self.old(path)
+        self.old(preview)
+        out = self.apply()
+        self.assertFalse(os.path.exists(path), out)
+        self.assertTrue(os.path.isdir(preview), out)
+
+    # What counts as a sign of work.
+
+    def test_git_status_that_refreshes_the_index_does_not_keep(self):
+        tree = self.agent()
+        self.old(tree)
+        index = os.path.join(self.gitdir(tree), "index")
+        stamp = time.time() - OLD_DAYS * 86400
+        os.utime(index, (stamp, stamp))
+        os.utime(os.path.join(tree, "base.txt"))
+        git(tree, "status")
+        self.assertGreater(os.stat(index).st_mtime, time.time() - 3600)
+        os.utime(os.path.join(self.gitdir(tree), "HEAD"))
+        out = self.apply()
+        self.assertFalse(os.path.exists(tree), out)
+
+    def test_fresh_worktree_of_an_old_commit_is_kept(self):
+        tree = self.agent()  # commit and reflog are old; only the creation is new
+        self.age(tree, OLD_DAYS)
+        self.assert_kept(tree, "worked on 0 h ago")
+
+    def test_checkout_an_hour_ago_keeps(self):
+        tree = self.agent()
+        self.old(tree)
+        self.git_an_hour_ago(tree, "checkout", "-q", "--detach")
+        self.old(tree)
+        self.assert_kept(tree, "worked on 1 h ago")
+
+    def test_reset_an_hour_ago_keeps(self):
+        tree = self.agent()
+        self.commit(tree, "work.txt")
+        self.old(tree)
+        self.git_an_hour_ago(tree, "reset", "-q", "--hard", "HEAD~1")
+        self.old(tree)
+        self.assert_kept(tree, "worked on 1 h ago")
+
+    def test_file_deleted_an_hour_ago_keeps(self):
+        tree = self.agent()
+        write(os.path.join(tree, "sub", "a.txt"), "a")
+        git(tree, "add", "sub")
+        git(tree, "commit", "-q", "-m", "sub")
+        write(os.path.join(tree, "sub", "b.txt"), "b")
+        os.remove(os.path.join(tree, "sub", "a.txt"))
+        self.old(tree)
+        hour = time.time() - 3600
+        os.utime(os.path.join(tree, "sub"), (hour, hour))
+        self.assert_kept(tree, "worked on 1 h ago")
+
+    def test_neither_commit_nor_reflog_time_gives_no_time(self):
+        tree = self.agent()
+        self.assertIsNotNone(worktree_sweep.stale_since(tree, head_of(tree)))
+        os.remove(os.path.join(self.gitdir(tree), "logs", "HEAD"))
+        self.assertIsNotNone(worktree_sweep.stale_since(tree, head_of(tree)))
+        self.assertIsNone(worktree_sweep.stale_since(tree, "1" * 40))
 
     def test_user_worktree_is_never_a_candidate(self):
         preview = self.agent("preview", path=os.path.join(self.tmp, "repo-preview"))
@@ -1051,7 +1130,7 @@ class StaleTest(StaleFixture):
     def test_no_readable_time_keeps_the_tree(self):
         tree = self.agent()
         self.old(tree)
-        with mock.patch.object(worktree_sweep, "last_touched", return_value=None):
+        with mock.patch.object(worktree_sweep, "stale_since", return_value=None):
             self.assert_kept(tree, "cannot tell when")
 
     def test_agent_lock_with_a_live_pid_does_not_keep(self):
@@ -1108,15 +1187,100 @@ class StaleTest(StaleFixture):
     def test_oldest_tree_goes_first(self):
         newer, older = self.agent("agent-a1"), self.agent("agent-a2")
         self.old(newer)
-        self.age(older, 60)
+        self.old(older, 60)
+        real = worktree_sweep.stale_since
         stamp = time.time() - 60 * 86400
-        for name in ("HEAD", "index"):
-            os.utime(os.path.join(self.gitdir(older), name), (stamp, stamp))
-        real = worktree_sweep.last_touched
-        with mock.patch.object(worktree_sweep, "last_touched",
+        with mock.patch.object(worktree_sweep, "stale_since",
                                lambda p, h: real(p, h) if p == newer else stamp):
             out = self.stale()
         self.assertLess(out.index("agent-a2"), out.index("agent-a1 "))
+
+    # The slow walk and the budget.
+
+    def test_only_a_tree_that_would_go_is_walked(self):
+        self.ignore("*.secret")
+        fresh, secret = self.agent("agent-a1"), self.agent("agent-a2")
+        write(os.path.join(fresh, "new.txt"), "x")
+        self.touch(secret, "a.secret")
+        self.old(fresh)
+        self.old(secret)
+        os.utime(os.path.join(fresh, "new.txt"))
+        with mock.patch.object(worktree_sweep, "nested_repo", return_value=None) as walk:
+            self.apply()
+        self.assertEqual(walk.call_count, 0)
+
+    def position_files(self):
+        folder = os.path.join(self.state, "stale-sweep")
+        return sorted(os.listdir(folder)) if os.path.isdir(folder) else []
+
+    def kept_in_front(self):
+        """Four trees that always stay, all older than one that can go."""
+        self.ignore("*.secret")
+        kept = []
+        for n in range(4):
+            tree = self.agent(f"agent-k{n}")
+            self.touch(tree, "a.secret")
+            self.old(tree)
+            kept.append(tree)
+        last = self.agent("agent-z9")
+        self.old(last)
+        stamp = {p: time.time() - (50 - n) * 86400 for n, p in enumerate([*kept, last])}
+        order = mock.patch.object(worktree_sweep, "stale_since", lambda p, h: stamp[p])
+        order.start()
+        self.addCleanup(order.stop)
+        real = worktree_sweep.inspect
+
+        def slow(*args):
+            time.sleep(1)
+            return real(*args)
+
+        for name, value in (("inspect", slow), ("busy_dirs", lambda: [])):
+            patcher = mock.patch.object(worktree_sweep, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return kept, last
+
+    def test_a_small_budget_continues_where_it_stopped(self):
+        kept, last = self.kept_in_front()
+        for _ in range(6):
+            code, out = self.run_sweep("--stale", "1", "--apply", "--budget", "4")
+            if not os.path.exists(last):
+                break
+        self.assertFalse(os.path.exists(last), out)
+        self.assertTrue(all(os.path.isdir(t) for t in kept))
+        code, out = self.run_sweep("--stale", "1", "--apply")  # a whole pass forgets the position
+        self.assertEqual(code, 0, out)
+        self.assertIn("kept 4", out)
+        self.assertEqual(self.position_files(), [])
+
+    def test_a_dry_run_looks_at_every_tree_and_moves_no_position(self):
+        kept, last = self.kept_in_front()
+        self.run_sweep("--stale", "1", "--apply", "--budget", "3")
+        (name,) = self.position_files()
+        before = self.read(os.path.join(self.state, "stale-sweep", name))
+        out = self.stale()
+        self.assertIn("1 removable, 0 of them after a rescue, 4 kept", out)
+        self.assertLess(out.index("agent-k0"), out.index("agent-z9"))
+        self.run_sweep("--stale", "1", "--budget", "2")
+        self.assertEqual(self.read(os.path.join(self.state, "stale-sweep", name)), before)
+
+    def test_a_tree_larger_than_the_budget_does_not_block_the_rest(self):
+        big, small = self.agent("agent-a1"), self.agent("agent-a2")
+        self.old(big, 60)
+        self.old(small)
+        real_inspect, real_since = worktree_sweep.inspect, worktree_sweep.stale_since
+
+        def slow(main, path, *args):
+            if path == big:
+                time.sleep(4)
+            return real_inspect(main, path, *args)
+
+        with mock.patch.object(worktree_sweep, "inspect", slow), \
+                mock.patch.object(worktree_sweep, "stale_since",
+                                  lambda p, h: real_since(p, h) - (86400 if p == big else 0)):
+            for _ in range(2):
+                self.run_sweep("--stale", "1", "--apply", "--budget", "3")
+        self.assertFalse(os.path.exists(small))
 
     # Ignored files.
 

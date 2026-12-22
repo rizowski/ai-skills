@@ -69,12 +69,16 @@ completion notice has arrived.
 
 --stale DAYS removes agent worktrees that nobody worked in for DAYS days, and first keeps
 unsaved work on a local branch. It asks gh nothing, never deletes a branch, never touches
-orphan folders or runs `git worktree prune`, and takes the oldest tree first. Only a folder
-named `agent-*` directly under a `.claude/worktrees` folder is looked at. It does not go with
---done, --idle, --orphans or --include-locked. A tree is removed only when no process is
-inside, it has no lock other than one that starts with `claude agent` (a live pid in it does
-not count: it names the session, which outlives the agent), and HEAD, the index, the last
-commit and every changed file are older than DAYS.
+orphan folders or runs `git worktree prune`, and takes the oldest tree first. It looks only at
+linked worktrees of this repo whose folder is named `agent-*` and lies under a
+`.claude/worktrees` folder, at any depth (not one inside another checkout there). It does not
+go with --done, --idle, --orphans or --include-locked. A tree is removed only when no process
+is inside, it has no lock other than one that starts with `claude agent` (a live pid in it does
+not count: it names the session, which outlives the agent), and nobody worked in it for DAYS.
+The signs of work are the commit time of HEAD, the newest entry of the tree's HEAD reflog, the
+creation of the worktree, the mtime of each changed or untracked file and of the folder of a
+deleted one. The mtimes of the index and of HEAD do not count: any `git status` moves them.
+When neither the commit time nor the reflog time can be read, the tree stays.
   - When files are uncommitted, a commit with HEAD as parent goes on `rescue/<folder>` (then
     `-2` to `-9`; an existing branch is never moved). When the tree is clean but HEAD is on no
     branch and no remote ref, that branch points at HEAD. Nothing is pushed.
@@ -86,6 +90,10 @@ commit and every changed file are older than DAYS.
     repo or submodule, with assume-unchanged or skip-worktree files, with staged content that
     neither HEAD nor the file has, or with unmerged files.
   - Directly before the removal all of this is checked again; any change keeps the tree.
+The walk that looks for a nested repo is slow, so only a tree that would otherwise go gets it.
+When --apply runs out of --budget, the place is kept in `stale-sweep/` in the state folder and
+the next run with a budget continues after the last tree it finished (after the unfinished one
+when it finished none, so one large tree cannot block the rest), wrapping at the end.
 
 Exit codes: 0 done (also for a dry run), 1 not inside a git repo, 2 bad usage,
 5 the --budget ran out, 6 --done kept at least one named worktree.
@@ -681,11 +689,41 @@ class Keep(Exception):
 
 
 def is_agent_tree(path):
-    """True for a folder named `agent-*` directly under a `.claude/worktrees` folder."""
-    path = real(path)
-    parent = os.path.dirname(path)
-    return (os.path.basename(path).startswith("agent-") and os.path.basename(parent) == "worktrees"
-            and os.path.basename(os.path.dirname(parent)) == ".claude")
+    """True for a folder named `agent-*` under a `.claude/worktrees` folder, at any depth, that
+    is not inside another checkout there (such as a folder below an agent tree)."""
+    parts = real(path).split(os.sep)
+    if not parts[-1].startswith("agent-"):
+        return False
+    for i in range(len(parts) - 2, 0, -1):  # the nearest .claude/worktrees above the folder
+        if parts[i] == "worktrees" and parts[i - 1] == ".claude":
+            return not any(os.path.lexists(os.sep.join([*parts[:j + 1], ".git"]))
+                           for j in range(i + 1, len(parts) - 1))
+    return False
+
+
+def stale_since(path, head):
+    """The newest sign of work that no passing git command moves: the commit time of HEAD, the
+    newest entry of the tree's HEAD reflog, and the creation of the worktree (its `commondir`
+    file is written once). None when neither of the first two can be read."""
+    times = []
+    code, out = quiet_git(path, "log", "--no-show-signature", "-1", "--format=%ct", head)
+    if code == 0 and out.strip().isdigit():
+        times.append(int(out.strip()))
+    entry = None
+    if quiet_git(path, "reflog", "exists", "HEAD")[0] == 0:  # else git shows the branch's reflog
+        code, out = quiet_git(path, "log", "--no-show-signature", "-g", "-1", "--date=unix", "--format=%gd", "HEAD")
+        entry = re.search(r"\{(\d+)\}", out) if code == 0 else None
+    if entry:
+        times.append(int(entry.group(1)))
+    if not times:
+        return None
+    code, gitdir = quiet_git(path, "rev-parse", "--absolute-git-dir")
+    if code == 0:
+        try:
+            times.append(os.stat(os.path.join(gitdir.strip(), "commondir")).st_mtime)
+        except OSError:
+            pass
+    return max(times)
 
 
 def quiet_git(path, *args, **kw):
@@ -787,10 +825,11 @@ def fingerprint(path, rel):
 
 def inspect(main, path, head, allow):
     """What a removal of the tree would have to save. Raise Keep when it cannot all be saved.
+    The slow look for a nested repo is not part of it: see no_nested_repo.
 
     Return a dict: save (paths for the rescue commit), force (git would refuse a plain
-    removal), prints (fingerprint of every changed file), newest (their newest mtime, or 0)
-    and contained (HEAD is on a branch or a remote ref)."""
+    removal), prints (fingerprint of every changed file), newest (the newest mtime of the
+    changed and untracked files, or 0) and contained (HEAD is on a branch or a remote ref)."""
     gitdir = must(path, "rev-parse", "--absolute-git-dir").strip()
     for name, what in OPERATIONS:
         if os.path.lexists(os.path.join(gitdir, name)):
@@ -840,16 +879,22 @@ def inspect(main, path, head, allow):
     if differ:
         more = " ..." if len(differ) > 3 else ""
         raise Keep(f"ignored file(s) that differ from the main checkout: {', '.join(differ[:3])}{more}")
+
+    prints, newest = {}, 0
+    for rel in save + left_out:
+        prints[rel], mtime = fingerprint(path, rel)
+        newest = max(newest, mtime)
+    for rel in equal:
+        prints[rel] = fingerprint(path, rel)[0]
+    contained = bool(must(path, "for-each-ref", "--count=1", "--contains", head, "refs/heads", "refs/remotes").strip())
+    return {"save": sorted(save), "force": force, "prints": prints, "newest": newest, "contained": contained}
+
+
+def no_nested_repo(path):
+    """Raise Keep for a nested repo or an initialized submodule: `git add` saves only a link."""
     nested = nested_repo(path)
     if nested:
         raise Keep(f"holds a nested git repo or submodule: {nested}")
-
-    prints, newest = {}, 0
-    for rel in save + left_out + equal:
-        prints[rel], mtime = fingerprint(path, rel)
-        newest = max(newest, mtime)
-    contained = bool(must(path, "for-each-ref", "--count=1", "--contains", head, "refs/heads", "refs/remotes").strip())
-    return {"save": sorted(save), "force": force, "prints": prints, "newest": newest, "contained": contained}
 
 
 def tree_holds(path, commit, rels):
@@ -925,6 +970,7 @@ def rescue(wt, main=None, allow=None, snap=None):
         if snap is None:
             main = main or list_worktrees(path)[0]["path"]
             snap = inspect(main, path, head, ignored_ok_list() if allow is None else allow)
+            no_nested_repo(path)
         if not snap["save"] and snap["contained"]:
             return None, None
         commit = head
@@ -949,11 +995,6 @@ def judge_stale(main, wt, cwds, days, now, default, allow):
     if wt["locked"] and not (isinstance(wt["locked"], str) and wt["locked"].startswith(AGENT_LOCK)):
         shown = f" ({wt['locked']})" if isinstance(wt["locked"], str) else ""
         raise Keep(f"locked by something other than a Claude Code agent{shown}")
-    busy = is_busy(path, cwds)
-    if busy is None:
-        raise Keep("cannot tell whether a process is inside (lsof failed)")
-    if busy:
-        raise Keep("a process has its working directory inside")
     if not wt["head"] or not wt["head"].strip("0"):
         raise Keep("no HEAD commit")
 
@@ -962,12 +1003,19 @@ def judge_stale(main, wt, cwds, days, now, default, allow):
             raise Keep(f"worked on {max(0, int((now - touched) // 3600))} h ago")
         return int((now - touched) // 86400)
 
-    touched = last_touched(path, wt["head"])
+    touched = stale_since(path, wt["head"])
     if touched is None:
         raise Keep("cannot tell when it was last worked on")
-    age(touched)  # before the slower checks
+    age(touched)
+    busy = is_busy(path, cwds)
+    if busy is None:
+        raise Keep("cannot tell whether a process is inside (lsof failed)")
+    if busy:
+        raise Keep("a process has its working directory inside")
     snap = inspect(main, path, wt["head"], allow)
-    return snap, age(max(touched, snap["newest"]))
+    idle = age(max(touched, snap["newest"]))
+    no_nested_repo(path)  # the slow walk, only for a tree that would otherwise go
+    return snap, idle
 
 
 def unchanged(main, wt, snap, allow, branch):
@@ -982,6 +1030,7 @@ def unchanged(main, wt, snap, allow, branch):
         return False
     try:
         fresh = inspect(main, path, now["head"], allow)
+        no_nested_repo(path)
         if snap["save"] and not (branch and tree_holds(path, f"refs/heads/{branch}", snap["save"])):
             return False
     except (Keep, OSError):
@@ -989,21 +1038,61 @@ def unchanged(main, wt, snap, allow, branch):
     return fresh["contained"] and all(fresh[k] == snap[k] for k in ("save", "force", "prints"))
 
 
+def position_file(main):
+    return os.path.join(orch_state.state_dir(), "stale-sweep", main.replace("/", "-") + ".json")
+
+
+def read_position(main):
+    """The sort key of the tree where the last run with a budget stopped, or None."""
+    try:
+        with open(position_file(main), encoding="utf-8") as f:
+            key = json.load(f)["after"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    ok = isinstance(key, list) and len(key) == 3 and [type(k) in t for k, t in
+                                                      zip(key, ((bool,), (int, float), (str,)))] == [True] * 3
+    return key if ok else None
+
+
+def write_position(main, key):
+    """Keep the place for the next run; None forgets it. A state folder that cannot be written
+    only means that the next run starts at the oldest tree again."""
+    try:
+        if key is None:
+            os.remove(position_file(main))
+        else:
+            orch_state.write_json_atomic(position_file(main), {"after": key})
+    except OSError:
+        pass
+
+
 def run_stale(args, trees, main_path, default):
     """Handle --stale. Exit 0, or 5 when the budget ran out (what was done is still printed)."""
     lines, removable, to_save, removed, rescued, kept, looked, code = [], 0, 0, 0, 0, 0, 0, 0
+    finished = current = None
     agents = [wt for wt in trees[1:] if is_agent_tree(wt["path"])]
     others = len(trees) - 1 - len(agents)
     try:
         allow = ignored_ok_list()
         cwds = busy_dirs()
         now = time.time()
-        # Oldest first, so that a short budget still makes progress.
-        ages = {wt["path"]: (last_touched(wt["path"], wt["head"]) if os.path.isdir(wt["path"]) else None)
+        ages = {wt["path"]: (stale_since(wt["path"], wt["head"]) if os.path.isdir(wt["path"]) else None)
                 for wt in agents}
-        agents.sort(key=lambda wt: (ages[wt["path"]] is None, ages[wt["path"]] or 0, wt["path"]))
+
+        def key(wt):
+            touched = ages[wt["path"]]
+            return [touched is None, touched or 0, wt["path"]]
+
+        # Oldest first, so that a short budget still makes progress. A run with a budget goes on
+        # after the tree where the last one stopped, so that trees that stay cannot use it all up.
+        agents.sort(key=key)
+        after = read_position(main_path) if args.budget else None
+        if after:
+            agents = [wt for wt in agents if key(wt) > after] + [wt for wt in agents if key(wt) <= after]
         for wt in agents:
+            current = None
             check_budget()
+            current = key(wt)
             label = f"{wt['path']} [{wt['branch'] or '(detached)'}]"
             branch = None
             try:
@@ -1041,8 +1130,15 @@ def run_stale(args, trees, main_path, default):
                     lines.append(f"KEEP    {label}: the budget ran out (work saved on {branch})")
                 raise
             looked += 1
+            finished = current
+        if args.apply:
+            write_position(main_path, None)
     except BudgetExceeded:
         code = 5
+        # After the last finished tree; after the unfinished one when none was finished, so that
+        # a tree larger than the budget is not tried first again.
+        if args.apply and (finished or current):
+            write_position(main_path, finished or current)
         lines.append(f"STOPPED the budget ran out, {len(agents) - looked} agent tree(s) not finished")
     if not args.quiet:
         for line in lines:
