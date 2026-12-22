@@ -268,7 +268,6 @@ export const groupByStatus = (tasks: RawTask[], statuses: string[] | undefined):
   return names
     .map(name => ({
       id: name,
-      title: name === '' ? 'Open' : name,
       tasks: open
         .filter(t => t.status.toLowerCase() === name.toLowerCase())
         .sort(byPriority)
@@ -284,20 +283,6 @@ export type CallTool = (server: string, tool: string, args: Record<string, unkno
  * Reads the open tasks of an `mcp` source with its list tool. Throws when the
  * server does not answer, and a TaskParseError when the tool returns an error.
  */
-export const loadMcp = async (source: McpSource, callTool: CallTool, readFile: ReadFile): Promise<Loaded> => {
-  const shown = source.statuses?.join(' or ')
-
-  return {
-    label: source.server,
-    groups: groupByStatus(await parseTasks(await callTool(source.server, source.tool, source.args), readFile), source.statuses),
-    noun: shown === undefined ? 'open' : `in ${shown}`,
-    emptyText: shown === undefined ? `No open task in ${source.server}.` : `No task in ${shown} in ${source.server}.`,
-    isAlwaysGrouped: false,
-  }
-}
-
-export const clockTime = (ms: number) => {
-  const d = new Date(ms)
-
-  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
-}
+export const loadMcp = async (source: McpSource, callTool: CallTool, readFile: ReadFile): Promise<Loaded> => ({
+  groups: groupByStatus(await parseTasks(await callTool(source.server, source.tool, source.args), readFile), source.statuses),
+})

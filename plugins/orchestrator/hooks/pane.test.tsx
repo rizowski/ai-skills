@@ -52,6 +52,8 @@ const shell = (on: Parameters<TestBody>[1], state: Shell) => {
 
       return text === undefined ? done('', 1) : done(text)
     }
+    // The pane's script reads of the PRs and the ledger; these tests are about the tasks.
+    if (cmd === 'python3') return done('[]')
     if (cmd === 'rm') {
       state.files.delete(rest[1] ?? '')
 
@@ -105,7 +107,7 @@ test('the first read is done when session.start resolves, so no read is left run
   await start($, on, fresh())
 
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect((await ui.find({ type: 'Text', text: /GitHub/ }))?.text).toMatch(/^1 in Doing or Review · GitHub/)
+  expect((await ui.find({ type: 'Text', text: /Issue 7/ }))?.text).toBe('#7 Issue 7')
   await ui.unmount()
 })
 
@@ -125,9 +127,10 @@ test('a read cut short is no GitHub failure: no back-off, no lock left, and the 
   const before = state.ghCalls.length
   const answer = await $.command.run({ command: 'orchestrator-tasks' })
   expect(answer).toBeDefined()
+  await clock.settle()
   expect(state.ghCalls.length).toBeGreaterThan(before)
   ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect((await ui.find({ type: 'Text', text: /GitHub/ }))?.text).toMatch(/^1 in Doing or Review · GitHub/)
+  expect((await ui.find({ type: 'Text', text: /Issue 7/ }))?.text).toBe('#7 Issue 7')
   expect(await ui.find({ type: 'Text', text: /Could not read/ })).toBeUndefined()
   await ui.unmount()
 })
@@ -174,25 +177,17 @@ test('an error that only says aborted, as gh may, still backs off; only the engi
   expect(isAbortError('request aborted by the server')).toBe(false)
 })
 
-test('a draw whose refresh never ends returns within its budget and still shows the header', async ($, on) => {
+test('a draw returns at once while a refresh hangs, and shows the last list', async ($, on) => {
   const state = fresh()
   const clock = await start($, on, state)
   await clock.settle()
   state.isHanging = true
-  // Past the shared read's 10 minute cache, so the next draw runs gh.
+  const before = state.ghCalls.length
+  // Past the shared read's 10 minute cache, so the periodic read runs gh.
   await clock.advance(11 * 60 * 1000)
+  expect(state.ghCalls.length).toBeGreaterThan(before)
 
-  let isDone = false
-  const drawing = $.ui.mount({ ...PANE, props: { ...PANE.props, bodyColumns: 61 }, surface: 'terminal' }).then(ui => {
-    isDone = true
-
-    return ui
-  })
-  await clock.advance(19 * 1000)
-  expect(isDone).toBe(false)
-  await clock.advance(2 * 1000)
-  const ui = await drawing
-  expect(isDone).toBe(true)
-  expect((await ui.find({ type: 'Text', text: /GitHub/ }))?.text).toMatch(/^1 in Doing or Review · GitHub/)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /Issue 7/ }))?.text).toBe('#7 Issue 7')
   await ui.unmount()
 })

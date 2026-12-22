@@ -10,14 +10,25 @@ const MAX_ANSWER = 6000
 export const QUESTION = 'question'
 export const TASK = 'task'
 
-/** The text the small model classifies. The polite-request case is spelled out, since it reads as a question. */
-export const classifyText = (prompt: string) =>
+/** How much of the previous reply the classifier sees, from its end. */
+const MAX_CONTEXT = 1000
+
+/** Whether a text can be a question at all: "yes" or "ok merge" answers one, so it needs no model. */
+export const isQuestionText = (text: string) => text.includes('?') || text.trim().split(/\s+/).length > 3
+
+/**
+ * The text the small model classifies. The polite-request case is spelled out, since it reads as a
+ * question, and so is a reply to what was just said.
+ */
+export const classifyText = (prompt: string, previousReply: string) =>
   [
     'Label this message "question" or "task".',
     '"question": it asks for information, an explanation, a reason, a status or an opinion, and asks for no change.',
     '"task": it asks for work to be done (code, a fix, a change, a command to run, a file to write).',
     'A polite request phrased as a question is a task: "can we add X?", "could you fix Y?", "should we move Z?" are tasks.',
+    'A reply that answers or approves something in the previous message is a "task".',
     '',
+    ...(previousReply === '' ? [] : ['Previous message:', previousReply.slice(-MAX_CONTEXT), '']),
     'Message:',
     prompt,
   ].join('\n')
@@ -45,6 +56,13 @@ export type Pending = { question: string; label: Promise<string | undefined> }
 /** The prompt that started the running turn, with its label on the way; set at submit, taken at the turn's end. */
 let pending: Pending | undefined
 
+/** The answer of the last completed main turn: what a short or approving prompt replies to. */
+let lastReply = ''
+
+export const noteReply = (answer: string) => {
+  lastReply = answer.trim()
+}
+
 /** Starts the classification of a prompt and keeps it for the end of its turn. Never throws, never waits. */
 export function notePrompt($: EngineInterface, e: PromptSubmitInput) {
   if (!isTrackable(e)) {
@@ -52,7 +70,12 @@ export function notePrompt($: EngineInterface, e: PromptSubmitInput) {
 
     return
   }
-  const label = $.model.classify(classifyText(e.text), [QUESTION, TASK]).catch(() => undefined)
+  if (!isQuestionText(e.text)) {
+    pending = undefined
+
+    return
+  }
+  const label = $.model.classify(classifyText(e.text, lastReply), [QUESTION, TASK]).catch(() => undefined)
   pending = { question: e.text.trim(), label }
 }
 

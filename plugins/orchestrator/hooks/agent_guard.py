@@ -1,24 +1,28 @@
 #!/usr/bin/env python3
 """PreToolUse hook on the Agent tool: deny a start that breaks the orchestrator rules.
 
-Denies when:
+The prompt of a start names its role in a line `Role: <name>` in its first 5 lines, and the
+settings (scripts/settings.py) name the model of each role. Denies when:
   - subagent_type is "fork"
-  - `model` is missing and the agent type is a built-in type (general-purpose, Explore, Plan)
-    or a defined type that pins no model (none, or `model: inherit`). A type whose
-    definition sets a model counts as pinned: this plugin's agents, the project's
-    .claude/agents/*.md (the session cwd), ~/.claude/agents/*.md and the newest installed
-    version of every other plugin. An unknown type is allowed.
-  - the agent type is in `writing_agents` (config) and `isolation` is not "worktree",
-    unless its prompt starts with "Read-only" or "Change nothing"
-A bare agent name resolves like Claude Code does: a project agent wins over a user agent,
-and both win over a plugin agent of the same name (`<plugin>:<name>` names that plugin's).
-An agent file that cannot be read or decoded is skipped; the others still count.
-The deny text for a missing model lists the model of each role from scripts/settings.py. A broken
-settings file denies the start with the file and the problem.
+  - the main session gives no `Role:` line. A start by a subagent (the input has `agent_id`)
+    needs none, because skills such as /code-review start their own agents there
+  - the role is unknown (main session only), or two `Role:` lines differ
+  - `model` is missing, or is not the role's model (the Agent alias of its family: a
+    setting of "claude-opus-5-6" wants "opus")
+  - the role is handed off and the first 5 lines have no `Handoff failed: <reason>` line
+  - `model` is the handoff name
+  - the main session starts an agent type of `writing_agents` (config) and `isolation` is not
+    "worktree", unless its prompt starts with "Read-only" or "Change nothing" (after any
+    `Role:`, `Handoff failed:` and blank lines). A helper of a subagent, such as one that
+    /simplify starts in a worker, must see the tree of its parent, so it needs none
+In a subagent's start, a `Role:` line counts only when its whole value is a known role; any
+other such line is prose and is ignored. The main session is strict. All problems of one start
+are in one deny text, each with its fix. The input is never rewritten, because auto mode can
+refuse a rewritten call. A broken settings file denies a main-session start with the file
+and the problem; a subagent's start is then checked only for fork.
 Config key to switch it off: "agent_guard": false. Never blocks another tool.
 """
 
-import glob
 import os
 import re
 import sys
@@ -27,108 +31,104 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import guard_lib  # noqa: E402  (also puts scripts/ on sys.path)
 import settings  # noqa: E402
 
-PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 READ_ONLY = re.compile(r"\W*(?:read-only|change nothing)\b", re.IGNORECASE)  # at the start only
+ROLE_LINE = re.compile(r"\s*role\s*:\s*(.*?)\s*$", re.IGNORECASE)
+FAILED_LINE = re.compile(r"\s*handoff failed\s*:\s*(.*?)\s*$", re.IGNORECASE)
+HEADER_LINES = 5
 
 
-BUILTIN_TYPES = {"general-purpose", "explore", "plan"}
+def header(prompt):
+    """(role names, has a handoff failure with a reason) from the first lines of a prompt."""
+    lines = prompt.splitlines()[:HEADER_LINES]
+    roles = [m.group(1) for m in map(ROLE_LINE.match, lines) if m]
+    return roles, any(m and m.group(1) for m in map(FAILED_LINE.match, lines))
 
 
-def read_definition(path):
-    """(name, model) from an agent file's frontmatter; model is None when it sets none."""
-    try:
-        with open(path, encoding="utf-8") as f:
-            text = f.read()
-    except (OSError, UnicodeDecodeError):
-        return None
-    m = re.match(r"---\r?\n(.*?)\r?\n---", text, re.DOTALL)
-    if not m:
-        return None
-    model = re.search(r"^model:[ \t]*(\S+)", m.group(1), re.MULTILINE)
-    name = re.search(r"^name:[ \t]*(\S+)", m.group(1), re.MULTILINE)
-    stem = os.path.splitext(os.path.basename(path))[0]
-    return (name.group(1).strip("\"'") if name else stem), (model.group(1).strip("\"'") if model else None)
+def body(prompt):
+    """The prompt without its leading blank, `Role:` and `Handoff failed:` lines."""
+    lines = prompt.splitlines()
+    while lines and (not lines[0].strip() or ROLE_LINE.match(lines[0]) or FAILED_LINE.match(lines[0])):
+        del lines[0]
+    return "\n".join(lines)
 
 
-def version_key(folder):
-    parts = re.split(r"[.\-+]", os.path.basename(folder))
-    return [(0, int(p)) if p.isdigit() else (-1, 0) for p in parts] + [(-2, os.path.basename(folder))]
+def role_name(written, merged):
+    """The configured role that `written` names, without regard to case, else None."""
+    return next((r for r in merged["models"] if r.lower() == written.lower()), None)
 
 
-def agent_dirs(plugin_root, cwd, home):
-    """(folder, plugin name or None) of every place an agent definition can live, in
-    Claude Code's priority order: project, user, then plugins (this one first)."""
-    dirs = []
-    if cwd:
-        dirs.append((os.path.join(cwd, ".claude", "agents"), None))
-    dirs.append((os.path.join(home, ".claude", "agents"), None))
-    dirs.append((os.path.join(plugin_root, "agents"), guard_lib.plugin_name(plugin_root)))
-    cache = os.path.join(home, ".claude", "plugins", "cache")
-    own = os.path.realpath(plugin_root)
-    for plugin_dir in glob.glob(os.path.join(cache, "*", "*")):
-        versions = [v for v in glob.glob(os.path.join(plugin_dir, "*")) if os.path.isdir(v)]
-        if versions:
-            root = max(versions, key=version_key)
-            if os.path.realpath(root) != own:
-                dirs.append((os.path.join(root, "agents"), guard_lib.plugin_name(root)))
-    return dirs
+def role_list(merged):
+    """One line that names every role with the model to start it on."""
+    parts = []
+    for role in merged["models"]:
+        skill, model = settings.resolve(role, merged)
+        parts.append("%s %s%s" % (role, settings.agent_alias(model),
+                                  " (handoff first: %s)" % skill if skill else ""))
+    return ", ".join(parts)
 
 
-def agent_models(plugin_root=None, cwd=None, home=None):
-    """{agent type: model or None} for every definition found. A plugin agent is listed
-    under `<plugin>:<name>`, and under its bare name only when no place earlier in the
-    priority order (project, user, an earlier plugin) defines that name. The prefix is the
-    `name` in .claude-plugin/plugin.json, because the plugin folder in the cache is a
-    version number. `model: inherit` pins nothing (None)."""
-    models = {}
-    for folder, plugin in agent_dirs(plugin_root or PLUGIN_ROOT, cwd, home or os.path.expanduser("~")):
-        for path in sorted(glob.glob(os.path.join(folder, "*.md"))):
-            found = read_definition(path)
-            if not found:
-                continue
-            name, model = found
-            pinned = model if model and model.lower() != "inherit" else None
-            for key in ([name, plugin + ":" + name] if plugin else [name]):
-                models.setdefault(key, pinned)  # the first place in priority order decides
-    return models
+def handoff_name_reason(model, role, merged):
+    """The problem with a `model` that is the handoff name, or [] for any other model. The
+    handoff skill is offered only when `role` is handed off. `role` is None when the start
+    names no known role; the fix is then the `fallback` model."""
+    name = merged["handoff"]["name"][0]
+    if not name or model != name:
+        return []
+    skill, value = settings.resolve(role or "fallback", merged)
+    offer = f'load the skill "{skill}" and follow it, or ' if role and skill else ""
+    return [f'"{name}" is a handoff worker, not an Agent model: {offer}set `model` to "{settings.agent_alias(value)}"']
 
 
-def pinned_agents(plugin_root=None, cwd=None, home=None):
-    """Agent types whose definition sets a model (`model: inherit` pins nothing)."""
-    return {k for k, v in agent_models(plugin_root, cwd, home).items() if v}
+def role_reasons(ti, merged, subagent):
+    """Problems with the role, the model and the handoff of one start."""
+    model = ti.get("model")
+    written, failed = header(str(ti.get("prompt") or ""))
+    if subagent:  # skills write prose such as "Role: You are a reviewer" there
+        written = [w for w in written if role_name(w, merged)]
+    named = {role_name(w, merged) or w for w in written}
+    role = role_name(written[0], merged) if len(named) == 1 else None
+    reasons = handoff_name_reason(model, role, merged)
+    if len(named) > 1:
+        reasons.append(f"the prompt has {len(named)} different `Role:` lines: keep one")
+        return reasons
+    if not written:
+        if not subagent:
+            reasons.append('add a line "Role: <name>" in the first 5 lines of the prompt and set `model` to '
+                           f"that role's model (roles: {role_list(merged)})")
+        return reasons
+    if not role:
+        reasons.append(f'unknown role "{written[0]}": write "Role: <name>" with one of these roles and '
+                       f"its model: {role_list(merged)}")
+        return reasons
+    hskill, value = settings.resolve(role, merged)
+    want = settings.agent_alias(value)
+    if not model:
+        reasons.append(f'role "{role}" uses model "{want}": set `model` to "{want}"')
+    elif model not in (want, value, merged["handoff"]["name"][0]):
+        reasons.append(f'role "{role}" uses model "{want}", not "{model}": set `model` to "{want}"')
+    if hskill and not failed:
+        reasons.append(f'role "{role}" is handed off: load the skill "{hskill}" and follow it; only if the '
+                       f'handoff fails, add a line "Handoff failed: <reason>" in the first 5 lines and use model "{want}"')
+    return reasons
 
 
-def models_hint(merged):
-    """One line that names the model of each role, from the merged settings."""
-    return ", ".join("%s %s" % (role, merged["models"][role][0]) for role in settings.ROLES)
-
-
-def decide(data, cfg, models, hint="", broken=None, handoff=None):
-    """List of reasons to deny; empty means allow. `models` is the agent_models() dict.
-    `hint` is models_hint(): it tells the orchestrator which model each role uses.
-    `handoff` is (name, skill, fallback model) when settings name a handoff worker.
-    `broken` is the SettingsError text when the settings file is broken: only a start that
-    needs the settings (no explicit model) is denied for it.
-
-    An explicit model is required for a built-in type and for a defined type that pins
-    none. A type with no known definition is allowed."""
+def decide(data, cfg, merged=None, broken=None):
+    """List of reasons to deny; empty means allow. `merged` is settings.load(); it is None
+    when the settings file is broken, and `broken` is then the SettingsError text."""
     if data.get("tool_name") != "Agent":
         return []
     ti = data.get("tool_input") or {}
     kind = ti.get("subagent_type") or "general-purpose"
+    subagent = bool(data.get("agent_id"))
     reasons = []
     if kind == "fork":
-        reasons.append('do not use subagent_type "fork"; start a named agent type with an explicit model')
-    if not ti.get("model") and not models.get(kind) and (kind.lower() in BUILTIN_TYPES or kind in models):
-        if broken:
-            reasons.append(f'"{kind}" pins no model, and the model settings are broken ({broken})')
-        else:
-            reasons.append(f'"{kind}" pins no model, so set `model` explicitly' + (f' (settings: {hint})' if hint else ''))
-    if handoff and ti.get("model") == handoff[0]:
-        reasons.append(f'"{handoff[0]}" is a handoff worker, not an Agent model: load the skill "{handoff[1]}" and '
-                       f'follow it, or start the agent on the fallback model "{handoff[2]}"')
-    if kind in guard_lib.writing_agents(cfg) and ti.get("isolation") != "worktree":
-        if not READ_ONLY.match(str(ti.get("prompt") or "")):
+        reasons.append('do not use subagent_type "fork": start a named agent type with an explicit model')
+    if merged:
+        reasons += role_reasons(ti, merged, subagent)
+    elif not subagent:
+        reasons.append(f"the model settings are broken, so no role has a model: fix that file ({broken})")
+    if not subagent and kind in guard_lib.writing_agents(cfg) and ti.get("isolation") != "worktree":
+        if not READ_ONLY.match(body(str(ti.get("prompt") or ""))):
             reasons.append(f'"{kind}" can write code: set isolation "worktree" '
                            '(or give it a "Read-only" brief)')
     return reasons
@@ -136,18 +136,14 @@ def decide(data, cfg, models, hint="", broken=None, handoff=None):
 
 def main():
     data = guard_lib.gate("agent_guard")
-    if not data:
+    if not data or data.get("tool_name") != "Agent":
         return
-    hint, broken, handoff = "", None, None
+    merged, broken = None, None
     try:
         merged = settings.load(data.get("cwd"))
-        hint = models_hint(merged)
-        name = merged["handoff"]["name"][0]
-        if name:
-            handoff = (name, merged["handoff"]["skill"][0], merged["models"]["fallback"][0])
-    except settings.SettingsError as e:  # loud, but only for starts that need the settings
+    except settings.SettingsError as e:
         broken = str(e)
-    reasons = decide(data, guard_lib.load_config(), agent_models(cwd=data.get("cwd")), hint, broken, handoff)
+    reasons = decide(data, guard_lib.load_config(), merged, broken)
     if reasons:
         guard_lib.emit({"hookSpecificOutput": {
             "hookEventName": "PreToolUse",

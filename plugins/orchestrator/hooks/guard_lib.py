@@ -10,10 +10,9 @@ scripts/orch_state.py, the one module that knows the folder):
   sessions/<session_id>   marker written by `scripts/sweep.sh --orchestrator` at launch (removed by --hooks-off); every hook
                           run refreshes its mtime, and a marker untouched for 7 days expires
   config.json             optional settings, see references/hooks.md
-  stop_watch.json         per session: time and hash of the last Stop notice
+  watchdog/               per session: the watchdog's lock and poll state; per repo: a lock and a stamp
 """
 
-import contextlib
 import json
 import os
 import re
@@ -21,7 +20,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts"))
-from orch_state import load_config, state_dir, write_json_atomic  # noqa: E402,F401
+from orch_state import file_lock, load_config, state_dir, write_json_atomic  # noqa: E402,F401
 
 MARKER_MAX_AGE = 7 * 24 * 3600
 DEFAULT_WRITING_AGENTS = ["orchestrator:worker", "general-purpose"]
@@ -46,18 +45,6 @@ def has_marker(session_id):
     except OSError:
         pass
     return True
-
-
-def plugin_name(root):
-    """The plugin name from .claude-plugin/plugin.json. The folder name is a version in the cache."""
-    try:
-        with open(os.path.join(root, ".claude-plugin", "plugin.json"), encoding="utf-8") as f:
-            name = json.load(f).get("name")
-        if isinstance(name, str) and name:
-            return name
-    except (OSError, ValueError, AttributeError):
-        pass
-    return os.path.basename(os.path.normpath(root))
 
 
 def hook_enabled(cfg, name):
@@ -116,34 +103,6 @@ def prune_state(state, now, max_age, key):
     """Keep the dict entries whose timestamp entry[key] is at most max_age seconds old."""
     return {k: v for k, v in state.items()
             if isinstance(v, dict) and is_number(v.get(key)) and now - v[key] <= max_age}
-
-
-@contextlib.contextmanager
-def file_lock(path, timeout):
-    """Hold an exclusive flock on the file at path (created if missing).
-
-    Yields True with the lock held, or False when the lock is not free within timeout seconds."""
-    import fcntl  # POSIX only; imported here so the other helpers still load elsewhere
-
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
-    try:
-        deadline = time.monotonic() + timeout
-        while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    yield False
-                    return
-                time.sleep(0.01)
-        try:
-            yield True
-        finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-    finally:
-        os.close(fd)
 
 
 def run_safely(main):

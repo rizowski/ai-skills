@@ -8,7 +8,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/worker_limits.py\" --pre",
+            "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/worker_limits.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\" --pre",
             "timeout": 5
           }
         ]
@@ -18,18 +18,38 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/agent_guard.py\"",
+            "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/agent_guard.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\"",
             "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "AskUserQuestion",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/question_ledger.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\"",
+            "timeout": 10
           }
         ]
       }
     ],
     "PostToolUse": [
       {
+        "matcher": "AskUserQuestion",
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/worker_limits.py\"",
+            "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/question_ledger.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\"",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/worker_limits.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\"",
             "timeout": 5
           }
         ]
@@ -37,10 +57,20 @@
     ],
     "PostToolUseFailure": [
       {
+        "matcher": "AskUserQuestion",
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/worker_limits.py\"",
+            "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/question_ledger.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\"",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/worker_limits.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\"",
             "timeout": 5
           }
         ]
@@ -51,7 +81,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/report_check.py\"",
+            "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/report_check.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\"",
             "timeout": 5
           }
         ]
@@ -62,7 +92,17 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/stop_watch.py\"",
+            "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/watchdog.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\"",
+            "asyncRewake": true,
+            "timeout": 86400
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/due_gate.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\"",
             "timeout": 20
           }
         ]

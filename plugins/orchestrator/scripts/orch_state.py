@@ -5,10 +5,12 @@ Hooks (hooks/*.py) and scripts (scripts/*.py) import this module. sweep.sh runs 
 default ~/.claude/orchestrator-state.
 """
 
+import contextlib
 import json
 import os
 import subprocess
 import tempfile
+import time
 
 
 def state_dir():
@@ -26,8 +28,11 @@ def load_config():
 
 
 def gh(args, timeout=30):
-    """Run `gh` and return stdout. A failure raises RuntimeError with the first stderr line."""
-    p = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=timeout)
+    """Run `gh` and return stdout. A failure raises RuntimeError with the first stderr line.
+
+    ORCHESTRATOR_GH names another program to run, for tests."""
+    p = subprocess.run([os.environ.get("ORCHESTRATOR_GH") or "gh", *args], capture_output=True, text=True,
+                       timeout=timeout)
     if p.returncode != 0:
         raise RuntimeError(p.stderr.strip().splitlines()[0] if p.stderr.strip() else "gh failed")
     return p.stdout
@@ -55,6 +60,41 @@ def write_json_atomic(path, obj):
         except OSError:
             pass
         raise
+
+
+def project_slug(cwd):
+    """The file name for the repo at cwd: the path of its main checkout with / replaced by -."""
+    import settings  # here, so hooks that only need the state folder do not load it
+
+    return settings.main_checkout(cwd).replace("/", "-")
+
+
+@contextlib.contextmanager
+def file_lock(path, timeout):
+    """Hold an exclusive flock on the file at path (created if missing).
+
+    Yields True with the lock held, or False when the lock is not free within timeout seconds."""
+    import fcntl  # POSIX only; imported here so the other helpers still load elsewhere
+
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    yield False
+                    return
+                time.sleep(0.01)
+        try:
+            yield True
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
 
 
 if __name__ == "__main__":

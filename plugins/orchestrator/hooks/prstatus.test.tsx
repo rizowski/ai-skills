@@ -25,6 +25,8 @@ const start = async ($: Parameters<TestBody>[0], on: Parameters<TestBody>[1], st
     return { value: undefined }
   })
   on('process.run', (_, e) => {
+    // The tasks pane's own script reads are not the status line's.
+    if (/scripts\/(ledger|pr_ready)\.py$/.test(e.argv[2] ?? '')) return ok('[]\n')
     state.calls.push(e.argv.join(' '))
     if (e.argv[0] === 'git') return state.pr === undefined ? ok('\n') : ok('feature\n')
     if (e.argv[0] === 'gh') return state.pr === undefined ? fail() : ok('12\n')

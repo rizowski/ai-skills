@@ -53,10 +53,22 @@ const GH_ITEMS: Record<string, unknown> = {
   '2': { items: [ghItem(5, 'Review'), ghItem(8, null), { status: 'Doing', title: 'A draft', content: { type: 'DraftIssue', title: 'A draft' } }] },
 }
 
+/** The answer to the pane's reads of the PRs and the ledger; state.test.tsx covers them. */
+const NO_STATE = { value: { exitCode: 0, stdout: '[]', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+
+/** The tests whose `gh` or shell stub already answers `process.run`, which takes one hook. */
+const shells = new WeakSet<Parameters<TestBody>[1]>()
+
+const noState = (on: Parameters<TestBody>[1]) => {
+  if (!shells.has(on)) on('process.run', () => NO_STATE)
+}
+
 /** Stands for the `gh` CLI: answers the project list and each project's items, and records each call. */
 const gh = (on: Parameters<TestBody>[1]) => {
   const calls: string[] = []
+  shells.add(on)
   on('process.run', (_, e) => {
+    if (e.argv[0] === 'python3') return NO_STATE
     calls.push(e.argv.join(' '))
     const stdout =
       e.argv[2] === 'list' ? JSON.stringify(GH_PROJECTS) : JSON.stringify(GH_ITEMS[e.argv[3] ?? ''] ?? { items: [] })
@@ -66,6 +78,10 @@ const gh = (on: Parameters<TestBody>[1]) => {
 
   return calls
 }
+
+/** All the text the pane draws. */
+const drawn = async (ui: { find: (q: { type: 'Box' }) => Promise<{ text?: string } | undefined> }) =>
+  (await ui.find({ type: 'Box' }))?.text ?? ''
 
 /**
  * Starts a session with the pane loaded. `config` is the text of the
@@ -96,6 +112,7 @@ const start = async (
     return { value: { command: e.name } }
   })
   on('ui.open', () => ({ value: { isPlaced: true } }))
+  noState(on)
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.repo', () => ({ value: { root: '/repo', remote: 'git@github.com:acme/shop.git', internal: false, name: 'acme/shop' } }))
   const clock = mock.clock(on, { now: Date.UTC(2026, 10, 16, 12, 0) })
@@ -105,10 +122,7 @@ const start = async (
   return clock
 }
 
-/**
- * Lets the clock run, then draws the pane. A tick reads nothing itself (a timer gets no `$`):
- * it marks the view due and redraws, and the draw's own live `$` does the read.
- */
+/** Lets the clock run, so the periodic reads happen, then draws the pane. */
 const advance = async ($: Parameters<TestBody>[0], clock: ReturnType<typeof mock.clock>, ms: number) => {
   await clock.advance(ms)
   // A new width, so the draw is new input and the engine does not reuse an earlier answer.
@@ -133,8 +147,7 @@ test('with no config file and no TASKS.md, the pane reads nothing else and shows
   expect(calls).toEqual([])
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(await ui.find({ type: 'Text', text: /Could not read/ })).toBeUndefined()
-  expect((await ui.find({ type: 'Text', text: /open/ }))?.text).toMatch(/^0 open · TASKS\.md · refreshed \d\d:\d\d$/)
-  expect((await ui.find({ type: 'Text', text: /TASKS\.md yet/ }))?.text).toBe('No TASKS.md yet.')
+  expect(await drawn(ui)).toBe('Nothing in progress.')
   await ui.unmount()
 })
 
@@ -154,20 +167,15 @@ const CHECKLIST = [
   '- [ ] Left open under Done',
 ].join('\n')
 
-test('reads TASKS.md: headings are statuses, tags set priority and blocked, Done and notes are left out', async ($, on) => {
+test('reads TASKS.md: headings are statuses, tags set priority and blocked, only Doing is drawn', async ($, on) => {
   await start($, on, undefined, { '/repo/TASKS.md': CHECKLIST })
 
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface })
-    expect((await ui.find({ type: 'Text', text: /open/ }))?.text).toMatch(/^4 open · TASKS\.md/)
-    expect(await rowTexts(ui, ['No heading yet', 'Fix the probe', 'Wait for the switch', 'Read the PR'])).toEqual([
-      'LOW  No heading yet',
-      'HIGH Fix the probe',
-      'URG  ⊘ Wait for the switch',
-      '--   Read the PR',
-    ])
-    expect((await ui.find({ type: 'Text', text: /^Doing$/ }))?.text).toBe('Doing')
-    expect(await ui.find({ type: 'Text', text: /indented|Checked off|plain item|Left open/ })).toBeUndefined()
+    expect(await rowTexts(ui, ['Wait for the switch', 'Fix the probe'])).toEqual(['URG  ⊘ Wait for the switch', 'HIGH Fix the probe'])
+    const all = await drawn(ui)
+    expect(all.indexOf('Wait for the switch')).toBeLessThan(all.indexOf('Fix the probe'))
+    expect(await ui.find({ type: 'Text', text: /No heading yet|Read the PR|indented|Checked off|plain item|Left open/ })).toBeUndefined()
     await ui.unmount()
   }
 })
@@ -178,31 +186,31 @@ test('a markdown source names its own path and statuses', async ($, on) => {
   })
 
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect((await ui.find({ type: 'Text', text: /docs/ }))?.text).toMatch(/^3 in Review or Doing · docs\/todo\.md/)
-  expect(await ui.find({ type: 'Text', text: /No heading yet/ })).toBeUndefined()
+  expect((await ui.find({ type: 'Text', text: /Fix the probe/ }))?.text).toBe('HIGH Fix the probe')
+  expect(await ui.find({ type: 'Text', text: /No heading yet|Read the PR/ })).toBeUndefined()
   await ui.unmount()
 })
 
 test('an edit of the checklist file refreshes the pane, and an edit of another file does not', async ($, on) => {
-  const files: Record<string, string> = { '/repo/TASKS.md': '- [ ] One' }
+  const files: Record<string, string> = { '/repo/TASKS.md': '## Doing\n- [ ] One' }
   on('tool.call', () => ({ result: { ok: true } }))
   const clock = await start($, on, undefined, files)
-  files['/repo/TASKS.md'] = '- [ ] One\n- [ ] Two'
+  files['/repo/TASKS.md'] = '## Doing\n- [ ] One\n- [ ] Two'
 
   await $.tool.call({ tool: 'Edit', file_path: '/repo/README.md', old_string: 'a', new_string: 'b' })
   await clock.settle()
   let ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect((await ui.find({ type: 'Text', text: /open/ }))?.text).toMatch(/^1 open/)
+  expect(await ui.find({ type: 'Text', text: /Two/ })).toBeUndefined()
   await ui.unmount()
 
   await $.tool.call({ tool: 'Edit', file_path: '/repo/./TASKS.md', old_string: 'a', new_string: 'b' })
   await clock.settle()
   ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect((await ui.find({ type: 'Text', text: /open/ }))?.text).toMatch(/^2 open/)
+  expect((await ui.find({ type: 'Text', text: /Two/ }))?.text).toBe('--   Two')
   await ui.unmount()
 })
 
-test('an mcp source lists open tasks grouped by status, sorted by priority, done ones left out', async ($, on) => {
+test('an mcp source lists the tasks being worked on, sorted by priority, done and waiting ones left out', async ($, on) => {
   const seen: unknown[] = []
   on('mcp.call', (_, e) => {
     seen.push(e)
@@ -214,14 +222,11 @@ test('an mcp source lists open tasks grouped by status, sorted by priority, done
   expect(seen).toEqual([{ server: 'kanzo', tool: 'list_tasks', args: { project: 'shop' } }])
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface })
-    expect((await ui.find({ type: 'Text', text: /open/ }))?.text).toMatch(/^4 open · kanzo · refreshed \d\d:\d\d$/)
-    expect(await rowTexts(ui, ['High first', 'Low one', 'No priority', 'Urgent blocked'])).toEqual([
-      'HIGH High first',
-      'LOW  Low one',
-      '#4 No priority',
-      'URG  ⊘ Urgent blocked',
-    ])
-    expect(await ui.find({ type: 'Text', text: /Done urgent|Finished|long description/ })).toBeUndefined()
+    expect(await rowTexts(ui, ['High first', 'Low one', 'No priority'])).toEqual(['HIGH High first', 'LOW  Low one', '#4 No priority'])
+    const all = await drawn(ui)
+    expect(all.indexOf('High first')).toBeLessThan(all.indexOf('Low one'))
+    expect(all.indexOf('Low one')).toBeLessThan(all.indexOf('No priority'))
+    expect(await ui.find({ type: 'Text', text: /Urgent blocked|Done urgent|Finished|long description/ })).toBeUndefined()
     await ui.unmount()
   }
 })
@@ -232,16 +237,15 @@ test('an mcp tool that answers in text lines is read line by line (the Kanzo for
       content: [
         {
           type: 'text',
-          text: 'shop#103 [todo] Close the gaps {board, follow-up} (3 comments)\nshop#87 [review] Design roles {board} (8 comments)\n(1 human task not shown: for the user, not for agents)',
+          text: 'shop#103 [doing] Close the gaps {board, follow-up} (3 comments)\nshop#87 [in progress] Design roles {board} (8 comments)\n(1 human task not shown: for the user, not for agents)',
         },
       ],
       isError: false,
     },
   }))
-  await start($, on, JSON.stringify({ sources: [{ ...MCP, statuses: ['review', 'todo'] }] }))
+  await start($, on, JSON.stringify({ sources: [{ ...MCP, statuses: ['in progress', 'doing'] }] }))
 
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect((await ui.find({ type: 'Text', text: /kanzo/ }))?.text).toMatch(/^2 in review or todo · kanzo/)
   expect(await rowTexts(ui, ['Design roles', 'Close the gaps'])).toEqual(['#87 Design roles', '#103 Close the gaps'])
   expect(await ui.find({ type: 'Text', text: /human task|comments|follow-up/ })).toBeUndefined()
   await ui.unmount()
@@ -291,7 +295,7 @@ test('a tool error is an error with a shape summary, and the full shape is writt
   expect(writes).toHaveLength(1)
   expect(writes[0]?.path).toBe('/home/someone/.claude/dev-mods/orchestrator-tasks-diagnostics/last-parse-failure.json')
   expect(JSON.parse(writes[0]?.text ?? '{}').failures[0].shape.blocks[0]).toEqual({ type: 'text', length: 15, head: 'unknown project' })
-  expect((await ui.find({ type: 'Text', text: /Loading/ }))?.text).toBe('Loading…')
+  expect(await ui.find({ type: 'Text', text: /Loading|Nothing in progress/ })).toBeUndefined()
   await ui.unmount()
 })
 
@@ -325,8 +329,7 @@ const loadsWith = (name: string, value: () => McpToolResult, files: Record<strin
 
     const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
     expect(await ui.find({ type: 'Text', text: /Could not read/ })).toBeUndefined()
-    expect((await ui.find({ type: 'Text', text: /open/ }))?.text).toMatch(/^4 open/)
-    expect((await ui.find({ type: 'Text', text: /High first/ }))?.text).toBe('HIGH High first')
+    expect(await rowTexts(ui, ['High first', 'Low one', 'No priority'])).toEqual(['HIGH High first', 'LOW  Low one', '#4 No priority'])
     await ui.unmount()
   })
 
@@ -383,13 +386,8 @@ test('falls back to GitHub Projects when the mcp source does not answer', async 
   ])
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface })
-    expect((await ui.find({ type: 'Text', text: /GitHub/ }))?.text).toMatch(
-      /^3 in Doing or Review · GitHub · refreshed \d\d:\d\d$/,
-    )
-    expect(await rowTexts(ui, ['Issue 7', 'Issue 5', 'Issue 12'])).toEqual(['#7 Issue 7', '#5 Issue 5', '#12 Issue 12'])
-    expect((await ui.find({ type: 'Text', text: /^Doing$/ }))?.text).toBe('Doing')
-    expect((await ui.find({ type: 'Text', text: /^Review$/ }))?.text).toBe('Review')
-    expect(await ui.find({ type: 'Text', text: /Issue 9|Issue 30|Issue 8|draft|long body|Could not read/ })).toBeUndefined()
+    expect((await ui.find({ type: 'Text', text: /Issue 7/ }))?.text).toBe('#7 Issue 7')
+    expect(await ui.find({ type: 'Text', text: /Issue (5|12|9|30|8)|draft|long body|Could not read/ })).toBeUndefined()
     await ui.unmount()
   }
 })
@@ -410,8 +408,7 @@ test('the project config file picks the owner, the projects and the statuses', a
     'gh project item-list 2 --owner other-org --format json --limit 500',
   ])
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect((await ui.find({ type: 'Text', text: /GitHub/ }))?.text).toMatch(/^1 in Review · GitHub/)
-  expect(await ui.find({ type: 'Text', text: /Issue 7|Issue 12/ })).toBeUndefined()
+  expect(await drawn(ui)).toBe('Nothing in progress.')
   await ui.unmount()
 })
 
@@ -468,7 +465,7 @@ test('a gh command that moves an issue refreshes the pane, and another command d
 })
 
 const CACHE = '/home/someone/.claude/dev-mods/orchestrator-tasks-cache'
-const CACHE_FILE = `${CACHE}/github-acme__shop_____Doing,Review.json`
+const CACHE_FILE = `${CACHE}/github-v2-acme__shop_____Doing,Review.json`
 const MINUTE = 60 * 1000
 
 /**
@@ -479,8 +476,10 @@ const MINUTE = 60 * 1000
  */
 const sharedGh = (on: Parameters<TestBody>[1], files: Map<string, string>, state: { remaining: number; isFailing: boolean; projects?: typeof GH_PROJECTS; lockMtime?: number }) => {
   const calls: string[] = []
+  shells.add(on)
   on('env.get', () => ({ value: '/home/someone' }))
   on('process.run', (_, e) => {
+    if (e.argv[0] === 'python3') return NO_STATE
     const [cmd, ...rest] = e.argv
     const done = (stdout: string, exitCode = 0, stderr = '') => ({
       value: { exitCode, stdout, stderr, isStdoutTruncated: false, isStderrTruncated: false },
@@ -572,11 +571,7 @@ test('a Project that is new since the last read makes the next read a full scan'
 
 test('a session that finds a fresh shared cache reads nothing from GitHub', async ($, on) => {
   const loaded = {
-    label: 'GitHub',
-    noun: 'in Doing or Review',
-    emptyText: 'none',
-    isAlwaysGrouped: true,
-    groups: [{ id: 'Doing', title: 'Doing', tasks: [1, 2, 3].map(n => ({ id: `acme/shop#${n}`, title: `T${n}`, tag: `#${n}`, tone: 'subtle', isBlocked: false })) }],
+    groups: [{ id: 'Doing', tasks: [1, 2, 3].map(n => ({ id: `acme/shop#${n}`, title: `T${n}`, tag: `#${n}`, tone: 'subtle', isBlocked: false })) }],
   }
   const entry = { fetchedAt: Date.UTC(2026, 10, 16, 12, 0) - MINUTE, loaded, relevant: [1, 2], scannedAt: Date.UTC(2026, 10, 16, 12, 0) - MINUTE }
   const files = new Map<string, string>([[CACHE_FILE, JSON.stringify(entry)]])
@@ -585,7 +580,7 @@ test('a session that finds a fresh shared cache reads nothing from GitHub', asyn
 
   expect(calls).toEqual([])
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect((await ui.find({ type: 'Text', text: /GitHub/ }))?.text).toMatch(/^3 in Doing or Review · GitHub/)
+  expect(await rowTexts(ui, ['T1', 'T2', 'T3'])).toEqual(['#1 T1', '#2 T2', '#3 T3'])
   await ui.unmount()
 })
 
@@ -706,7 +701,7 @@ test('a question and its answer show under the tasks, collapsed, and expand and 
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface })
     expect((await ui.find({ type: 'Text', text: /One task/ }))?.text).toBe('--   One task')
-    expect((await ui.find({ type: 'Text', text: /Questions/ }))?.text).toMatch(/^── Questions \(1\) ─+$/)
+    expect((await ui.find({ type: 'Text', text: /^QUESTIONS$/ }))?.text).toBe('QUESTIONS')
     expect(await ui.find({ type: 'Button', key: 'toggle-t1' })).toEqual(
       expect.objectContaining({ text: '▸ What does ban_time do in pgcat?' }),
     )
@@ -727,7 +722,7 @@ test('a question and its answer show under the tasks, collapsed, and expand and 
 
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   await ui.press({ key: 'dismiss-t1' })
-  expect(await ui.find({ type: 'Text', text: /Questions/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /QUESTIONS/ })).toBeUndefined()
   expect(await ui.find({ type: 'Button', key: 'toggle-t1' })).toBeUndefined()
   await ui.unmount()
 })
@@ -740,7 +735,7 @@ test('a task, a polite request the model labels task, is not tracked', async ($,
   await clock.settle()
 
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect(await ui.find({ type: 'Text', text: /Questions/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /QUESTIONS/ })).toBeUndefined()
   await ui.unmount()
 })
 
@@ -768,7 +763,7 @@ test('slash commands, shell lines, notifications, subagent turns, aborted turns 
 
   expect(asked).toHaveLength(2)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect(await ui.find({ type: 'Text', text: /Questions/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /QUESTIONS/ })).toBeUndefined()
   await ui.unmount()
 })
 
@@ -780,8 +775,11 @@ test('the newest question is drawn first, and at most ten are kept', async ($, o
   await clock.settle()
 
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect((await ui.find({ type: 'Text', text: /Questions/ }))?.text).toMatch(/^── Questions \(10\)/)
   expect(await ui.find({ type: 'Button', key: 'toggle-t1' })).toBeUndefined()
+  expect(await ui.find({ type: 'Button', key: 'toggle-t2' })).toBeUndefined()
+  expect(await ui.find({ type: 'Button', key: 'toggle-t3' })).toBeDefined()
+  const all = await drawn(ui)
+  expect(all.indexOf('Question 12?')).toBeLessThan(all.indexOf('Question 11?'))
   expect(await ui.find({ type: 'Button', key: 'toggle-t12' })).toEqual(expect.objectContaining({ text: '▸ Question 12?' }))
   await ui.unmount()
 })
@@ -795,7 +793,8 @@ test('outside a git repository with no config file, the pane reads TASKS.md in t
   })
   const calls = gh(on)
   on('fs.exists', (_, e) => ({ value: e.path === '/home/someone/notes/TASKS.md' }))
-  on('fs.read', (_, e) => ({ value: e.path === '/home/someone/notes/TASKS.md' ? '- [ ] [High] Call the ISP' : '' }))
+  on('fs.read', (_, e) => ({ value: e.path === '/home/someone/notes/TASKS.md' ? '## Doing\n- [ ] [High] Call the ISP' : '' }))
+  noState(on)
   on('command.register', (_, e) => {
     expect(e.name).toBe('orchestrator-tasks')
 
@@ -813,7 +812,6 @@ test('outside a git repository with no config file, the pane reads TASKS.md in t
   expect(calls).toEqual([])
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(await ui.find({ type: 'Text', text: /Could not read/ })).toBeUndefined()
-  expect((await ui.find({ type: 'Text', text: /open/ }))?.text).toMatch(/^1 open · TASKS\.md/)
   expect((await ui.find({ type: 'Text', text: /Call the ISP/ }))?.text).toBe('HIGH Call the ISP')
   await ui.unmount()
 })
@@ -824,7 +822,7 @@ test('text with no task line is an error, not an empty list', async ($, on) => {
 
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect((await ui.find({ type: 'Text', text: /Could not read/ }))?.text).toMatch(/^Could not read tasks \(kanzo: no task list; /)
-  expect((await ui.find({ type: 'Text', text: /Loading/ }))?.text).toBe('Loading…')
+  expect(await ui.find({ type: 'Text', text: /Loading|Nothing in progress/ })).toBeUndefined()
   await ui.unmount()
 })
 
@@ -835,19 +833,18 @@ test('a "no tasks" answer is an empty list, and statuses that differ only in cas
 
   let ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(await ui.find({ type: 'Text', text: /Could not read/ })).toBeUndefined()
-  expect((await ui.find({ type: 'Text', text: /open/ }))?.text).toMatch(/^0 open · kanzo/)
+  expect(await drawn(ui)).toBe('Nothing in progress.')
   await ui.unmount()
 
   reply = 'shop#1 [Doing] One\nshop#2 [doing] Two\nshop#3 [review] Three'
   await advance($, clock, 2 * 60 * 1000)
   ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect((await ui.find({ type: 'Text', text: /open/ }))?.text).toMatch(/^3 open · kanzo/)
-  expect((await ui.find({ type: 'Text', text: /^Doing$/ }))?.text).toBe('Doing')
-  expect(await ui.find({ type: 'Text', text: /^doing$/ })).toBeUndefined()
+  expect(await rowTexts(ui, ['One', 'Two'])).toEqual(['#1 One', '#2 Two'])
+  expect(await ui.find({ type: 'Text', text: /Three/ })).toBeUndefined()
   await ui.unmount()
 })
 
-test('the timer reads nothing on the session.start $: the next draw reads, on its own $, before it returns', async ($, on) => {
+test('the period timer reads on the session.start $, and a draw reads nothing', async ($, on) => {
   let reply = 'shop#1 [Doing] One'
   let mcpCalls = 0
   on('mcp.call', () => {
@@ -860,15 +857,10 @@ test('the timer reads nothing on the session.start $: the next draw reads, on it
 
   reply = 'shop#1 [Doing] One\nshop#2 [Doing] Two'
   await clock.advance(2 * 60 * 1000)
-  expect(mcpCalls).toBe(1)
-
-  const ui = await $.ui.mount({ ...PANE, props: { ...PANE.props, bodyColumns: 61 }, surface: 'terminal' })
   expect(mcpCalls).toBe(2)
-  expect((await ui.find({ type: 'Text', text: /open/ }))?.text).toMatch(/^2 open · kanzo/)
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(mcpCalls).toBe(2)
+  expect((await ui.find({ type: 'Text', text: /Two/ }))?.text).toBe('#2 Two')
   await ui.unmount()
-
-  // The draw's read is the period's read: another draw soon after reads nothing.
-  const again = await $.ui.mount({ ...PANE, props: { ...PANE.props, bodyColumns: 62 }, surface: 'terminal' })
-  expect(mcpCalls).toBe(2)
-  await again.unmount()
 })

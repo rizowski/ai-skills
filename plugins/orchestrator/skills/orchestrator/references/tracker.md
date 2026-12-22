@@ -18,7 +18,7 @@ the pane and you always use the same tracker.
 ```
 
 - `sources` is an ordered list. You write tasks to the first source. The pane shows the
-  first source that answers.
+  `Doing` and `In progress` tasks of the first source that answers.
 - With no file, the tracker is the checklist file `TASKS.md` at the repository root. But
   first look for a tracker that the project names somewhere else: the `Tracker:` line of
   the priorities file, the repository's `CLAUDE.md`, or a Kanzo project linked to the
@@ -30,6 +30,26 @@ the pane and you always use the same tracker.
   pane never reads a source after it. Put a `markdown` source last.
 - If the repository's `CLAUDE.md` names a different tracker than the file, ask me once
   which one is right, and write the answer into the file.
+
+## Closing a task
+
+A merge closes a task without a question to me. When a PR merges, the watchdog opens a landing
+in the ledger (`L-<n>`). Then:
+
+1. Follow the deploy, if the change has one. Evidence is a fact that you looked at, such as the
+   green deploy run or the new version in the running app. The merge alone is no evidence.
+2. Run `ledger.py resolve L-<n> done --answer "<that evidence>"`, or
+   `--answer "no deploy needed"` for a change that nothing deploys.
+3. If all PRs of the task merged and no step is left, close the task with a comment that names
+   the PRs and the evidence. Remove its entry and its "Waiting on you" lines from the
+   priorities file. A small leftover becomes its own task.
+
+If a step of mine is left, such as a deploy, a migration or a phone check, the landing and the
+task stay open and the step is a "Waiting on you" line. If a PR closed without a merge, find out
+why before you touch the task.
+
+For more work on something that was closed, reopen the same task and add the details: what is
+left, and the PR that did the first part.
 
 ## Source types
 

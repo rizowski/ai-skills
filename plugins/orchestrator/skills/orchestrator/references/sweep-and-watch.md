@@ -1,12 +1,14 @@
 # Worktree sweep and PR watch
 
-Two scripts in the plugin's `scripts/` folder. The skill gives their folder as `<scripts>`.
+Scripts in the plugin's `scripts/` folder. The skill gives their folder as `<scripts>`.
 
 ## Worktree sweep
 
 `python3 -I "<scripts>/worktree_sweep.py" [--apply] [--orphans] [--idle DAYS] [--include-locked] [--no-fetch] [--quiet] [--budget SECONDS]`
 
 `python3 -I "<scripts>/worktree_sweep.py" [--apply] --done PATH_OR_AGENT_ID [...] [--no-fetch] [--quiet]`
+
+`python3 -I "<scripts>/worktree_sweep.py" [--apply] --stale DAYS [--no-fetch] [--quiet] [--budget SECONDS]`
 
 The default is a dry run. It prints one line per worktree: `REMOVE` with the reason, or `KEEP` with the reason, then a summary line. The launch sweep prints only that summary.
 
@@ -23,6 +25,14 @@ A named worktree is removed, and unlocked first if it is locked, only when all o
 - no process has its working directory inside it (when that check cannot run, it stays)
 
 Work that is on no remote-tracking ref and in no PR head is never removed. The local branch is deleted under the branch rule below. `--done` does not go with `--idle`, `--orphans` or `--include-locked`. It exits 6 when it keeps any named worktree, so read the `KEEP` line.
+
+### Agent trees that nobody touched: `--stale`
+
+The watchdog runs `--stale 1 --apply` at most once an hour for each repo, so you do not run it yourself. It looks only at worktrees in a folder named `agent-*` under a `.claude/worktrees` folder. It removes one when nobody worked in it for a day and no process is inside it. A tree that you made yourself is never touched, and no branch is ever deleted.
+
+Unsaved work is kept first. Uncommitted files go into a commit on the local branch `rescue/<folder>`, and when that name is taken, on `rescue/<folder>-2` and so on. When only unpushed commits are left, that branch points at them. Nothing is pushed. A tree stays when its work cannot be kept that way: for example an `.env*` or database file that differs from the copy in the main checkout, an ignored file that is not junk, a nested repo, a submodule with files, or a rebase or merge in progress. Run the command without `--apply` to see the reason for each tree.
+
+To continue rescued work, look at it with `git show --stat rescue/<folder>`, then start a fresh worktree from that branch with `git worktree add -b <new branch> <path> rescue/<folder>`. A rescue commit can hold a secret in a file that nobody ignored. Before you push work from such a branch, look for secrets in the files that `git show --stat` lists. The launch sweep prints how many `rescue/*` branches exist. Delete such a branch only when its work is merged or I say so.
 
 ### General sweep
 
@@ -45,7 +55,7 @@ The local branch is deleted only after a removal for a merged or closed PR or wi
 
 - A locked worktree stays in the general sweep and the `KEEP` line says so. `--include-locked` opts in, and even then a worktree whose lock reason names a live pid stays. When the reason also gives the start time of that pid (`pid N start T`, as a plausible epoch in seconds or milliseconds, ISO 8601, or the ctime form `Mon Dec  8 10:00:00 2026` in UTC, as Claude Code writes it; `ps` is read in UTC too) and it differs by more than 60 seconds from the start time of the live process, the pid was reused and counts as dead. A dead or unnamed lock is unlocked before the removal.
 - The fetch uses `--prune`, so a remote branch that was deleted no longer counts as pushed (unless `--no-fetch`).
-- `--budget SECONDS` stops the whole run after that long with exit 5 (`sweep.sh` and the stop hook use it).
+- `--budget SECONDS` stops the whole run after that long with exit 5 (`sweep.sh` and the watchdog use it).
 - `--idle DAYS` also removes a clean, fully pushed worktree that nobody touched for DAYS days. Its branch stays.
 - A folder under `.claude/worktrees` that git no longer lists is an orphan, reported with its file count and size. A folder that contains or is inside a registered worktree is never an orphan; the scan judges its other children instead. A symlink is never followed, removed or counted as removed; when `.claude` or `.claude/worktrees` is itself a symlink, the scan stops there. An orphan is deleted only with `--apply --orphans`, only when no process is inside it, and only when no file or folder in it (the folder itself too) was modified in the last 24 hours.
 - Exit codes: 0 done (also for a dry run), 1 not inside a git repo, 2 bad usage, 5 the budget ran out, 6 `--done` kept at least one named worktree.
@@ -53,6 +63,10 @@ The local branch is deleted only after a removal for a merged or closed PR or wi
 A `KEEP` line names what to look at: a dirty tree or unpushed commits go to a worker or scout to list, never to a delete.
 
 ## PR watch
+
+You do not start a watch for your own PRs. While the session is idle, the watchdog hook polls the open PRs of the current user in this repo (at most 50) and wakes the session with news. `references/hooks.md` lists what counts as news.
+
+`pr_watch.py` is for a PR that the watchdog does not cover: one of another author, or one in another repo.
 
 `python3 -I "<scripts>/pr_watch.py" [--snapshot] [--interval SECONDS] [--timeout SECONDS] [--repo OWNER/NAME] [NUMBER ...]`
 
@@ -81,7 +95,7 @@ When several things change at once, every change gets its own line in this order
 
 Every failure goes to stderr. When the search of open PRs hits its cap of 50, it warns on stderr; pass numbers to watch more.
 
-Start it with `run_in_background` for the `ready for review` PRs, so the session wakes only on a change. When it exits, read every line it printed, not only the first: a green-checks line (18) can stand under a higher code. Act on each line (fix worker for 10, 11 and 12; record the merge for 13; 18 means the PR can go to review or to the user for a merge; 15 to 17 need a look, not a fix) and start it again. Use `--snapshot` for a status report instead of repeated `gh pr view` calls.
+Start it with `run_in_background`, so the session wakes only on a change. When it exits, read every line it printed, not only the first, because a green-checks line (18) can stand under a higher code. Act on each line and start it again.
 
 ## Follow-ups
 
@@ -94,4 +108,4 @@ Lists the user's open items that wait with no activity, one line each with the i
 
 An item is listed when it had no update for `--days` days (default 3). `--count` prints only the number. `--snooze NUMBER DAYS` hides that number for DAYS days; the snooze is kept in `followups.json` in the state folder (`ORCHESTRATOR_STATE_DIR`, default `~/.claude/orchestrator-state`, read through `scripts/orch_state.py`). Exit codes: 0 done, 2 bad usage, 4 `gh` failed.
 
-`sweep.sh` prints the count as one `follow-ups:` line at launch. It stops the worktree dry run and this count after 25 seconds each (`SWEEP_TIME_LIMIT` overrides the limit) and prints `sweep: skipped (timeout)` (or `follow-ups: skipped (timeout)`). When it is not zero, run the script and handle the oldest item first: nudge a reviewer, hand a fix worker the failing check, or ask the user to merge. Snooze an item only when the user says to wait.
+`sweep.sh` prints the count as one `follow-ups:` line at launch. It stops the worktree dry run and this count after 25 seconds each (`SWEEP_TIME_LIMIT` overrides the limit) and prints `sweep: skipped (timeout)` (or `follow-ups: skipped (timeout)`). When it is not zero, run the script and handle the oldest item first: nudge a reviewer, hand a fix agent the failing check, or ask the user to merge a PR that is ready. Snooze an item only when the user says to wait.

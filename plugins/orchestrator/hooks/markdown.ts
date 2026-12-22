@@ -68,13 +68,6 @@ export type ReadIfExists = (path: string) => Promise<string | undefined>
  */
 export const loadMarkdown = async (source: MarkdownSource, root: string, read: ReadIfExists): Promise<Loaded> => {
   const text = await read(`${root.replace(/\/+$/, '')}/${source.path.replace(/^\.\//, '')}`)
-  const shown = source.statuses?.join(' or ')
 
-  return {
-    label: source.path,
-    groups: groupByStatus(parseChecklist(text ?? ''), source.statuses),
-    noun: shown === undefined ? 'open' : `in ${shown}`,
-    emptyText: text === undefined ? `No ${source.path} yet.` : `No open task in ${source.path}.`,
-    isAlwaysGrouped: false,
-  }
+  return { groups: groupByStatus(parseChecklist(text ?? ''), source.statuses) }
 }

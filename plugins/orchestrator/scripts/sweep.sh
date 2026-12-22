@@ -7,6 +7,7 @@
 # parts. It writes only the remote-tracking refs that `git fetch` updates (skip that with
 # --no-fetch) and, with --orchestrator, the session marker that turns the orchestrator hooks
 # on (the orchestrator launch command passes it; a plain run never marks a session).
+# --orchestrator also lists the open items of the repo's ledger (ledger.py).
 # --hooks-off removes the marker of the current session (CLAUDE_CODE_SESSION_ID).
 # It spends two GitHub API calls: one for
 # pull requests, one for issues and their Project Status, plus one `gh pr list` (and one
@@ -215,6 +216,14 @@ if [ "$HAVE_GH" = 1 ] && command -v python3 >/dev/null 2>&1; then
 fi
 echo "  ${WT_SWEEP:-worktree sweep: not run (needs gh and python3)}"
 
+# Work that worktree_sweep.py --stale saved before it removed a tree, so that it is not forgotten.
+RESCUES=$(git -C "$MAIN" for-each-ref --sort=-refname --sort=-committerdate --format='%(refname:short)' refs/heads/rescue/ 2>/dev/null)
+if [ -n "$RESCUES" ]; then
+  total=$(printf '%s\n' "$RESCUES" | wc -l | tr -d ' ')
+  newest=$(printf '%s\n' "$RESCUES" | head -n 3 | paste -sd, - | sed 's/,/, /g')
+  echo "  rescued work: $total rescue/* branches (newest: $newest); look with: git show --stat $(printf '%s\n' "$RESCUES" | head -n 1), and look for secrets before you push one"
+fi
+
 # One-line count of waiting items with no activity (followups.py). Fail soft; 25 s limit.
 FU_TIMEOUT=0
 if [ "$HAVE_GH" = 1 ] && command -v python3 >/dev/null 2>&1 && [ "$PROJECTS" = 1 ]; then
@@ -235,6 +244,7 @@ echo "UNPUSHED BRANCHES (no origin branch, or commits that origin does not have)
 n=0
 while IFS="$TAB" read -r br age; do
   if [ -z "$br" ] || [ "$br" = "$DEF" ]; then continue; fi
+  case "$br" in rescue/*) continue ;; esac # counted under WORKTREES
   if git -C "$MAIN" rev-parse --verify --quiet "refs/remotes/origin/$br" >/dev/null; then
     ahead=$(git -C "$MAIN" rev-list --count "origin/$br..$br" 2>/dev/null || echo 0)
     what="$ahead commits not on origin/$br"
@@ -352,6 +362,20 @@ if [ -f "$PRIORITIES" ]; then
   fi
 else
   echo "PRIORITIES FILE: none yet"
+fi
+
+# Questions, requests and landings that still wait, from ledger.py. Fail soft.
+if [ "$MARK" = on ]; then
+  echo
+  echo "OPEN ITEMS"
+  (cd "$MAIN" && python3 -I "$SCRIPT_DIR/ledger.py" list --open --json 2>/dev/null) | python3 -I -c 'import json, sys, time
+items = json.load(sys.stdin)
+for i in items:
+    mins = int(max(0, time.time() - i["created"]) // 60)
+    age = "%dd" % (mins // 1440) if mins >= 1440 else "%dh" % (mins // 60) if mins >= 60 else "%dm" % mins
+    print("  %s %s %s" % (i["id"], age, " ".join(i["text"].split())[:100]))
+if not items:
+    print("  none")' 2>/dev/null || echo "  not read"
 fi
 
 echo

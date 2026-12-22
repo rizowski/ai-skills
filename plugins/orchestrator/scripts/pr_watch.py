@@ -54,10 +54,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import orch_state  # noqa: E402
 
 FIELDS = """
-number state isDraft mergeable reviewDecision headRefOid
+number title url state isDraft mergeable reviewDecision headRefOid baseRefName baseRefOid
 labels(first: 20) { nodes { name } }
-comments { totalCount }
-reviews { totalCount }
+comments(last: 1) { totalCount nodes { viewerDidAuthor } }
+reviews(last: 1) { totalCount nodes { viewerDidAuthor } }
 reviewThreads(first: 100) { nodes { isResolved } }
 commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
 """
@@ -97,6 +97,34 @@ def fetch(slug, numbers, timeout=None):
     return parse(json.loads(out))
 
 
+QUERY_THREADS = """
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+    reviewThreads(last: 100) { nodes { id isResolved comments(last: 1) { nodes { id viewerDidAuthor } } } } } }
+}
+"""
+
+
+def thread_heads(slug, number, timeout=None):
+    """{thread id: (id of its latest comment, that comment is by the viewer, resolved)}. Asked only when
+    a count moved: the threads of every PR in every poll would cost far more of the rate limit."""
+    owner, name = slug.split("/", 1)
+    out = gh(["api", "graphql", "-f", f"owner={owner}", "-f", f"name={name}", "-F", f"number={int(number)}",
+              "-f", f"query={QUERY_THREADS}"], timeout)
+    nodes = json.loads(out)["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"]
+    heads = {}
+    for t in nodes:
+        for c in t["comments"]["nodes"][-1:]:
+            heads[t["id"]] = (c["id"], bool(c["viewerDidAuthor"]), bool(t["isResolved"]))
+    return heads
+
+
+def _mine(connection):
+    """True when the latest entry of a `last: 1` connection is by the viewer."""
+    nodes = connection.get("nodes") or []
+    return bool(nodes) and bool(nodes[-1].get("viewerDidAuthor"))
+
+
 def parse(doc):
     """Normalize a GraphQL answer (either query shape) into {number: dict}."""
     if "errors" in doc and not doc.get("data"):
@@ -117,6 +145,10 @@ def parse(doc):
         rollup = ((commit[0].get("commit") or {}).get("statusCheckRollup") or {}).get("state") or "NONE"
         prs[n["number"]] = {
             "number": n["number"],
+            "title": n.get("title") or "",
+            "url": n.get("url") or "",
+            "base": n.get("baseRefName") or "",
+            "base_sha": n.get("baseRefOid") or "",
             "state": n["state"],
             "draft": bool(n.get("isDraft")),
             "mergeable": n.get("mergeable") or "UNKNOWN",
@@ -125,6 +157,8 @@ def parse(doc):
             "threads": sum(1 for t in n["reviewThreads"]["nodes"] if not t["isResolved"]),
             "comments": n["comments"]["totalCount"],
             "reviews": n["reviews"]["totalCount"],
+            "comments_mine": _mine(n["comments"]),
+            "reviews_mine": _mine(n["reviews"]),
             "labels": sorted(l["name"] for l in n["labels"]["nodes"]),
             "sha": n["headRefOid"],
         }
