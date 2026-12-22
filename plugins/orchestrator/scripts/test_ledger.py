@@ -8,6 +8,8 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -170,10 +172,24 @@ class Storage(Base):
         self.assertEqual(Ledger(tree).path, self.path)
 
     def test_parallel_writers_lose_nothing(self):
-        procs = [subprocess.Popen([sys.executable, "-I", SCRIPT, "add", "question", "q%d" % n],
-                                  cwd=self.repo, stdout=subprocess.DEVNULL) for n in range(8)]
-        self.assertEqual([p.wait(30) for p in procs], [0] * 8)
-        self.assertEqual(len(Ledger(self.repo).open_items()), 8)
+        read, start = Ledger._read, threading.Barrier(4)
+
+        def slow_read(led, **kw):
+            data = read(led, **kw)
+            time.sleep(0.05)  # without the lock, every writer now holds the same old data
+            return data
+
+        def write(n):
+            start.wait()
+            Ledger(self.repo).add("question", "q%d" % n)
+
+        with mock.patch.object(Ledger, "_read", slow_read):
+            writers = [threading.Thread(target=write, args=(n,)) for n in range(4)]
+            for t in writers:
+                t.start()
+            for t in writers:
+                t.join(30)
+        self.assertEqual(len(self.led.open_items()), 4)
 
     def test_broken_file_is_kept_aside(self):
         for text in ("{", "[]", '{"next": 1}'):
@@ -234,6 +250,14 @@ class Cli(Base):
             code, _, err = self.run_cli(*argv)
             self.assertEqual((code, len(err.splitlines())), (2, 1))
         self.assertEqual(self.run_cli("list")[1], "Q-1 open: x\n")
+
+    def test_a_malformed_item_is_not_an_unknown_id(self):
+        self.write_file('{"next": 3, "items": {"Q-1": {"id": "Q-1", "status": "open"}}, "prs": {}}')
+        for argv in (("resolve", "Q-1", "done"), ("find", "x")):
+            code, _, err = self.run_cli(*argv)
+            self.assertEqual((code, len(err.splitlines())), (1, 1), err)
+            self.assertNotIn("unknown id", err)
+        self.assertIn("unknown id Q-9", self.run_cli("resolve", "Q-9", "done")[2])
 
 
 if __name__ == "__main__":
