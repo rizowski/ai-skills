@@ -412,6 +412,27 @@ test('the project config file picks the owner, the projects and the statuses', a
   await ui.unmount()
 })
 
+test('a GitHub board with the column In Progress shows its tasks with no `statuses`, and an issue of two boards once', async ($, on) => {
+  shells.add(on)
+  on('process.run', (_, e) => {
+    if (e.argv[0] === 'python3') return NO_STATE
+    const items: Record<string, unknown> = {
+      '1': { items: [ghItem(7, 'In Progress'), ghItem(8, 'Todo'), ghItem(9, 'doing')] },
+      '2': { items: [ghItem(7, 'Doing')] },
+    }
+
+    return { value: { exitCode: 0, stdout: JSON.stringify(e.argv[2] === 'list' ? GH_PROJECTS : items[e.argv[3] ?? '']), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  await start($, on, GITHUB_CONFIG)
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const all = await drawn(ui)
+  expect(all.split('Issue 7')).toHaveLength(2)
+  expect(all).toContain('Issue 9')
+  expect(all).not.toContain('Issue 8')
+  await ui.unmount()
+})
+
 const configError = (name: string, sources: unknown[], reason: string) =>
   test(`a config file with a mistake is an error line, and no source is read: ${name}`, async ($, on) => {
     let mcpCalls = 0
@@ -465,7 +486,7 @@ test('a gh command that moves an issue refreshes the pane, and another command d
 })
 
 const CACHE = '/home/someone/.claude/dev-mods/orchestrator-tasks-cache'
-const CACHE_FILE = `${CACHE}/github-v2-acme__shop_____Doing,Review.json`
+const CACHE_FILE = `${CACHE}/github-v2-acme__shop_____Doing,In_progress,Review.json`
 const MINUTE = 60 * 1000
 
 /**

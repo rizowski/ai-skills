@@ -483,7 +483,11 @@ export const register: Register = (on, options) => {
     const asked = [...(await read($, questions))].reverse()
     const width = Math.max(12, e.props.bodyColumns ?? 40)
     const now = await $.clock.now()
-    const working = (loaded?.groups ?? []).filter(g => WORKING.test(g.id)).flatMap(g => g.tasks)
+    // An issue can be `Doing` on one GitHub Project and `In progress` on another: it is drawn once.
+    const working = (loaded?.groups ?? [])
+      .filter(g => WORKING.test(g.id))
+      .flatMap(g => g.tasks)
+      .filter((task, i, all) => all.findIndex(other => other.id === task.id) === i)
     const agents = (await $.agent.list().catch(() => [])).filter(a => BUSY.has(a.status))
     const agentsOn = (task: TaskRow) => agents.filter(a => namesTask(a.description, task, working))
     // An agent on no task is work too; one that another agent started is part of that one's.

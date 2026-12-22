@@ -3,7 +3,7 @@ import { isRecord, tryJson } from './json'
 /** The project file that picks the pane's task sources, relative to the repository root. */
 export const CONFIG_FILE = '.claude/orchestrator-tasks.json'
 
-const DEFAULT_STATUSES = ['Doing', 'Review']
+const DEFAULT_STATUSES = ['Doing', 'In progress', 'Review']
 
 /** The checklist file a project with no config file gets, relative to the repository root. */
 export const DEFAULT_MARKDOWN_PATH = 'TASKS.md'
