@@ -1,6 +1,5 @@
 """Tests for the orchestrator command hooks. Run: cd plugins/orchestrator/hooks && python3 -m unittest"""
 
-import io
 import json
 import os
 import shutil
@@ -16,7 +15,6 @@ sys.path.insert(0, HERE)
 import agent_guard  # noqa: E402
 import guard_lib  # noqa: E402
 import report_check  # noqa: E402
-import stop_watch  # noqa: E402
 import worker_limits  # noqa: E402
 
 SWEEP_SH = os.path.join(os.path.dirname(HERE), "scripts", "sweep.sh")
@@ -309,127 +307,6 @@ class AgentGuard(Base):
     def test_other_tools_never_blocked(self):
         self.mark()
         rc, out = self.run_hook("agent_guard.py", {"session_id": "s1", "tool_name": "Bash", "tool_input": {"command": "ls"}})
-        self.assertEqual((rc, out), (0, ""))
-
-
-class StopWatch(Base):
-    def test_problems_parse(self):
-        pr = ("#1 OPEN merge=MERGEABLE checks=SUCCESS review=NONE\n"
-              "#2 OPEN draft merge=CONFLICTING checks=FAILURE review=NONE\n"
-              "#3 MERGED merge=UNKNOWN checks=FAILURE review=NONE\n")
-        lines = stop_watch.problems(pr, "worktree sweep (dry run): 2 removable, 1 kept")
-        script = os.path.join(stop_watch.SCRIPTS, "worktree_sweep.py")
-        self.assertEqual(lines, ["PR #2: failed check, conflict",
-                                 f"2 removable worktree(s): run python3 -I {script} --apply"])
-        self.assertEqual(stop_watch.problems("#1 OPEN merge=MERGEABLE checks=PENDING\n", "0 removable"), [])
-
-    def run_main(self, payload, lines):
-        old_gate_in, old_problems, old_run = sys.stdin, stop_watch.problems, stop_watch.run_script
-        stop_watch.problems = lambda a, b: lines
-        stop_watch.run_script = lambda n, a: ""
-        sys.stdin = io.StringIO(json.dumps(payload))
-        buf, old_out = io.StringIO(), sys.stdout
-        sys.stdout = buf
-        try:
-            stop_watch.main()
-        finally:
-            sys.stdout, sys.stdin = old_out, old_gate_in
-            stop_watch.problems, stop_watch.run_script = old_problems, old_run
-        return buf.getvalue()
-
-    def test_blocks_once_then_rate_limited_and_deduped(self):
-        self.mark()
-        p = {"session_id": "s1"}
-        first = json.loads(self.run_main(p, ["PR #2: conflict"]))
-        self.assertEqual(first["decision"], "block")
-        self.assertIn("PR #2", first["reason"])
-        self.assertEqual(self.run_main(p, ["PR #2: conflict"]), "")  # within 10 minutes
-        path = os.path.join(self.state, "stop_watch.json")
-        st = json.load(open(path))
-        st["s1"]["ts"] -= 700
-        json.dump(st, open(path, "w"))
-        self.assertEqual(self.run_main(p, ["PR #2: conflict"]), "")  # same content
-        st = json.load(open(path))
-        st["s1"]["ts"] -= 700
-        json.dump(st, open(path, "w"))
-        self.assertIn("PR #5", self.run_main(p, ["PR #5: failed check"]))  # new content
-
-    def run_with_scripts(self, pr_text, wt_text):
-        old = stop_watch.run_script
-        stop_watch.run_script = lambda name, args: pr_text if name == "pr_watch.py" else wt_text
-        old_in, buf, old_out = sys.stdin, io.StringIO(), sys.stdout
-        sys.stdin, sys.stdout = io.StringIO(json.dumps({"session_id": "s1"})), buf
-        try:
-            stop_watch.main()
-        finally:
-            stop_watch.run_script, sys.stdin, sys.stdout = old, old_in, old_out
-        return buf.getvalue()
-
-    def age_state(self):
-        path = os.path.join(self.state, "stop_watch.json")
-        st = json.load(open(path))
-        st["s1"]["ts"] -= 700
-        json.dump(st, open(path, "w"))
-
-    def test_partial_alert_never_repeats_and_a_fuller_list_alerts(self):
-        self.mark()
-        pr = "#2 OPEN merge=CONFLICTING checks=SUCCESS review=NONE\n"
-        self.assertIn("PR #2", self.run_with_scripts(pr, None))  # the sweep timed out
-        self.age_state()
-        self.assertEqual(self.run_with_scripts(pr, None), "")  # same partial content
-        self.age_state()
-        self.assertIn("removable", self.run_with_scripts(pr, "worktree sweep (dry run): 1 removable, 0 kept"))
-
-    def test_failed_scripts_never_change_the_stored_hash(self):
-        self.mark()
-        pr = "#2 OPEN merge=CONFLICTING checks=SUCCESS review=NONE\n"
-        self.assertIn("PR #2", self.run_with_scripts(pr, ""))
-        path = os.path.join(self.state, "stop_watch.json")
-        stored = json.load(open(path))["s1"]["hash"]
-        self.age_state()
-        self.assertEqual(self.run_with_scripts(None, None), "")  # both scripts failed: no lines
-        self.assertEqual(json.load(open(path))["s1"]["hash"], stored)
-        self.age_state()
-        self.assertEqual(self.run_with_scripts(pr, ""), "")  # the same full alert does not repeat
-
-    def test_problem_that_returns_alerts_again(self):
-        self.mark()
-        pr = "#2 OPEN merge=CONFLICTING checks=SUCCESS review=NONE\n"
-        self.assertIn("PR #2", self.run_with_scripts(pr, ""))
-        self.age_state()
-        self.assertEqual(self.run_with_scripts("", ""), "")  # quiet: the hash is cleared
-        self.assertEqual(json.load(open(os.path.join(self.state, "stop_watch.json")))["s1"]["hash"], "")
-        self.age_state()
-        self.assertIn("PR #2", self.run_with_scripts(pr, ""))
-
-    def test_state_written_atomically_and_old_sessions_pruned(self):
-        self.mark()
-        path = os.path.join(self.state, "stop_watch.json")
-        with open(path, "w") as f:
-            json.dump({"old": {"ts": time.time() - 8 * 86400, "hash": "x"}}, f)
-        self.run_with_scripts("", "")
-        self.assertEqual(sorted(json.load(open(path))), ["s1"])
-        self.assertEqual([n for n in os.listdir(self.state) if n.startswith(".tmp-")], [])
-
-    def test_quiet_stop_hook_active_no_marker_and_switch(self):
-        self.assertEqual(self.run_main({"session_id": "s1"}, ["x"]), "")  # no marker
-        self.mark()
-        self.assertEqual(self.run_main({"session_id": "s1", "stop_hook_active": True}, ["x"]), "")
-        self.assertEqual(self.run_main({"session_id": "s1"}, []), "")
-        self.config(stop_watch=False)
-        self.assertEqual(self.run_main({"session_id": "s1"}, ["x"]), "")
-
-    def test_script_exit_zero_on_real_run(self):
-        # gh and lsof are fakes on PATH: no network, no real process table
-        bindir = os.path.join(self.state, "fakebin")
-        os.makedirs(bindir)
-        for name in ("gh", "lsof"):
-            with open(os.path.join(bindir, name), "w") as f:
-                f.write("#!/bin/sh\nexit 1\n")
-            os.chmod(os.path.join(bindir, name), 0o755)
-        self.env["PATH"] = bindir + os.pathsep + self.env["PATH"]
-        self.mark()
-        rc, out = self.run_hook("stop_watch.py", {"session_id": "s1"})
         self.assertEqual((rc, out), (0, ""))
 
 

@@ -156,6 +156,10 @@ class Ledger:
     def pr(self, number):
         return self._read()["prs"].get(str(number), {})
 
+    def prs(self):
+        """What is known about every PR, keyed by number."""
+        return {int(n): rec for n, rec in self._read()["prs"].items()}
+
     def set_pr(self, number, **fields):
         """Merge fields into what is known about a PR. A field set to None is removed."""
         with self._change() as data:

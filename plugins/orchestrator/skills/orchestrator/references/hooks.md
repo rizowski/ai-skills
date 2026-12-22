@@ -15,7 +15,7 @@ Set `ORCHESTRATOR_STATE_DIR` to use another state folder. One module, `scripts/o
 ```json
 {
   "agent_guard": true,
-  "stop_watch": true,
+  "watchdog": true,
   "report_check": true,
   "worker_limits": true,
   "worker_max_calls": 60,
@@ -39,15 +39,9 @@ It denies an agent start, with a short reason, when the model settings file is b
 
 It never blocks another tool.
 
-## 2. Stop watch (Stop), key `stop_watch`
+## 2. Watchdog (Stop, `asyncRewake`), key `watchdog`
 
-When the orchestrator is about to stop, it runs `pr_watch.py --snapshot` and `worktree_sweep.py --quiet --no-fetch`. If an open PR of the user has a failed check or a merge conflict, or a worktree is removable, it blocks once with a compact list. It never runs:
-
-- when `stop_hook_active` is true
-- more than once per 10 minutes per session
-- twice with the same content (a hash is kept in `stop_watch.json` in the state folder). An empty list clears the hash, so a problem that goes away and comes back alerts again
-
-Its runtime is capped at about 12 seconds. The state file is written atomically (temp file, then rename) and sessions older than 7 days are dropped. A script that fails or times out adds nothing; the hash of the partial content is stored, so the same partial alert never repeats, and a fuller list later alerts again. The reason names the full path of the script to run, for example `python3 -I <plugin root>/scripts/worktree_sweep.py --apply`.
+`hooks/watchdog.py` runs in the background after each stop, one per session. It polls the user's open PRs, marks reviewed PRs ready, and wakes the idle session only for news: a PR that became ready, merged or closed, a failed check, a conflict, review activity by someone else, a PR stalled on one blocker, or a `gh` outage. It exits when the session ends or the marker is removed. The old key `stop_watch` set to `false` also turns it off.
 
 ## 3. Report check (SubagentStop), key `report_check`
 

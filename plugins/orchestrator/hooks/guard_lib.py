@@ -10,7 +10,7 @@ scripts/orch_state.py, the one module that knows the folder):
   sessions/<session_id>   marker written by `scripts/sweep.sh --orchestrator` at launch (removed by --hooks-off); every hook
                           run refreshes its mtime, and a marker untouched for 7 days expires
   config.json             optional settings, see references/hooks.md
-  stop_watch.json         per session: time and hash of the last Stop notice
+  watchdog/               per session: the watchdog's lock and poll state; per repo: a lock and a stamp
 """
 
 import json

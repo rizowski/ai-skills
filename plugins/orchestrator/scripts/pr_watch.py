@@ -56,8 +56,8 @@ import orch_state  # noqa: E402
 FIELDS = """
 number title url state isDraft mergeable reviewDecision headRefOid baseRefName baseRefOid
 labels(first: 20) { nodes { name } }
-comments { totalCount }
-reviews { totalCount }
+comments(last: 1) { totalCount nodes { viewerDidAuthor } }
+reviews(last: 1) { totalCount nodes { viewerDidAuthor } }
 reviewThreads(first: 100) { nodes { isResolved } }
 commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
 """
@@ -97,6 +97,31 @@ def fetch(slug, numbers, timeout=None):
     return parse(json.loads(out))
 
 
+QUERY_THREADS = """
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+    reviewThreads(last: 100) { nodes { isResolved comments(last: 1) { nodes { viewerDidAuthor createdAt } } } } } }
+}
+"""
+
+
+def newest_thread_is_mine(slug, number, timeout=None):
+    """True when the last entry of the unresolved threads is by the viewer. Asked only when the count
+    grew: the authors of every thread of every PR would make each poll cost far more of the rate limit."""
+    owner, name = slug.split("/", 1)
+    out = gh(["api", "graphql", "-f", f"owner={owner}", "-f", f"name={name}", "-F", f"number={int(number)}",
+              "-f", f"query={QUERY_THREADS}"], timeout)
+    nodes = json.loads(out)["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"]
+    last = [c for t in nodes if not t["isResolved"] for c in t["comments"]["nodes"]]
+    return bool(last) and bool(max(last, key=lambda c: c["createdAt"])["viewerDidAuthor"])
+
+
+def _mine(connection):
+    """True when the latest entry of a `last: 1` connection is by the viewer."""
+    nodes = connection.get("nodes") or []
+    return bool(nodes) and bool(nodes[-1].get("viewerDidAuthor"))
+
+
 def parse(doc):
     """Normalize a GraphQL answer (either query shape) into {number: dict}."""
     if "errors" in doc and not doc.get("data"):
@@ -129,6 +154,8 @@ def parse(doc):
             "threads": sum(1 for t in n["reviewThreads"]["nodes"] if not t["isResolved"]),
             "comments": n["comments"]["totalCount"],
             "reviews": n["reviews"]["totalCount"],
+            "comments_mine": _mine(n["comments"]),
+            "reviews_mine": _mine(n["reviews"]),
             "labels": sorted(l["name"] for l in n["labels"]["nodes"]),
             "sha": n["headRefOid"],
         }

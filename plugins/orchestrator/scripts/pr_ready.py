@@ -205,12 +205,14 @@ def _current_hold(slug, led, number, prs):
             return rec, pr_numbers, question_ids
 
 
-def refresh(cwd, slug, now):
+def refresh(cwd, slug, now, prs=None):
     """One row per open PR of the user, from live data. A failed `gh` search raises.
 
-    A row is {number, title, url, blocker, since, risk, draft}, plus what promote() checks."""
+    `prs` is the answer of pr_watch.fetch(slug, []) when the caller already has it.
+    A row is {number, title, url, blocker, since, risk, draft}, plus what promote() checks.
+    `undone` is true for a draft at a head that was already marked ready: promote() leaves it."""
     cwd = os.path.abspath(cwd)
-    prs = pr_watch.fetch(slug, [])
+    prs = pr_watch.fetch(slug, []) if prs is None else prs
     led = Ledger(cwd)
     rows = []
     for number in sorted(prs):
@@ -240,7 +242,8 @@ def refresh(cwd, slug, now):
         led.set_pr(number, blocker=word, since=since, head=head, head_since=head_since, mergeable=known)
         rows.append({"number": number, "title": pr["title"], "url": pr["url"], "blocker": word, "since": since,
                      "risk": rec.get("risk"), "draft": pr["draft"], "head": head, "slug": slug, "cwd": cwd,
-                     "reviewed": reviewed, "held_by": rec.get("held_by")})
+                     "reviewed": reviewed, "held_by": rec.get("held_by"),
+                     "undone": pr["draft"] and rec.get("promoted") == head})
     return rows
 
 

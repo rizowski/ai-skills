@@ -28,8 +28,11 @@ def load_config():
 
 
 def gh(args, timeout=30):
-    """Run `gh` and return stdout. A failure raises RuntimeError with the first stderr line."""
-    p = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=timeout)
+    """Run `gh` and return stdout. A failure raises RuntimeError with the first stderr line.
+
+    ORCHESTRATOR_GH names another program to run, for tests."""
+    p = subprocess.run([os.environ.get("ORCHESTRATOR_GH") or "gh", *args], capture_output=True, text=True,
+                       timeout=timeout)
     if p.returncode != 0:
         raise RuntimeError(p.stderr.strip().splitlines()[0] if p.stderr.strip() else "gh failed")
     return p.stdout
