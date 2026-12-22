@@ -122,10 +122,7 @@ const start = async (
   return clock
 }
 
-/**
- * Lets the clock run, then draws the pane. A tick reads nothing itself (a timer gets no `$`):
- * it marks the view due and redraws, and the draw's own live `$` does the read.
- */
+/** Lets the clock run, so the periodic reads happen, then draws the pane. */
 const advance = async ($: Parameters<TestBody>[0], clock: ReturnType<typeof mock.clock>, ms: number) => {
   await clock.advance(ms)
   // A new width, so the draw is new input and the engine does not reuse an earlier answer.
@@ -847,7 +844,7 @@ test('a "no tasks" answer is an empty list, and statuses that differ only in cas
   await ui.unmount()
 })
 
-test('the timer reads nothing on the session.start $: the next draw reads, on its own $, before it returns', async ($, on) => {
+test('the period timer reads on the session.start $, and a draw reads nothing', async ($, on) => {
   let reply = 'shop#1 [Doing] One'
   let mcpCalls = 0
   on('mcp.call', () => {
@@ -860,15 +857,10 @@ test('the timer reads nothing on the session.start $: the next draw reads, on it
 
   reply = 'shop#1 [Doing] One\nshop#2 [Doing] Two'
   await clock.advance(2 * 60 * 1000)
-  expect(mcpCalls).toBe(1)
+  expect(mcpCalls).toBe(2)
 
-  const ui = await $.ui.mount({ ...PANE, props: { ...PANE.props, bodyColumns: 61 }, surface: 'terminal' })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(mcpCalls).toBe(2)
   expect((await ui.find({ type: 'Text', text: /Two/ }))?.text).toBe('#2 Two')
   await ui.unmount()
-
-  // The draw's read is the period's read: another draw soon after reads nothing.
-  const again = await $.ui.mount({ ...PANE, props: { ...PANE.props, bodyColumns: 62 }, surface: 'terminal' })
-  expect(mcpCalls).toBe(2)
-  await again.unmount()
 })

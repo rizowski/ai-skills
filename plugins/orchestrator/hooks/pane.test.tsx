@@ -176,25 +176,17 @@ test('an error that only says aborted, as gh may, still backs off; only the engi
   expect(isAbortError('request aborted by the server')).toBe(false)
 })
 
-test('a draw whose refresh never ends returns within its budget and still shows the last list', async ($, on) => {
+test('a draw returns at once while a refresh hangs, and shows the last list', async ($, on) => {
   const state = fresh()
   const clock = await start($, on, state)
   await clock.settle()
   state.isHanging = true
-  // Past the shared read's 10 minute cache, so the next draw runs gh.
+  const before = state.ghCalls.length
+  // Past the shared read's 10 minute cache, so the periodic read runs gh.
   await clock.advance(11 * 60 * 1000)
+  expect(state.ghCalls.length).toBeGreaterThan(before)
 
-  let isDone = false
-  const drawing = $.ui.mount({ ...PANE, props: { ...PANE.props, bodyColumns: 61 }, surface: 'terminal' }).then(ui => {
-    isDone = true
-
-    return ui
-  })
-  await clock.advance(19 * 1000)
-  expect(isDone).toBe(false)
-  await clock.advance(2 * 1000)
-  const ui = await drawing
-  expect(isDone).toBe(true)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect((await ui.find({ type: 'Text', text: /Issue 7/ }))?.text).toBe('#7 Issue 7')
   await ui.unmount()
 })

@@ -13,6 +13,8 @@ import { namesTask } from './match'
 import type { TrackedQuestion } from '../types'
 import { firstLine, MAX_QUESTIONS, notePrompt, noteReply, takePending, toEntry } from './questions'
 import { refreshAfterCommand, startPrStatus } from './prstatus'
+import { runSerial } from './refresh'
+import type { Serial } from './refresh'
 import { age, errorLine, readNeedsYou, readReady } from './state'
 import { loadMcp } from './tasks'
 import { GH_TIMEOUT_MS, truncate } from './util'
@@ -34,7 +36,7 @@ const PANE = 'orchestrator-tasks'
 const COMMAND = 'orchestrator-tasks'
 const TITLE = 'Orchestrator tasks'
 const REFRESH_MS = 2 * 60 * 1000
-/** How often the pane is redrawn, so an agent's run time stays current. Reads stay one per REFRESH_MS. */
+/** How often the pane is redrawn, so ages and run times stay current. A draw reads none of the sources. */
 const TICK_MS = 30 * 1000
 /** The statuses of a task that is being worked on now. */
 const WORKING = /^(doing|in progress)$/i
@@ -42,8 +44,6 @@ const WORKING = /^(doing|in progress)$/i
 const BUSY = new Set<AgentStatus>(['pending', 'running', 'waiting'])
 /** The words before a ledger question. */
 const NEEDS_YOU = 'Needs you: '
-/** The most a draw waits for a refresh. The engine skips a `ui.render` hook held past 30 s, and a refresh runs several `gh` steps in turn. */
-const DRAW_BUDGET_MS = 20000
 /** What the pane says when its own drawing failed. */
 const DRAW_ERROR = 'The task list could not be drawn. It will try again at the next refresh.'
 /** Every MCP tool: a hook below keeps the calls to a configured tracker's server. */
@@ -219,106 +219,43 @@ const readTasks = async (
   }
 }
 
-/**
- * Reads `parts` (the tasks and the ledger's questions, the ready PRs, or all of
- * them) once, and puts each in the pane's view as it arrives, so a slow one holds no
- * other back. Never throws: a part that cannot be read keeps its last good list
- * and sets its error line. Resolves true when the engine cut a read short (the
- * `$` it ran on lost its dispatch): that part of the view is left as it was, and
- * the caller may read again on a live `$`.
- */
-const refreshOnce = async ($: EngineInterface, isDrawing: boolean, parts: Parts): Promise<boolean> => {
-  let isCut = false
+/** Puts what one read found in the pane's view, which redraws the pane. */
+const show = ($: EngineInterface, part: Partial<OrchView>) => update($, view, prev => ({ ...(prev ?? EMPTY), ...part }))
+
+/** Reads the tasks and the ledger's questions once. Never throws: see `refresh`. */
+const readLocalOnce = async ($: EngineInterface) => {
+  isReadForced = isForced
+  isForced = false
   try {
     const now = await $.clock.now()
-    // The period is the tasks': a read of the PRs alone does not move it.
-    if (parts !== 'prs') lastReadAt = now
-    isPrsOwed = parts === 'local' || isDrawing
-    // Taken while the `$` is surely live: a part that arrives late needs no other call to be drawn.
-    if (isDrawing) drawn ??= await read($, view)
-    // One write at a time, so a later part never starts from a view that lacks an earlier one.
-    let written = Promise.resolve()
-    const show = (part: Partial<OrchView>) => {
-      written = written.then(async () => {
-        // The engine refuses a state write while a `ui.render` hook draws: keep the view here, for this draw and the next.
-        if (isDrawing) {
-          drawn = { ...(drawn ?? EMPTY), ...part }
-
-          return
-        }
-        // What a draw read is newer than the stored view.
-        const held = drawn
-        drawn = undefined
-        try {
-          await update($, view, prev => ({ ...(held ?? prev ?? EMPTY), ...part }))
-        } catch {
-          // The view could not be written; the next tick tries again.
-          drawn = held
-        }
-      })
-
-      return written
-    }
-    const cut = () => {
-      isCut = true
-    }
-    let tasks: Promise<void> | undefined
-    let ledger: Promise<void> | undefined
-    if (parts !== 'prs') {
-      tasks = readTasks($, now).then(({ loaded, error, isAborted }) =>
-        isAborted ? cut() : show(loaded ? { loaded, error: null } : { error }),
-      )
-      ledger = readNeedsYou($).then(
-        needsYou => show(needsYou ? { needsYou, isLedgerFailed: false } : { isLedgerFailed: true }),
-        cut,
-      )
-    }
-    let prs: Promise<void> | undefined
-    if (parts !== 'local') {
-      const isLive = isStateStale
-      isStateStale = false
-      // A live read that did not work is still owed.
-      const owe = () => {
-        isStateStale ||= isLive
-      }
-      prs = readReady($, isLive).then(
-        ready => {
-          isPrsOwed = false
-          if (!ready) owe()
-
-          return show(ready ? { ready, isPrsFailed: false } : { isPrsFailed: true })
-        },
-        () => {
-          isPrsOwed = true
-          owe()
-          cut()
-        },
-      )
-    }
-    await Promise.all([tasks, ledger, prs])
+    await Promise.allSettled([
+      readTasks($, now).then(({ loaded, error, isAborted }) =>
+        isAborted ? undefined : show($, loaded ? { loaded, error: null } : { error }),
+      ),
+      readNeedsYou($).then(needsYou => show($, needsYou ? { needsYou, isLedgerFailed: false } : { isLedgerFailed: true })),
+    ])
   } catch {
-    // The view could not be read; the next tick tries again.
+    // The clock could not be read; the next period tries again.
   }
-
-  return isCut
 }
 
-/** What one read covers. session.start reads `local`: GitHub may be slow, and the session waits for that hook. */
-type Parts = 'all' | 'local' | 'prs'
+/** Reads the ready PRs once. Never throws: see `refresh`. */
+const readPrsOnce = async ($: EngineInterface) => {
+  const isLive = isStateStale
+  isStateStale = false
+  try {
+    const ready = await readReady($, isLive)
+    // A live read that did not work is still owed.
+    if (!ready) isStateStale ||= isLive
+    await show($, ready ? { ready, isPrsFailed: false } : { isPrsFailed: true })
+  } catch {
+    isStateStale ||= isLive
+  }
+}
 
-/** The view a read made while a draw held it (a draw may not write state); a later state write replaces it. */
-let drawn: OrchView | undefined
-
-/** The read in progress; it resolves true when its last read was cut short. */
-let running: Promise<boolean> | undefined
-/** What the read in progress covers. */
-let runningParts: Parts = 'all'
-/**
- * Set when a draw has to see to the PRs before the next period: a read left them out, was cut short,
- * or is a draw's own, which a newer draw cuts. That newer draw waits for it, to read again if so.
- */
-let isPrsOwed = false
-let isStale = false
+const localReads: Serial = { running: undefined, isStale: false }
+/** A lane of its own, so a slow GitHub holds back neither the tasks nor the questions. */
+const prReads: Serial = { running: undefined, isStale: false }
 /** Set by a refresh that follows a write: the shared GitHub read may be reused only if it is under 30 seconds old. */
 let isForced = false
 /** The value of `isForced` that the read in progress started with. */
@@ -326,51 +263,25 @@ let isReadForced = false
 /** Set by a write to the PRs or the ledger: the next read skips the saved PR rows. */
 let isStateStale = false
 
+const readLocal = ($: EngineInterface) => runSerial(localReads, () => readLocalOnce($))
+const readPrs = ($: EngineInterface) => runSerial(prReads, () => readPrsOnce($))
+
 /** Prunes the worker maps from the agent list, for when the Workers pane is not drawn. */
 const pruneWorkers = async ($: EngineInterface) => trackAgents(await $.agent.list(), await $.clock.now())
 
 /**
- * Refreshes the pane. One read runs at a time: a call during a read asks for
- * one more read after it, so a burst of task writes costs two reads, and the
- * last read always starts after the last write. Never throws.
+ * Reads every part again and puts each in the pane's view as it arrives. One
+ * read of a lane runs at a time: a call during it asks for one more after it, so
+ * a burst of writes costs two reads, and the last one starts after the last write.
+ * Never throws: a part that cannot be read keeps its last good list and sets its
+ * error line, and one the engine cut short is left as it was.
  *
- * A read runs on the `$` of the call that started it, and the engine cuts a
- * `$` call short when its dispatch ends. A caller that joins a read cut short
- * therefore reads again on its own `$`, once, so it never ends with a doomed
- * answer.
- *
- * A caller that wants more than the read in progress covers does not ask it to
- * run again: it waits, then reads on its own `$`. A `prs` caller is a draw that
- * only wants the PRs in flight: it waits, and reads them itself if they are cut.
+ * Never called by a draw. A draw shows the stored view at once, since a newer
+ * draw cuts the calls of the one it replaces.
  */
-const refresh = async ($: EngineInterface, isAfterWrite = false, canRetry = true, isDrawing = false, parts: Parts = 'all'): Promise<void> => {
+const refresh = async ($: EngineInterface, isAfterWrite = false): Promise<void> => {
   if (isAfterWrite) isForced = true
-  if (running) {
-    const isCovered = runningParts === 'all' || runningParts === parts
-    // A draw that only wants the PRs in flight asks for no other read.
-    if (isCovered && parts !== 'prs') isStale = true
-    const isAborted = await running
-    if (!isCovered) await refresh($, isAfterWrite, canRetry, isDrawing, parts)
-    else if (isAborted && canRetry) await refresh($, isAfterWrite, false, isDrawing, parts)
-
-    return
-  }
-  runningParts = parts
-  const own = (async () => {
-    let isAborted = false
-    do {
-      isStale = false
-      isReadForced = isForced
-      isForced = false
-      isAborted = await refreshOnce($, isDrawing, parts)
-    } while (isStale && !isAborted)
-
-    return isAborted
-  })().finally(() => {
-    running = undefined
-  })
-  running = own
-  await own
+  await Promise.all([readLocal($), readPrs($)])
 }
 
 /**
@@ -381,19 +292,12 @@ const refreshLater = ($: EngineInterface, isAfterWrite: boolean) => {
   try {
     $.clock.after(0, () => void refresh($, isAfterWrite))
   } catch {
-    // Without a timer the next tick refreshes.
+    // Without a timer the next period refreshes.
   }
 }
 
-/**
- * When the last read began. A timer callback gets no `$`, and the `$` of session.start
- * dies with that dispatch, so the timer reads nothing itself: it only redraws the
- * pane (`$.ui.invalidate`). The pane's `ui.render` hook is given a live `$`, and it
- * starts the read when this says a period has passed.
- */
-let lastReadAt = Number.NEGATIVE_INFINITY
-
 let tick: Timer | undefined
+let periodTick: Timer | undefined
 let workersTick: Timer | undefined
 
 export const register: Register = (on, options) => {
@@ -408,15 +312,22 @@ export const register: Register = (on, options) => {
       description: 'Show current work, pull requests ready to merge and questions in a pane',
     })
     tick?.cancel()
+    periodTick?.cancel()
     try {
       tick = $.clock.every(TICK_MS, () => $.ui.invalidate('ui.render'))
+      periodTick = $.clock.every(REFRESH_MS, () => void refresh($))
     } catch {
-      tick = undefined
+      // Without timers the writes and the command still refresh.
     }
     void $.ui.open({ id: PANE, title: TITLE }).catch(() => undefined)
     // Awaited: a read left running when this hook returns is cut short with the dispatch. The PRs
-    // are left to the first draw, so the session never waits for GitHub here.
-    await refresh($, false, true, false, 'local')
+    // are read from a timer, so the session never waits for GitHub here.
+    await readLocal($)
+    try {
+      $.clock.after(0, () => void readPrs($))
+    } catch {
+      // Without a timer the next write or command reads them.
+    }
     if (isWorkerPane) {
       try {
         await $.command.register({ name: WORKERS_COMMAND, description: "Show this session's subagents in a pane" })
@@ -547,21 +458,7 @@ export const register: Register = (on, options) => {
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Button, Link, Markdown, Text } = $.ui.resolve(e)
-    // Awaited, so a read that ends in time is drawn. Past DRAW_BUDGET_MS the draw shows what is stored; the read is
-    // cut short with this dispatch, sets no back-off, and the next draw (or a caller that joined it) reads again.
-    const isDue = (await $.clock.now()) - lastReadAt >= REFRESH_MS * 0.9
-    if (isDue || isPrsOwed) {
-      let timer: { cancel: () => void } | undefined
-      const budget = new Promise<void>(resolve => {
-        timer = $.clock.after(DRAW_BUDGET_MS, resolve)
-      })
-      try {
-        await Promise.race([refresh($, false, true, true, isDue ? 'all' : 'prs'), budget])
-      } finally {
-        timer?.cancel()
-      }
-    }
-    const { loaded, error, ready, needsYou, isPrsFailed, isLedgerFailed } = drawn ?? (await read($, view))
+    const { loaded, error, ready, needsYou, isPrsFailed, isLedgerFailed } = await read($, view)
     const scriptError = errorLine(isPrsFailed, isLedgerFailed)
     const asked = [...(await read($, questions))].reverse()
     const width = Math.max(12, e.props.bodyColumns ?? 40)

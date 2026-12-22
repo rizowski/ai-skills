@@ -7,7 +7,7 @@ import { GH_TIMEOUT_MS } from './util'
 
 /** The oldest saved PR rows the pane takes, in seconds: the watchdog saves them every minute. */
 const PR_MAX_AGE = 120
-/** The limit of a PR read. It is well under the pane's draw budget, so a hung read ends as a failure the draw can show. */
+/** The limit of a PR read, so a hung one ends as a failure the pane shows. */
 const PR_TIMEOUT_MS = 15000
 
 /** Runs one script of the plugin and resolves the list it prints. Rejects with the reason when it cannot. */
