@@ -139,12 +139,12 @@ def _is_on_base(root, base_ref, commit):
     """True when the base branch already has the content of `commit`, as after a squash merge.
 
     Not found when the base changed the same lines later. A git failure raises."""
-    # A merge conflict exits 1 and still prints a tree id first.
     p = _git(root, "--attr-source=%s" % base_ref, "merge-tree", "--write-tree", base_ref, commit)
-    tree = re.match(rb"[0-9a-f]{40,64}\b", p.stdout)
-    if p.returncode not in (0, 1) or not tree:
+    if p.returncode == 1:
+        return False  # a conflict; its tree can equal the base's, which keeps its own binary or `-merge` file
+    if p.returncode != 0:
         raise RuntimeError("git merge-tree failed")
-    return tree.group() == _out(root, "rev-parse", "%s^{tree}" % base_ref).strip()
+    return p.stdout.strip() == _out(root, "rev-parse", "%s^{tree}" % base_ref).strip()
 
 
 def review_covers(cwd, reviewed, head, base):
@@ -373,13 +373,22 @@ def _label(row, led, pr):
         print("pr_ready: #%d is ready, but its label was not set: %s" % (number, e), file=sys.stderr)
         with contextlib.suppress(*FAILURES):
             _count_label_try(led, number)
-    if led.pr(number).get("reviewed"):
-        return True
+    try:
+        if led.pr(number).get("reviewed"):
+            return True
+    except FAILURES as e:
+        print("pr_ready: #%d: %s" % (number, e), file=sys.stderr)
+        return True  # its marks are already cleared, so unsaid now is unsaid forever
     try:
         _relabel(slug, pr_watch.fetch(slug, [number])[number], FIXING_LABEL)
     except FAILURES as e:
         print("pr_ready: #%d was reworked, but its labels were not changed: %s" % (number, e), file=sys.stderr)
     return False
+
+
+def label_is_missing(row):
+    """True when a PR that was just announced still waits for its ready label."""
+    return bool(Ledger(row["cwd"]).pr(row["number"]).get("pending_label"))
 
 
 def _mark_ready(row, led, now):
@@ -407,7 +416,8 @@ def _mark_ready(row, led, now):
         except FAILURES as e:
             # The marker stays: the PR is out of draft and still needs its label when the hold ends.
             print("pr_ready: #%d was reworked or held while it was marked ready, and the undo failed; "
-                  "put it back in draft by hand: %s" % (number, e), file=sys.stderr)
+                  "put it back in draft by hand. When it may be marked ready again, run "
+                  "`reviewed %d --head <sha>`, or it stays a draft: %s" % (number, number, e), file=sys.stderr)
         else:
             led.set_pr(number, pending_label=None, undone_at=now)
         return False

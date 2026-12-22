@@ -169,6 +169,22 @@ class Covers(Temp):
         self.on_main({"other.py": lines(5)})
         self.assertIs(self.covers(head), False)
 
+    def test_a_conflict_that_keeps_the_file_of_main_is_not_on_the_base(self):
+        git(self.repo, "switch", "-q", "main")
+        start = commit(self.repo, {".gitattributes": "*.dat -merge\n", "a.dat": "1\n", "b.bin": b"\x00\x01"})
+        for name, mine, theirs in (("a.dat", "2\n", "3\n"), ("b.bin", b"\x00\x02", b"\x00\x03")):
+            git(self.repo, "switch", "-q", "main")
+            git(self.repo, "reset", "-q", "--hard", start)
+            self.publish()
+            git(self.repo, "switch", "-qC", "f")
+            reviewed = commit(self.repo, {name: mine})
+            head = commit(self.repo, {"small.py": "1\n"})
+            self.assertTrue(self.covers(head, reviewed), name)
+            self.on_main({name: theirs}, "other change")
+            self.assertTrue(self.covers(head, reviewed), name)
+            self.on_main({name: mine}, "squash")
+            self.assertIs(self.covers(head, reviewed), False, name)
+
     def test_a_failed_squash_check_is_unknown(self):
         head, real = commit(self.repo, {"small.py": "1\n"}), subprocess.run
 
@@ -593,6 +609,7 @@ class Promote(Stubbed):
         self.gh.fail.add("undo")
         self.assertEqual(self.quietly(promote, [row]), [])
         self.assertIn("undo boom", self.err.getvalue())
+        self.assertIn("run `reviewed 12", self.err.getvalue())
         self.assertEqual([c[1] for c in self.gh.writes()], ["ready", "ready"])
         self.assertNotIn("pending_label", self.led.pr(12))  # gone with the review
 
@@ -647,6 +664,29 @@ class Promote(Stubbed):
         reported += promote(rows) + promote(rows)
         self.assertEqual(reported, [12])
         self.assertEqual(self.led.pr(12)["promoted"], SHA)
+
+    def unreadable_after_the_label(self):
+        """The next read of the ledger after the label call fails, once."""
+        real, state = Ledger.pr, {"left": 1}
+
+        def broken(led, number):
+            if state["left"] and any(c[1] == "edit" for c in self.gh.writes()):
+                state["left"] = 0
+                raise OSError("read boom")
+            return real(led, number)
+        self.addCleanup(lambda: self.assertEqual(state["left"], 0))
+        return mock.patch.object(Ledger, "pr", broken)
+
+    def test_a_failed_read_after_the_label_does_not_lose_the_promotion(self):
+        row = self.draft_ready()
+        with self.unreadable_after_the_label():
+            self.assertEqual(self.quietly(promote, [row]), [12])
+
+    def test_a_failed_read_after_the_label_does_not_lose_a_repair(self):
+        rows = self.left_draft()
+        self.led.set_pr(12, was_blocked=True)
+        with self.unreadable_after_the_label():
+            self.assertEqual(self.quietly(pr_ready.ready_again, rows), [12])
 
     def test_the_label_is_not_tried_forever(self):
         row = self.draft_ready()
