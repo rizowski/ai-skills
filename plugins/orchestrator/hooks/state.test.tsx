@@ -45,7 +45,7 @@ type World = {
   failing?: string[]
   /** The script calls are refused, as with no python3. */
   isNoPython?: boolean
-  agents?: { id: string; description: string; type: string; status: string; startTime: number }[]
+  agents?: { id: string; description: string; type: string; status: string; startTime: number; parentId?: string }[]
   remote?: string | null
   label?: string
   calls: string[][]
@@ -219,9 +219,12 @@ test('a task in progress shows the active agent that names it, with its run time
     ],
   })
 
-  expect(all).toContain('worker · 4m12s')
+  expect(all).toContain('  worker · 4m12s')
   expect(all).toContain('Fix the sync')
-  expect(all).not.toMatch(/scout|reviewer|general/)
+  expect(all).not.toContain('scout')
+  // Neither names shop#1: each is its own line, not one under the task.
+  expect(all).toContain('shop#12 other work · reviewer · 4m12s')
+  expect(all).toContain('no task id · general · 4m12s')
 })
 
 test('a failed read keeps the last good list, with one short error line', async ($, on) => {
@@ -323,4 +326,113 @@ test('the review pane options of an older config are ignored', { options: { revi
   const { commands } = await start($, on, world())
 
   expect(commands).toEqual(['orchestrator-tasks'])
+})
+
+/** A running agent, started 4m12s ago; its type is its name in the assertions. */
+const running = (type: string, description: string, over: { parentId?: string; status?: string } = {}) => ({
+  id: type,
+  type,
+  description,
+  status: 'running',
+  startTime: NOW - 252_000,
+  ...over,
+})
+
+const doing = (id: string, title: string) => ({ id, title, status: 'doing' })
+/** The line of an agent that is under a task. */
+const under = (type: string) => `  ${type} · 4m12s`
+/** The line of an agent that matched no task. */
+const own = (description: string, type: string) => `${description} · ${type} · 4m12s`
+
+test('a GitHub task is named by owner/repo#7, repo#7 or #7', async ($, on) => {
+  const all = await draw($, on, {
+    tasks: [doing('acme/shop#7', 'Fix the probe')],
+    agents: [
+      running('full', 'work on acme/shop#7'),
+      running('short', 'work on Shop#7'),
+      running('plain', 'review (#7).'),
+      running('other-number', 'work on #70'),
+      running('other-repo', 'work on other#7'),
+      running('other-owner', 'work on other/shop#7'),
+      running('stuck', 'see PR#7'),
+    ],
+  })
+
+  for (const type of ['full', 'short', 'plain']) expect(all).toContain(under(type))
+  expect(all).toContain(own('work on #70', 'other-number'))
+  expect(all).toContain(own('work on other#7', 'other-repo'))
+  expect(all).toContain(own('work on other/shop#7', 'other-owner'))
+  expect(all).toContain(own('see PR#7', 'stuck'))
+  expect(all).not.toContain('review (#7).')
+})
+
+test('a plain #7 names no task when two shown tasks have that number', async ($, on) => {
+  const all = await draw($, on, {
+    tasks: [doing('acme/shop#7', 'Fix the probe'), doing('acme/web#7', 'Fix the page')],
+    agents: [running('plain', 'work on #7'), running('web', 'work on web#7')],
+  })
+
+  expect(all).toContain(own('work on #7', 'plain'))
+  expect(all).not.toContain(under('plain'))
+  expect(all).toContain(under('web'))
+  expect(all.indexOf('Fix the page')).toBeLessThan(all.indexOf(under('web')))
+  expect(all.split(under('web'))).toHaveLength(2)
+})
+
+test('a TASKS.md task is named by its title, when the shorter text has 3 words or more', async ($, on) => {
+  const all = await draw($, on, {
+    tasks: [doing('line-3', 'Fix the  readiness probe of the worker'), doing('line-4', 'Rotate keys')],
+    agents: [
+      running('part', 'fix THE readiness   probe'),
+      running('longer', 'Please fix the readiness probe of the worker today'),
+      running('two-words', 'readiness probe'),
+      running('short-title', 'Rotate keys for the zone'),
+      running('by-id', 'work on line-3 now'),
+      running('different', 'fix the liveness probe'),
+    ],
+  })
+
+  expect(all).toContain(under('part'))
+  expect(all).toContain(under('longer'))
+  expect(all).toContain(own('readiness probe', 'two-words'))
+  expect(all).toContain(own('Rotate keys for the zone', 'short-title'))
+  expect(all).toContain(own('work on line-3 now', 'by-id'))
+  expect(all).toContain(own('fix the liveness probe', 'different'))
+})
+
+test('an active agent with no task is current work on its own', async ($, on) => {
+  const all = await draw($, on, {
+    agents: [running('worker', 'look  at the\nlogs'), running('done', 'old work', { status: 'completed' })],
+  })
+
+  expect(all).toContain('WORKING ON')
+  expect(all).toContain(own('look at the logs', 'worker'))
+  expect(all).not.toMatch(/old work|Nothing in progress/)
+})
+
+test('an agent that another agent started gets no line of its own, and still shows under its task', async ($, on) => {
+  const all = await draw($, on, {
+    tasks: [doing('shop#1', 'Fix the probe')],
+    agents: [running('child', 'read the logs', { parentId: 'a1' }), running('helper', 'check shop#1', { parentId: 'a1' })],
+  })
+
+  expect(all).not.toMatch(/read the logs|child/)
+  expect(all).toContain(under('helper'))
+})
+
+test('only child agents and nothing else is nothing in progress', async ($, on) => {
+  const all = await draw($, on, { agents: [running('child', 'read the logs', { parentId: 'a1' })] })
+
+  expect(all).toContain('Nothing in progress.')
+  expect(all).not.toContain('WORKING ON')
+})
+
+test('the description of an agent line is cut to the pane, and the type and time stay', async ($, on) => {
+  await start($, on, world({ agents: [running('worker', 'z'.repeat(80))] }))
+
+  const ui = await $.ui.mount({ ...PANE, props: { ...PANE.props, bodyColumns: 30 }, surface: 'terminal' })
+  const found = (await ui.find({ type: 'Text', text: /zzz/ }))?.text ?? ''
+  expect(found).toHaveLength(30)
+  expect(found).toMatch(/^z+… · worker · 4m12s$/)
+  await ui.unmount()
 })

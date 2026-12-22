@@ -9,6 +9,7 @@ import { GITHUB_LABEL, loadGithub } from './github'
 import type { GithubCache } from './github'
 import { isRecord } from './json'
 import { loadMarkdown } from './markdown'
+import { namesTask } from './match'
 import type { TrackedQuestion } from '../types'
 import { firstLine, MAX_QUESTIONS, notePrompt, noteReply, takePending, toEntry } from './questions'
 import { refreshAfterCommand, startPrStatus } from './prstatus'
@@ -118,10 +119,6 @@ const isChecklist = (path: string) =>
   lastSources.sources.some(
     s => s.type === 'markdown' && normalize(path) === normalize(`${lastSources?.root ?? ''}/${s.path}`),
   )
-
-/** Whether an agent's description names the task: `shop#1` is not part of `shop#12`. */
-const namesTask = (description: string, id: string) =>
-  new RegExp(`(?<![\\w-])${id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?!\\w)`).test(description)
 
 /**
  * Reads the project's sources and its origin remote. The sources come from
@@ -492,11 +489,19 @@ export const register: Register = (on, options) => {
     const width = Math.max(12, e.props.bodyColumns ?? 40)
     const now = await $.clock.now()
     const working = (loaded?.groups ?? []).filter(g => WORKING.test(g.id)).flatMap(g => g.tasks)
-    const agents = working.length === 0 ? [] : (await $.agent.list().catch(() => [])).filter(isActive)
-    const isEmpty = working.length === 0 && ready.length === 0 && needsYou.length === 0 && asked.length === 0
+    const agents = (await $.agent.list().catch(() => [])).filter(isActive)
+    const agentsOn = (task: TaskRow) => agents.filter(a => namesTask(a.description, task, working))
+    // An agent on no task is work too; one that another agent started is part of that one's.
+    const others = agents.filter(a => a.parentId === undefined && !working.some(t => namesTask(a.description, t, working)))
+    const isWorking = working.length > 0 || others.length > 0
+    const isEmpty = !isWorking && ready.length === 0 && needsYou.length === 0 && asked.length === 0
     // Before the first read of the tasks there is nothing to say yet, and a failed one says so itself.
     const quiet = loaded ? (isEmpty ? 'Nothing in progress.' : null) : error === null ? 'Loading…' : null
-    const agentsOn = (task: TaskRow) => agents.filter(a => namesTask(a.description, task.id))
+    const agentLine = (description: string, type: string, startTime: number) => {
+      const tail = ` · ${type} · ${duration(now - startTime)}`
+
+      return `${truncate(description.replace(/\s+/g, ' ').trim(), width - tail.length)}${tail}`
+    }
     const needsLine = (text: string, created: number) => {
       const tail = ` (${age(now - created)})`
 
@@ -508,7 +513,7 @@ export const register: Register = (on, options) => {
         {error !== null && <Text color="warning">{error}</Text>}
         {scriptError !== null && <Text color="warning">{truncate(scriptError, width)}</Text>}
         {quiet !== null && <Text dimColor>{quiet}</Text>}
-        {working.length > 0 && (
+        {isWorking && (
           <Box flexDirection="column">
             <Text bold>WORKING ON</Text>
             {working.map(task => (
@@ -522,10 +527,13 @@ export const register: Register = (on, options) => {
                 ))}
               </Box>
             ))}
+            {others.map(a => (
+              <Text key={`agent-${a.id}`}>{agentLine(a.description, a.type, a.startTime)}</Text>
+            ))}
           </Box>
         )}
         {ready.length > 0 && (
-          <Box flexDirection="column" marginTop={working.length > 0 ? 1 : 0}>
+          <Box flexDirection="column" marginTop={isWorking ? 1 : 0}>
             <Text bold>READY TO MERGE</Text>
             {ready.map(pr => (
               <Text key={`pr-${pr.number}`}>
@@ -535,7 +543,7 @@ export const register: Register = (on, options) => {
           </Box>
         )}
         {(needsYou.length > 0 || asked.length > 0) && (
-          <Box flexDirection="column" marginTop={working.length > 0 || ready.length > 0 ? 1 : 0}>
+          <Box flexDirection="column" marginTop={isWorking || ready.length > 0 ? 1 : 0}>
             <Text bold>QUESTIONS</Text>
             {needsYou.map(q => (
               <Text key={`ask-${q.id}`}>{needsLine(q.text, q.created)}</Text>
