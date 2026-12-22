@@ -27,6 +27,7 @@ Exit codes: 0 done, 1 gh, git or the ledger failed, 2 bad usage.
 """
 
 import argparse
+import contextlib
 import fnmatch
 import json
 import os
@@ -44,8 +45,10 @@ FOLLOW_UP_LIMIT = 150
 HEAD_WAIT = 120
 DRAFT_LAG = 120  # GitHub may still answer "draft" this long after `gh pr ready`
 PUT_BACK = "put back in draft"
+LABEL_TRIES = 10  # then the repo most likely has no such label
+UNKNOWN_PASS = 60  # one poll of the watchdog
 GIT_TIMEOUT = 60
-SKIPPED = ("*.md", "*.lock", "*lock.json", "*lock.yaml", "*_snapshot.json", "*.snap")
+SKIPPED = ("*.md", "*.lock", "lock.json", "*[-.]lock.json", "lock.yaml", "*[-.]lock.yaml", "*_snapshot.json", "*.snap")
 SETTLED = ("answered", "done", "dropped")
 READY_LABEL = "ready for review"
 FIXING_LABEL = "step: fixing review"
@@ -93,7 +96,10 @@ def _changed_lines(root, reviewed, head, base_ref):
     span = ("%s..%s" % (reviewed, head), "--not", base_ref, "--")
     if _out(root, "rev-list", "--min-parents=3", *span):
         return None  # --remerge-diff shows nothing for an octopus merge
-    stat = ("log", "--no-show-signature", "--no-renames", "--no-textconv", "--no-ext-diff", "--format=",
+    # The attributes come from the base branch: with its own, a PR could mark its code as generated, or
+    # hide a dropped change of the base in a merge (`-merge`).
+    attributes = "--attr-source=%s" % base_ref
+    stat = (attributes, "log", "--no-show-signature", "--no-renames", "--no-textconv", "--no-ext-diff", "--format=",
             "--numstat", "-z")
     # A merge commit counts only for what was written by hand on top of git's own merge.
     out = _out(root, *stat, "--no-merges", *span) + _out(root, *stat, "--merges", "--remerge-diff", *span)
@@ -107,8 +113,7 @@ def _changed_lines(root, reviewed, head, base_ref):
                 changes.append((added, deleted, path))
     if not changes:
         return 0
-    # The attributes come from the base branch, so a PR cannot mark its own code as generated.
-    fields = _out(root, "check-attr", "--source=%s" % base_ref, "-z", "--stdin", "linguist-generated",
+    fields = _out(root, attributes, "check-attr", "-z", "--stdin", "linguist-generated",
                   data=b"".join(path + b"\0" for _, _, path in changes)).split(b"\0")
     generated = {fields[i] for i in range(0, len(fields) - 2, 3) if fields[i + 2] in (b"set", b"true")}
     total = 0
@@ -130,6 +135,18 @@ def _patch_id(root, base_ref, commit):
     return found[0] if found else ""
 
 
+def _is_on_base(root, base_ref, commit):
+    """True when the base branch already has the content of `commit`, as after a squash merge.
+
+    Not found when the base changed the same lines later. A git failure raises."""
+    # A merge conflict exits 1 and still prints a tree id first.
+    p = _git(root, "--attr-source=%s" % base_ref, "merge-tree", "--write-tree", base_ref, commit)
+    tree = re.match(rb"[0-9a-f]{40,64}\b", p.stdout)
+    if p.returncode not in (0, 1) or not tree:
+        raise RuntimeError("git merge-tree failed")
+    return tree.group() == _out(root, "rev-parse", "%s^{tree}" % base_ref).strip()
+
+
 def review_covers(cwd, reviewed, head, base):
     """True when the review of `reviewed` still stands for `head`, None when git could not tell."""
     if reviewed == head:
@@ -138,10 +155,13 @@ def review_covers(cwd, reviewed, head, base):
         root = os.fsdecode(_out(cwd, "rev-parse", "--show-toplevel").rstrip(b"\n"))
         base_ref = "refs/remotes/origin/%s" % base
         # A commit of the base branch is not a review of this PR.
-        if _git(root, "merge-base", "--is-ancestor", reviewed, base_ref).returncode != 1:
-            return False
+        on_base = _git(root, "merge-base", "--is-ancestor", reviewed, base_ref).returncode
+        if on_base != 1:
+            return False if on_base == 0 else None
         ancestor = _git(root, "merge-base", "--is-ancestor", reviewed, head).returncode
         if ancestor == 0:
+            if _is_on_base(root, base_ref, reviewed):
+                return False  # the review of a merged PR does not start a follow-up
             total = _changed_lines(root, reviewed, head, base_ref)
             return total is not None and total < FOLLOW_UP_LIMIT
         if ancestor != 1:
@@ -294,7 +314,9 @@ def refresh(cwd, slug, now, prs=None, marks_blocked=True):
             is_known = is_judged if word == "needs review" else is_hold_read or not word.startswith("held by")
             if marks_blocked and word not in ("ready", "checks running") and is_known:
                 found["was_blocked"] = True
-            if rec.get("reviewed") and not rec.get("promoted"):
+            # GitHub can answer late: right after an undo, "out of draft" is an old answer.
+            is_old = now - rec.get("undone_at", 0) < DRAFT_LAG
+            if rec.get("reviewed") and not rec.get("promoted") and not is_old:
                 found.update(promoted=head, promoted_at=0)  # out of draft by another way: also kept if put back
         since = rec["since"] if rec.get("blocker") == word else now
         led.set_pr(number, blocker=word, since=since, head=head, head_since=head_since, mergeable=known, **found)
@@ -331,14 +353,33 @@ def _relabel(slug, pr, label):
     pr_watch.gh(args)
 
 
+def _count_label_try(led, number):
+    """Count a failed try in the marker, and drop the marker after the last one."""
+    marker = led.pr(number).get("pending_label")
+    if marker:
+        tries = marker.get("tries", 0) + 1
+        led.set_pr(number, pending_label=dict(marker, tries=tries) if tries < LABEL_TRIES else None)
+
+
 def _label(row, led, pr):
-    """Set the ready label. The marker stays when that fails, so a later pass tries again."""
+    """Set the ready label. The marker stays when that fails, so a later pass tries again.
+
+    False when a rework came meanwhile: the PR is a draft again and gets the label of a rework."""
+    number, slug = row["number"], row["slug"]
     try:
-        _relabel(row["slug"], pr, READY_LABEL)
-        led.set_pr(row["number"], pending_label=None)
+        _relabel(slug, pr, READY_LABEL)
+        led.set_pr(number, pending_label=None)
     except FAILURES as e:
-        print("pr_ready: #%d is ready, but its label was not set; it is tried again: %s" % (row["number"], e),
-              file=sys.stderr)
+        print("pr_ready: #%d is ready, but its label was not set: %s" % (number, e), file=sys.stderr)
+        with contextlib.suppress(*FAILURES):
+            _count_label_try(led, number)
+    if led.pr(number).get("reviewed"):
+        return True
+    try:
+        _relabel(slug, pr_watch.fetch(slug, [number])[number], FIXING_LABEL)
+    except FAILURES as e:
+        print("pr_ready: #%d was reworked, but its labels were not changed: %s" % (number, e), file=sys.stderr)
+    return False
 
 
 def _mark_ready(row, led, now):
@@ -364,9 +405,11 @@ def _mark_ready(row, led, now):
         try:
             pr_watch.gh(["pr", "ready", str(number), "--undo", "-R", row["slug"]])
         except FAILURES as e:
+            # The marker stays: the PR is out of draft and still needs its label when the hold ends.
             print("pr_ready: #%d was reworked or held while it was marked ready, and the undo failed; "
                   "put it back in draft by hand: %s" % (number, e), file=sys.stderr)
-        led.set_pr(number, pending_label=None)
+        else:
+            led.set_pr(number, pending_label=None, undone_at=now)
         return False
     if failed:
         failed.from_ready_call = True
@@ -374,9 +417,10 @@ def _mark_ready(row, led, now):
     try:
         led.set_pr(number, promoted=row["head"], promoted_at=now, was_blocked=None, pending_label={"reported": True})
     except FAILURES as e:
-        print("pr_ready: #%d is ready, but: %s" % (number, e), file=sys.stderr)
-    _label(row, led, pr)
-    return True
+        # The marker still says "not reported", so a later pass reports it: said now, it would be said twice.
+        print("pr_ready: #%d is ready, but it is reported later: %s" % (number, e), file=sys.stderr)
+        return False
+    return _label(row, led, pr)
 
 
 def _finish_label(row, led, now):
@@ -391,8 +435,7 @@ def _finish_label(row, led, now):
         return False
     if not marker["reported"]:
         led.set_pr(number, promoted=row["head"], promoted_at=now, was_blocked=None, pending_label={"reported": True})
-    _label(row, led, pr)
-    return not marker["reported"]
+    return _label(row, led, pr) and not marker["reported"]
 
 
 def ready_again(rows):
@@ -412,8 +455,8 @@ def ready_again(rows):
             if pr is None or _changed(led.pr(number), row):
                 continue
             led.set_pr(number, was_blocked=None, pending_label={"reported": True})
-            _label(row, led, pr)
-            again.append(number)
+            if _label(row, led, pr):
+                again.append(number)
         except FAILURES as e:
             print("pr_ready: #%d is ready again, but it could not be read: %s" % (number, e), file=sys.stderr)
     return again
@@ -442,18 +485,20 @@ def _note_attempt(row, now, error=None, done=False):
         print("pr_ready: #%d: %s" % (row["number"], e), file=sys.stderr)
 
 
-def _forget_attempt(row):
-    """A PR that is not ready starts over: the next failure is a first one.
+def _forget_attempt(row, now):
+    """A PR that is not a ready draft starts over: the next failure is a first one.
 
-    One pass of UNKNOWN mergeable, which turns a ready row into "checks running", keeps it."""
+    One pass of UNKNOWN mergeable, which turns a ready row into "checks running", keeps it. `unknown` is
+    the time of the first such read, because each session of the repo makes its own pass."""
     try:
         led = Ledger(row["cwd"])
         old = led.pr(row["number"]).get("promote_failed")
         if not old:
             return
-        kept = (row["unknown"] and row["blocker"] == "checks running" and old["head"] == row["head"]
-                and not old.get("unknown"))
-        led.set_pr(row["number"], promote_failed=dict(old, unknown=True) if kept else None)
+        since = old.get("unknown") or now
+        kept = (row["draft"] and row["unknown"] and row["blocker"] == "checks running"
+                and old["head"] == row["head"] and now - since < UNKNOWN_PASS)
+        led.set_pr(row["number"], promote_failed=dict(old, unknown=since) if kept else None)
     except FAILURES as e:
         print("pr_ready: #%d: %s" % (row["number"], e), file=sys.stderr)
 
@@ -465,9 +510,9 @@ def promote(rows, now=None):
     now = time.time() if now is None else now
     promoted = []
     for row in rows:
+        if row["blocker"] != "ready" or not row["draft"]:
+            _forget_attempt(row, now)
         if row["blocker"] != "ready":
-            if row["draft"]:
-                _forget_attempt(row)
             continue
         step = _mark_ready if row["draft"] else _finish_label
         try:
@@ -540,7 +585,18 @@ def _rework(led, number):
         slug = pr_watch.repo_slug(None)
         _relabel(slug, pr_watch.fetch(slug, [number])[number], FIXING_LABEL)
     except FAILURES as e:
-        print("pr_ready: #%d is back in draft, but its labels were not changed: %s" % (number, e), file=sys.stderr)
+        print("pr_ready: #%d is back in draft, but its labels were not changed (%s). If the repo has no label "
+              "\"%s\", create it. Then run `rework %d` again" % (number, e, FIXING_LABEL, number), file=sys.stderr)
+
+
+def _check_is_pr(number):
+    """Refuse a number that GitHub says is no PR. When it cannot say, the hold is the safe side."""
+    try:
+        pr_watch.fetch(pr_watch.repo_slug(None), [number])
+    except FAILURES as e:
+        if "Could not resolve to a PullRequest" in str(e):
+            raise ValueError("#%d is not a pull request of this repo" % number)
+        print("pr_ready: #%d could not be checked, and the hold is set: %s" % (number, e), file=sys.stderr)
 
 
 def _hold(led, args):
@@ -557,6 +613,7 @@ def _hold(led, args):
         held_by = int(match.group(1)) if match else 0
         if held_by in (0, args.number):
             raise ValueError("--after takes another PR number, a question id or none, not %r" % args.after)
+        _check_is_pr(held_by)
     led.set_pr(args.number, held_by=held_by)
 
 
