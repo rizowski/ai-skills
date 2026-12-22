@@ -7,7 +7,7 @@ Usage: python3 -I ledger.py add KIND TEXT [--ref REF]
        python3 -I ledger.py find WORDS...
 
 KIND is question, request, decision or landing.
-STATUS is open, answered, working, filed, dropped or done.
+STATUS is open, answered, working, filed, dropped or done. An answered question needs --answer.
 
 The repo is the one of the current folder; its worktrees share one file,
 ledger/<slug>.json in the state folder (ORCHESTRATOR_STATE_DIR, default
@@ -49,6 +49,13 @@ def _new_item(data, kind, text, options, status, answer, ref, now):
     return item
 
 
+def _find_open(data, kind, text):
+    for item in data["items"].values():
+        if item["status"] == "open" and item["kind"] == kind and _normalized(item["text"]) == _normalized(text):
+            return item
+    return None
+
+
 class Ledger:
     def __init__(self, cwd):
         self.path = os.path.join(orch_state.state_dir(), "ledger", orch_state.project_slug(cwd) + ".json")
@@ -85,18 +92,21 @@ class Ledger:
         return sorted(self._read()["items"].values(), key=_number)
 
     def add(self, kind, text, options=(), ref=None, now=None):
-        """A new open item, or the open item of this kind that already has this text."""
+        """A new open item, or the open item of this kind that already has this text.
+
+        That item takes the new options and ref when they are not empty."""
         if kind not in PREFIXES:
             raise ValueError("unknown kind %r" % kind)
         now = time.time() if now is None else now
         with self._change() as data:
-            for item in data["items"].values():
-                if (item["status"] == "open" and item["kind"] == kind
-                        and _normalized(item["text"]) == _normalized(text)):
-                    item["asked"] += 1
-                    item["last_asked"] = now
-                    return item
-            return _new_item(data, kind, text, options, "open", None, ref, now)
+            item = _find_open(data, kind, text)
+            if item is None:
+                return _new_item(data, kind, text, options, "open", None, ref, now)
+            item["asked"] += 1
+            item["last_asked"] = now
+            item["options"] = list(options) or item["options"]
+            item["ref"] = ref or item["ref"]
+            return item
 
     def resolve(self, item_id, status, answer=None, ref=None):
         """Set the status. An answered question is also kept as a decision."""
@@ -105,6 +115,8 @@ class Ledger:
         with self._change() as data:
             item = data["items"][item_id]
             repeated = item["status"] == "answered" and answer in (None, item["answer"])
+            if status == "answered" and item["kind"] == "question" and not repeated and not answer:
+                raise ValueError("an answered question needs an answer")
             item["status"] = status
             if answer is not None:
                 item["answer"] = answer
@@ -113,6 +125,10 @@ class Ledger:
             if status == "answered" and item["kind"] == "question" and not repeated:
                 _new_item(data, "decision", item["text"], (), "done", item["answer"], item["ref"], time.time())
             return item
+
+    def open_item(self, kind, text):
+        """The open item of this kind with this text, or None."""
+        return _find_open(self._read(), kind, text)
 
     def open_items(self):
         return [i for i in self._items() if i["status"] == "open"]

@@ -7,6 +7,7 @@
 # parts. It writes only the remote-tracking refs that `git fetch` updates (skip that with
 # --no-fetch) and, with --orchestrator, the session marker that turns the orchestrator hooks
 # on (the orchestrator launch command passes it; a plain run never marks a session).
+# --orchestrator also lists the open items of the repo's ledger (ledger.py).
 # --hooks-off removes the marker of the current session (CLAUDE_CODE_SESSION_ID).
 # It spends two GitHub API calls: one for
 # pull requests, one for issues and their Project Status, plus one `gh pr list` (and one
@@ -352,6 +353,20 @@ if [ -f "$PRIORITIES" ]; then
   fi
 else
   echo "PRIORITIES FILE: none yet"
+fi
+
+# Questions, requests and landings that still wait, from ledger.py. Fail soft.
+if [ "$MARK" = on ]; then
+  echo
+  echo "OPEN ITEMS"
+  (cd "$MAIN" && python3 -I "$SCRIPT_DIR/ledger.py" list --open --json 2>/dev/null) | python3 -I -c 'import json, sys, time
+items = json.load(sys.stdin)
+for i in items:
+    mins = int(max(0, time.time() - i["created"]) // 60)
+    age = "%dd" % (mins // 1440) if mins >= 1440 else "%dh" % (mins // 60) if mins >= 60 else "%dm" % mins
+    print("  %s %s %s" % (i["id"], age, " ".join(i["text"].split())[:100]))
+if not items:
+    print("  none")' 2>/dev/null || echo "  not read"
 fi
 
 echo

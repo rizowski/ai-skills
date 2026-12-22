@@ -106,6 +106,21 @@ class Items(Base):
             self.led.resolve("Q-99", "done")
         self.assertEqual(self.led.open_items(), [q])
 
+    def test_answered_question_needs_an_answer(self):
+        q = self.led.add("question", "Merge #12?")
+        for answer in (None, ""):
+            with self.assertRaises(ValueError):
+                self.led.resolve(q["id"], "answered", answer=answer)
+        self.assertEqual(self.led.find([]), [q])
+
+    def test_same_open_item_takes_new_options_and_ref(self):
+        self.led.add("question", "Which?", options=("a",), ref="#1")
+        kept = self.led.add("question", "Which?")
+        self.assertEqual((kept["options"], kept["ref"]), (["a"], "#1"))
+        new = self.led.add("question", "Which?", options=("b", "c"), ref="#2")
+        self.assertEqual((new["options"], new["ref"]), (["b", "c"], "#2"))
+        self.assertEqual(self.led.open_items(), [new])
+
     def test_due_after_four_hours(self):
         self.led.add("request", "Add dark mode", now=0)
         self.assertEqual(self.led.due(4 * 3600 - 1), [])
@@ -199,8 +214,10 @@ class Cli(Base):
                 if "--bogus" not in argv:
                     self.assertEqual(len(err.splitlines()), 1, err)
         self.run_cli("add", "question", "x")
-        code, _, err = self.run_cli("resolve", "Q-1", "closed")
-        self.assertEqual((code, len(err.splitlines())), (2, 1))
+        for argv in (("resolve", "Q-1", "closed"), ("resolve", "Q-1", "answered")):
+            code, _, err = self.run_cli(*argv)
+            self.assertEqual((code, len(err.splitlines())), (2, 1))
+        self.assertEqual(self.run_cli("list")[1], "Q-1 open: x\n")
 
 
 if __name__ == "__main__":
