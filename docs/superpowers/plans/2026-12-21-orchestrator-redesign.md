@@ -198,7 +198,7 @@ def test_second_instance_exits(self): ...   # exit code 0 within 2 s while the f
 
 **Files:** Modify `scripts/settings.py`, `scripts/test_settings.py`, `hooks/agent_guard.py`, `hooks/test_hooks.py`.
 
-**Interfaces — Produces:** `settings.resolve(role, merged) -> (skill or None, model)`, which replaces `handoff_for`. New default roles `orchestrator: "opus"` and `advisor: "fable"`, which must be Claude models. Any other role name in `"models"` is allowed and may use `handoff.name`.
+**Interfaces — Produces:** `settings.resolve(role, merged) -> (skill or None, model)`, which replaces `handoff_for`. New default roles `orchestrator: "opus"` and `advisor: "fable"`, which must be Claude models. Any other role name in `"models"` is allowed and may use `handoff.name`. The role `review` may use `handoff.name` too (approved by the user on 2026-12-22: the handoff worker goes before Sonnet for fix-round reviews). `prReview`, `escalation`, `oneWayDoor`, `fallback`, `orchestrator` and `advisor` stay Claude models.
 
 The guard requires a line `Role: <name>` in the first 5 lines of the prompt of every Agent start in a marked session. It denies, naming the exact fix, when the role is missing or unknown, when `model` differs from the role's model, or when the role is handed off and the prompt has no `Handoff failed: <reason>` line. It denies instead of rewriting the input, because auto mode can refuse a rewritten call. The worktree and fork rules stay. The rule about types that pin no model goes; the role covers it.
 
@@ -212,6 +212,10 @@ def test_missing_role_lists_roles(self):
 def test_handed_off_role(self):
     self.assertIn('load the skill "athena-handoff"', self.deny("Role: worker", model="sonnet"))
     self.assertIsNone(self.deny("Role: worker\nHandoff failed: needs MCP", model="sonnet"))
+def test_review_may_be_handed_off(self):      # models.review = "athena", handoff.name = "athena"
+    self.assertEqual(settings.resolve("review", self.merged), ("athena-handoff", "sonnet"))
+def test_full_review_stays_claude(self):
+    with self.assertRaises(settings.SettingsError): self.load({"models": {"prReview": "athena"}, "handoff": ATHENA})
 def test_custom_role(self):
     self.assertEqual(settings.resolve("docs", self.load({"models": {"docs": "haiku"}})), (None, "haiku"))
 ```
@@ -295,6 +299,7 @@ SKILL.md keeps: role, priorities file, launch, briefs, review gate, reporting, s
 - Record a request that is not finished in the same turn with `ledger.py add request`. Search `ledger.py find` before asking about something that may be settled.
 - Close a task when its landing closes. Reopen the same task, with details, for more work.
 - Every brief starts with `Role: <name>`.
+- Fix-round reviews go to the `review` role, handoff first. The one full review stays on `prReview`. An auth or security change gets a Claude review of every fix round.
 - To continue old work, start a fresh worktree from the PR branch or its `rescue/` branch.
 
 - [ ] **Step 1: Write failing tests** in `test_skill.py`: SKILL.md has at most 200 lines; every `<name>.py`, `<name>.sh` and `references/<name>.md` it names exists; no skill or reference file contains `Ask me to close`, `stop_watch` or `Run on Opus`; every hook command in `hooks.json` names an existing file.
@@ -306,7 +311,11 @@ SKILL.md keeps: role, priorities file, launch, briefs, review gate, reporting, s
 
 ### Task 9: The monorepo's gates (repo `Rizowskillc/the-monorepo`, own branch and PR)
 
-**Files:** Modify `.claude/hooks/lib.mjs`, `pr-ready-gate.mjs`, `finish-gate.mjs`, `docs/hooks.md`, and tests `__tests__/{lib,pr-ready-gate,finish-gate}.test.mjs`.
+The controller session does this task itself: that repo does not let workers edit `.claude/hooks`. Start from `origin/main`. Do not touch `__tests__/finish-gate.test.mjs`; another session has a PR open for it.
+
+**Files:** Modify `.claude/hooks/lib.mjs`, `pr-ready-gate.mjs`, `finish-gate.mjs`, `review-record.mjs` or `review-finish.mjs`, `docs/hooks.md`, and tests `__tests__/{lib,pr-ready-gate}.test.mjs`.
+
+**Handoff reviews (approved by the user on 2026-12-22):** a finished review by athena covers a fix-round range. Limits: it counts only for commits after a full Claude `/code-review` and `/simplify` of the PR, never as the only review; it is tied to its Kanzo task and the exact start and head shas; nobody can write one by hand, so the gate reads the proof from where athena posts it and not from a local file; a PR that changes auth or security code needs a Claude review of every fix round, and the small follow-up rule does not apply to its code lines; the minimum agent count of a large `/simplify` stays for Claude records. First find out what athena posts today and whether its author can be verified. If it cannot, stop and ask the user.
 
 **Interfaces — Produces:** `followUpLines(cwd, from, to, base) -> number | null` in `lib.mjs`, with the same skip list as Task 3; `diffLines` skips the same files. `missingReviews(head, records, isBase, isSmall, isFollowUp = () => false)`: a chain may start at a reviewed head `r` when `isFollowUp(r, head)` is true (`r` is an ancestor and `followUpLines` is under 150).
 
