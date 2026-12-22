@@ -243,7 +243,8 @@ def refresh(cwd, slug, now, prs=None):
         rows.append({"number": number, "title": pr["title"], "url": pr["url"], "blocker": word, "since": since,
                      "risk": rec.get("risk"), "draft": pr["draft"], "head": head, "slug": slug, "cwd": cwd,
                      "reviewed": reviewed, "held_by": rec.get("held_by"),
-                     "undone": pr["draft"] and rec.get("promoted") == head})
+                     "undone": pr["draft"] and rec.get("promoted") == head,
+                     "unknown": pr["mergeable"] == "UNKNOWN"})
     return rows
 
 
@@ -348,11 +349,28 @@ def _note_attempt(row, now, error=None, done=False):
             return
         if not old or old["head"] != row["head"]:
             old = {"head": row["head"], "at": now, "called": False, "error": None}
+        old["unknown"] = False
         called = bool(getattr(error, "from_ready_call", False))
         if error is not None and (called or not old["called"]):
             old["error"] = " ".join(str(error).split())[:200]
         old["called"] = old["called"] or called
         led.set_pr(row["number"], promote_failed=old)
+    except FAILURES as e:
+        print("pr_ready: #%d: %s" % (row["number"], e), file=sys.stderr)
+
+
+def _forget_attempt(row):
+    """A PR that is not ready starts over: the next failure is a first one.
+
+    One pass of UNKNOWN mergeable, which turns a ready row into "checks running", keeps it."""
+    try:
+        led = Ledger(row["cwd"])
+        old = led.pr(row["number"]).get("promote_failed")
+        if not old:
+            return
+        kept = (row["unknown"] and row["blocker"] == "checks running" and old["head"] == row["head"]
+                and not old.get("unknown"))
+        led.set_pr(row["number"], promote_failed=dict(old, unknown=True) if kept else None)
     except FAILURES as e:
         print("pr_ready: #%d: %s" % (row["number"], e), file=sys.stderr)
 
@@ -365,6 +383,8 @@ def promote(rows, now=None):
     promoted = []
     for row in rows:
         if row["blocker"] != "ready":
+            if row["draft"]:
+                _forget_attempt(row)
             continue
         step = _mark_ready if row["draft"] else _finish_label
         try:

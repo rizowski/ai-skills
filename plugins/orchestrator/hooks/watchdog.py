@@ -59,8 +59,8 @@ def repo_path(cwd, suffix):
 def run_sweep(cwd, parent):
     """Remove stale agent worktrees. A failure, such as a sweep without --stale, is ignored.
 
-    The sweep is never killed: its --budget ends it between two worktrees. When claude is gone
-    this only stops waiting for it."""
+    This hook never kills the sweep, and when claude is gone it only stops waiting for it. The
+    sweep's own --budget can still cut a removal short."""
     script = os.path.join(os.path.dirname(HERE), "scripts", "worktree_sweep.py")
     try:
         process = subprocess.Popen([sys.executable, "-I", script, "--stale", "1", "--apply", "--quiet",
@@ -138,6 +138,9 @@ def _threads(slug, number, before, after):
     after["threads_seen"] = seen
     if not moved:
         return None
+    # The read failed before, the counts were reported then, and nothing has moved since.
+    spoke = bool(before and before.get("threads_spoke")
+                 and (before["reviews"], before["threads"]) == (after["reviews"], after["threads"]))
     if seen is None and not after["threads"]:
         after["threads_seen"] = {}
         return None
@@ -145,11 +148,15 @@ def _threads(slug, number, before, after):
         heads = pr_watch.thread_heads(slug, number)
     except pr_ready.FAILURES + (TypeError,):
         after["threads_retry"] = True  # the counts speak for this poll, and the next one looks again
+        if spoke:
+            after["threads_spoke"] = True
         return None
     after["threads_seen"] = {name: head[0] for name, head in heads.items()}
     if seen is None:
         return None
     before["threads"] = after["threads"]
+    if spoke:
+        return None
     fresh = [name for name, (comment, mine, resolved) in heads.items()
              if not mine and not resolved and seen.get(name) != comment]
     if not fresh:
@@ -183,6 +190,9 @@ def _changes(state, slug, prs, unread, news):
     hits = [(int(reason.split()[0][1:]), code, reason) for code, reason in pr_watch.diff(quiet, new)
             if code in WAKE_CODES]
     spoken = {number for number, code, _ in hits if code == 11}
+    for number in spoken:
+        if new[number].get("threads_retry"):
+            new[number]["threads_spoke"] = True  # so the retry does not say the same thread again
     hits += [(number, 11, "#%d %s" % (number, "new unresolved thread" if kind == "thread"
                                       else "new reply in an unresolved thread"))
              for number, kind in threads.items() if number not in spoken]
@@ -196,7 +206,7 @@ def _changes(state, slug, prs, unread, news):
     state["snapshot"] = new
 
 
-def _put_back(led, rows, news):
+def _put_back(led, rows, now, news):
     """Say once that a PR which someone put back in draft will not be marked ready again."""
     for row in rows:
         number = row["number"]
@@ -205,7 +215,7 @@ def _put_back(led, rows, news):
         led.set_pr(number, told_draft=row["head"])
         text = ("#%d is back in draft after it was marked ready, and it will not be marked ready again "
                 "unless its review is recorded again (pr_ready.py reviewed): %s" % (number, row["url"]))
-        news.append(("%s %s %s" % (text, row["head"], row["since"]), text))
+        news.append(("%s %s" % (text, now), text))  # `told_draft` stops a repeat
 
 
 def _stuck_line(row, failed):
@@ -233,13 +243,14 @@ def _stalls(state, led, rows, prs, promoted, unread, now, news):
             if (not row["draft"] or row["undone"] or row["number"] in promoted
                     or not failed or failed["head"] != row["head"]):
                 continue
-            blocker, mark, since = STUCK, ("head", row["head"]), failed["at"]
+            blocker, mark, since = STUCK, ("at", failed["at"]), failed["at"]
         elif row["blocker"] in asked:
             continue
         else:
             blocker, mark, since = row["blocker"], ("since", row["since"]), row["since"]
         if not entry or entry["blocker"] != blocker or entry.get(mark[0]) != mark[1]:
-            entry = {"blocker": blocker, mark[0]: mark[1], "wait": STALL, "next": since + STALL}
+            entry = {"blocker": blocker, mark[0]: mark[1], "head": row["head"], "wait": STALL,
+                     "next": since + STALL}
         entry["unknown"] = False
         if now >= entry["next"]:
             if failed:
@@ -286,11 +297,11 @@ def _poll(state, now, news):
         by_number = {r["number"]: r for r in rows}
         promoted = pr_ready.promote(rows, now)
         for number in promoted:
-            row = by_number[number]
-            news.append(("%s %s %s" % (_promotion(row), row["head"], row["since"]), _promotion(row)))
+            text = _promotion(by_number[number])
+            news.append(("%s %s" % (text, now), text))  # the ledger's `promoted` stops a repeat
         _finished(led, prs, found, now, news)
         _changes(state, slug, prs, unread, news)
-        _put_back(led, rows, news)
+        _put_back(led, rows, now, news)
         _stalls(state, led, rows, prs, promoted, unread, now, news)
     return True
 

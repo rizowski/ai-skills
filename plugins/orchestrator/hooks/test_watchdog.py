@@ -379,6 +379,70 @@ class Ticks(Temp):
         self.assertEqual([self.tick(m) for m in (2, 60, 180, 600)], [[]] * 4)
         self.assertEqual(len(self.gh.writes()), 2)
 
+    def test_ready_and_put_back_are_said_again_after_a_new_review_of_the_same_head(self):
+        ready = ["#476 is ready to merge: %s" % URL]
+
+        def put_back(draft):
+            self.gh.prs[476] = node(476, draft=draft)
+
+        def review_again():
+            self.led.set_pr(476, promoted=None, told_draft=None)  # what `pr_ready.py reviewed` clears
+
+        self.reviewed()
+        self.assertEqual(self.tick(0), ready)
+        put_back(False)
+        self.tick(1)
+        put_back(True)
+        self.assertIn("back in draft", self.tick(10)[0])
+        review_again()
+        self.assertEqual(self.tick(20), ready)
+        put_back(False)
+        self.tick(21)
+        put_back(True)
+        self.assertIn("back in draft", self.tick(30)[0])
+        self.st = {"cwd": self.repo}  # a lost state says nothing again: the ledger remembers
+        self.assertEqual([self.tick(31), self.tick(32)], [[], []])
+        review_again()
+        self.assertEqual(self.tick(33), ready)
+        put_back(False)
+        self.st = {"cwd": self.repo}
+        self.assertEqual([self.tick(34), self.tick(35)], [[], []])
+
+    def test_the_stuck_draft_clock_restarts_after_the_pr_was_not_ready(self):
+        self.stuck_draft()
+        for minute in (1, 100, 200):
+            self.gh.prs[476] = node(476, checks="PENDING")
+            self.tick(minute)
+        self.gh.prs[476] = node(476)
+        self.assertEqual([self.tick(201), self.tick(260)], [[], []])
+        self.assertEqual(self.tick(261), [self.STUCK])
+
+    def test_a_stale_stall_entry_does_not_outlive_its_failed_attempt(self):
+        self.stuck_draft()
+        self.led.set_pr(476, promote_failed=None)  # another session saw it not ready, then failed again
+        self.assertEqual(self.tick(200), [])
+        self.assertEqual(self.tick(260), [self.STUCK])
+
+    def test_a_new_thread_wakes_once_when_its_first_read_failed(self):
+        self.quiet_pr()
+        self.tick()
+        self.threads_are(thread("T1", False), reviews=1)
+        with mock.patch.object(watchdog.pr_watch, "thread_heads", side_effect=RuntimeError("boom")):
+            self.assertEqual(self.tick(1), ["#476 new review: %s" % URL])
+            self.assertEqual(self.tick(2), [])
+        self.assertEqual([self.tick(3), self.tick(4)], [[], []])
+        self.threads_are(thread("T1", False, reply=2), reviews=2, mine=True)  # later news still counts
+        self.assertEqual(self.tick(5), ["#476 new reply in an unresolved thread: %s" % URL])
+
+    def test_a_reply_that_the_counts_did_not_report_is_reported_on_the_retry(self):
+        self.quiet_pr()
+        self.threads_are(thread("T1", True), reviews=1, mine=True)
+        self.tick()
+        self.threads_are(thread("T1", False, reply=2), reviews=2, mine=True)
+        with mock.patch.object(watchdog.pr_watch, "thread_heads", side_effect=RuntimeError("boom")):
+            self.assertEqual(self.tick(1), [])
+        self.assertEqual(self.tick(2), ["#476 new reply in an unresolved thread: %s" % URL])
+
     def test_gh_failure_is_quiet_until_the_tenth(self):
         self.gh.fail.add("search")
         self.assertEqual([bool(self.tick(m)) for m in range(10)], [False] * 9 + [True])
