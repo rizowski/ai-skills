@@ -6,7 +6,7 @@ settings (scripts/settings.py) name the model of each role. Denies when:
   - subagent_type is "fork"
   - the main session gives no `Role:` line. A start by a subagent (the input has `agent_id`)
     needs none, because skills such as /code-review start their own agents there
-  - the role is unknown, or two `Role:` lines differ
+  - the role is unknown (main session only), or two `Role:` lines differ
   - `model` is missing, or is not the role's model (the Agent alias of its family: a
     setting of "claude-opus-5-6" wants "opus")
   - the role is handed off and the first 5 lines have no `Handoff failed: <reason>` line
@@ -14,7 +14,8 @@ settings (scripts/settings.py) name the model of each role. Denies when:
   - the agent type is in `writing_agents` (config) and `isolation` is not "worktree",
     unless its prompt starts with "Read-only" or "Change nothing" (after any `Role:`,
     `Handoff failed:` and blank lines)
-A role line that is present is checked in a subagent's start too. All problems of one start
+In a subagent's start, a `Role:` line counts only when its whole value is a known role; any
+other such line is prose and is ignored. The main session is strict. All problems of one start
 are in one deny text, each with its fix. The input is never rewritten, because auto mode can
 refuse a rewritten call. A broken settings file denies a main-session start with the file
 and the problem; a subagent's start is then checked only for fork and worktree.
@@ -83,6 +84,8 @@ def role_reasons(ti, merged, subagent):
     """Problems with the role, the model and the handoff of one start."""
     model = ti.get("model")
     written, failed = header(str(ti.get("prompt") or ""))
+    if subagent:  # skills write prose such as "Role: You are a reviewer" there
+        written = [w for w in written if role_name(w, merged)]
     named = {role_name(w, merged) or w for w in written}
     role = role_name(written[0], merged) if len(named) == 1 else None
     reasons = handoff_name_reason(model, role, merged)

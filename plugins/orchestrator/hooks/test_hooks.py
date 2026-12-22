@@ -211,11 +211,19 @@ class AgentGuard(Base):
         self.assertIn("Role: <", self.deny("Your Role: review", model="sonnet"))
 
     def test_unknown_role(self):
-        for extra in ({}, {"agent_id": "a1"}):
-            reason = self.deny("Role: builder", model="sonnet", **extra)
-            self.assertIn('unknown role "builder"', reason)
-            self.assertIn("worker sonnet", reason)
+        reason = self.deny("Role: builder", model="sonnet")
+        self.assertIn('unknown role "builder"', reason)
+        self.assertIn("worker sonnet", reason)
         self.assertIn('unknown role ""', self.deny("Role:", model="sonnet"))
+
+    def test_subagent_role_line_counts_only_for_a_known_role(self):
+        for prompt in ("Role: You are a security reviewer", "Role: builder", "Role:",
+                       "Role: worker (fix round)", "Role: a reviewer\nRole: a critic"):
+            self.assertIsNone(self.deny(prompt, agent_id="a1"), prompt)
+        prose = "Role: You are a security reviewer\nRole: review"
+        self.assertIsNone(self.deny(prose, model="sonnet", agent_id="a1"))
+        self.assertIn('role "review" uses model "sonnet"', self.deny(prose, model="opus", agent_id="a1"))
+        self.assertIn("2 different `Role:` lines", self.deny("Role: review\nRole: fix", agent_id="a1"))
 
     def test_two_different_role_lines_denied(self):
         self.assertIsNone(self.deny("Role: review\nrole: review", model="sonnet"))
