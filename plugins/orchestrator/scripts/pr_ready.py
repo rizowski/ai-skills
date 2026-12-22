@@ -140,7 +140,7 @@ def _is_on_base(root, base_ref, commit):
 
     Not found when the base changed the same lines later. A git failure raises."""
     p = _git(root, "--attr-source=%s" % base_ref, "merge-tree", "--write-tree", base_ref, commit)
-    if p.returncode == 1:
+    if p.returncode == 1 and p.stdout:  # without output it is a missing commit or ref
         return False  # a conflict; its tree can equal the base's, which keeps its own binary or `-merge` file
     if p.returncode != 0:
         raise RuntimeError("git merge-tree failed")

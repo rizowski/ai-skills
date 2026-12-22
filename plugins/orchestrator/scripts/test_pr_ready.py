@@ -190,11 +190,12 @@ class Covers(Temp):
 
         def broken(cmd, *a, **kw):
             if "merge-tree" in cmd:
-                return subprocess.CompletedProcess(cmd, 128, b"", b"boom")
+                return subprocess.CompletedProcess(cmd, code, b"", b"boom")
             return real(cmd, *a, **kw)
         self.assertTrue(self.covers(head))
-        with mock.patch.object(pr_ready.subprocess, "run", broken):
-            self.assertIsNone(self.covers(head))
+        for code in (128, 1):  # git exits 1 without output for a missing commit
+            with mock.patch.object(pr_ready.subprocess, "run", broken):
+                self.assertIsNone(self.covers(head), code)
 
     def test_a_branch_cannot_mark_its_own_files_generated(self):
         head = commit(self.repo, {".gitattributes": "*.py linguist-generated=true\n", "more.py": lines(200)})
