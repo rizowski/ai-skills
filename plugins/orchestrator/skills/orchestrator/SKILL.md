@@ -191,6 +191,36 @@ and in memory too, because a worker may not load them.
 For an investigation, tell the worker to change nothing and to report the answer first, a
 few specific facts (ids, times, file and line), what it did not verify, and the next step.
 
+## When I correct the code
+
+A code correction is when I say that code a worker wrote is wrong, or when I change it
+myself. Fixing that one place is not enough. Add a guard, so the same mistake cannot come
+back without someone seeing it. Do this without waiting for me to ask.
+
+Use the first guard in this list that can catch the mistake:
+
+1. **A test or a lint rule.** This is the goal: a check that a machine runs and that
+   fails on the mistake. Use the project's own test runner and linter, and its own way to
+   add a rule. The check must fail on the old code and pass on the corrected code. Tell
+   the worker to show both runs. A test and a lint rule rank the same: pick the one that
+   catches the mistake closest to where it is written.
+2. **A manual verification step.** Use this only when no test or lint rule can catch the
+   mistake, for example a fault that shows only in the running app. Write the step down
+   where the project keeps its verification steps: what to start, what to do, and what
+   must not happen. A worker then starts the app and runs the step before it reports.
+3. **A line in the project's `CLAUDE.md`.** This is the last choice, because nothing
+   enforces it. Use it only when neither of the first two can work. Write the rule and
+   the reason for it.
+
+- Queue the guard as worker work, like any other task (see "Rules"). If the PR of the
+  correction is still open, the guard ships in that PR. If not, it gets its own PR.
+- Add one guard, at the highest level that works. Do not also add the lower ones.
+- In your report, name the guard and its level. If it is not level 1, say in one sentence
+  why a test or a lint rule could not catch the mistake.
+- If the project's own instructions set a stricter rule for corrections, follow that rule.
+- A correction to how you work with me (how you report, what you ask) is not a code
+  correction. This section does not cover it.
+
 ## Tracking work
 
 Tasks live in a tracker, not in your head and not in the priorities file.
