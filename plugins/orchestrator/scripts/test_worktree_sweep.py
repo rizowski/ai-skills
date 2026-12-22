@@ -1655,6 +1655,49 @@ class StaleReviewTest(StaleFixture):
         out = self.apply()
         self.assertFalse(os.path.exists(tree), out)
 
+    def assert_submodule_change_kept(self, tree):
+        self.old(tree)
+        self.assert_kept(tree, "a submodule entry was changed: lib")
+        self.assertFalse(self.exists("rescue/agent-a1"))
+
+    def bump(self, tree):
+        git(tree, "update-index", "--cacheinfo", f"160000,{'1' * 40},lib")
+
+    def test_staged_submodule_pointer_keeps(self):
+        tree = self.submodule_tree()
+        self.bump(tree)
+        self.assert_submodule_change_kept(tree)
+
+    def test_pointer_bump_left_staged_by_a_soft_reset_keeps(self):
+        tree = self.submodule_tree()
+        self.bump(tree)
+        git(tree, "commit", "-q", "-m", "bump")
+        git(tree, "reset", "-q", "--soft", "HEAD~1")
+        self.assert_submodule_change_kept(tree)
+
+    def test_submodule_entry_removed_from_the_index_keeps(self):
+        tree = self.submodule_tree()
+        git(tree, "rm", "-q", "--cached", "lib")
+        self.assert_submodule_change_kept(tree)
+
+    def test_deleted_submodule_folder_keeps(self):
+        tree = self.submodule_tree()
+        os.rmdir(os.path.join(tree, "lib"))
+        self.assert_submodule_change_kept(tree)
+
+    def test_staged_pointer_that_status_is_told_to_ignore_keeps(self):
+        tree = self.submodule_tree()
+        git(self.main, "config", "submodule.lib.ignore", "all")
+        git(self.main, "config", "diff.ignoreSubmodules", "all")
+        self.bump(tree)
+        self.assert_submodule_change_kept(tree)
+
+    def test_deleted_submodule_folder_that_status_is_told_to_ignore_keeps(self):
+        tree = self.submodule_tree()
+        git(self.main, "config", "diff.ignoreSubmodules", "all")
+        os.rmdir(os.path.join(tree, "lib"))
+        self.assert_submodule_change_kept(tree)
+
     # 4. A removal that fails.
 
     def read_only_junk(self, tree):

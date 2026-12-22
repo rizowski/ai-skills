@@ -89,7 +89,8 @@ existing reflog cannot be read, the tree stays.
   - An untracked .env* or database file, or a file in a folder with such a name, is left out
     of the rescue when it equals the main copy; a different one, or an edited tracked one,
     keeps the tree.
-  - A submodule folder that is not empty keeps the tree, initialized or not.
+  - A submodule folder that is not empty keeps the tree, initialized or not, and so does a
+    changed, added or deleted submodule entry.
   - The tree stays during a rebase, merge, cherry-pick, revert or bisect, with a nested git
     repo or submodule, with assume-unchanged or skip-worktree files, with staged content that
     neither HEAD nor the file has, or with unmerged files.
@@ -862,6 +863,17 @@ def fingerprint(path, rel):
         return None, os.stat(full).st_mtime
 
 
+def gitlinks(listing, oid_field):
+    """{path: object id} of the submodule entries (mode 160000) in `ls-files -s -z` or
+    `ls-tree -r -z` output, whose object id is the field at `oid_field` before the tab."""
+    links = {}
+    for entry in listing.split("\0"):
+        meta, _, rel = entry.partition("\t")
+        if meta.startswith("160000 "):
+            links[rel] = meta.split()[oid_field]
+    return links
+
+
 def inspect(main, path, head, allow):
     """What a removal of the tree would have to save. Raise Keep when it cannot all be saved.
     The slow look for a nested repo is not part of it: see no_nested_repo.
@@ -882,15 +894,22 @@ def inspect(main, path, head, allow):
         if entry and (entry[0] == "S" or entry[0].islower()):
             raise Keep(f"index flags hide changes (assume-unchanged or skip-worktree): {entry[2:]}")
 
+    # A rescue commit cannot keep a submodule entry: the folder has no file to add. The entries
+    # are compared here, because settings can hide a submodule from git status.
+    staged_links = gitlinks(must(path, "ls-files", "-s", "-z"), 1)
+    head_links = gitlinks(must(path, "ls-tree", "-r", "-z", "--full-tree", head), 2)
+    links = sorted({*staged_links, *head_links})
+    for rel in links:
+        if staged_links.get(rel) != head_links.get(rel):
+            raise Keep(f"a submodule entry was changed: {rel}")
     # git status lists nothing inside a submodule folder that was never initialized.
-    for entry in must(path, "ls-files", "-s", "-z").split("\0"):
-        meta, _, rel = entry.partition("\t")
+    for rel in staged_links:
         full = os.path.join(path, rel)
-        if meta.startswith("160000 ") and os.path.isdir(full) and os.listdir(full):
+        if os.path.isdir(full) and os.listdir(full):
             raise Keep(f"submodule folder is not empty: {rel}")
 
     status = must(path, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching",
-                  "--no-renames")
+                  "--no-renames", "--ignore-submodules=none")
     save, left_out, ignored, force = [], [], [], False
     for entry in status.split("\0"):
         if not entry:
@@ -900,6 +919,8 @@ def inspect(main, path, head, allow):
             ignored.append(rel)
             continue
         force = True
+        if rel.rstrip("/") in links:
+            raise Keep(f"a submodule entry was changed: {rel}")
         if xy in UNMERGED:
             raise Keep(f"unmerged files (a conflict): {rel}")
         if xy[0] in "AMT" and xy[1] != " ":
