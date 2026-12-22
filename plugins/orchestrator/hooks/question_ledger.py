@@ -2,10 +2,10 @@
 """PreToolUse, PostToolUse and PostToolUseFailure hook on AskUserQuestion: keep every question.
 
 Pre saves each question as open in the ledger (scripts/ledger.py). Post resolves the
-questions that have an answer: an answer that starts with "work on it", "file it" or "drop it"
-sets working, filed or dropped, any other one answered. A dialog that times out, is closed or gets no Post event
-therefore leaves its questions open. Subagents do not ask the user, so their calls are
-ignored. Config key to switch it off: "question_ledger": false.
+questions that have an answer. On a re-ask only (the same text was asked before), an answer
+that starts with "work on it", "file it" or "drop it" sets working, filed or dropped; every
+other answer sets answered. A dialog that times out, is closed or gets no Post event leaves
+its questions open. Subagents do not ask the user, so their calls are ignored. Config key to switch it off: "question_ledger": false.
 """
 
 import os
@@ -67,7 +67,7 @@ def main():
         if item is None:
             continue
         if question in answers:
-            choice = CHOICE.match(answers[question])
+            choice = item["asked"] > 1 and CHOICE.match(answers[question])
             status = CHOICES[choice.group(1).lower()] if choice else "answered"
             led.resolve(item["id"], status, answer=answers[question])
         else:

@@ -90,6 +90,7 @@ class Questions(RepoBase):
 
     def chosen(self, question, label):
         self.pre(question)
+        self.pre(question)  # asked again: only then are the choices offered
         self.post({"answers": {question: label}})
         item = [i for i in self.led.find([]) if i["kind"] == "question"][0]
         self.assertEqual(item["answer"], label)
@@ -106,6 +107,12 @@ class Questions(RepoBase):
     def test_drop_it_drops_it(self):
         self.assertEqual(self.chosen("A?", "Drop It"), "dropped")
         self.assertEqual(self.answers(), {})
+
+    def test_first_answer_is_never_a_choice(self):
+        self.pre("What about the legacy flag?")
+        self.post({"answers": {"What about the legacy flag?": "Drop it"}})
+        self.assertEqual([i["status"] for i in self.led.find([]) if i["kind"] == "question"], ["answered"])
+        self.assertEqual(self.answers(), {"What about the legacy flag?": "Drop it"})
 
     def test_other_answers_stay_answered(self):
         for n, label in enumerate(("Work on the API first", "Work on items", "Do not drop it")):
