@@ -27,11 +27,11 @@ The plugin never merges, deploys, migrates or force pushes. User-made worktrees 
 
 ## Rules
 
-**Ready.** Each PR has one blocker, computed from live data in this order: `conflict`, `checks failing`, `needs review`, `held by #N`, `held by question Q-N`, `checks running`, else `ready`. A hold can name only a PR or a ledger question, so it clears by itself and no free-text reason can go stale. Each blocker carries its age. Only a PR with a recorded review is ever marked ready, so the user's own drafts never change.
+**Ready.** Each PR has one blocker, computed from live data in this order: `conflict`, `checks failing`, `put back in draft`, `needs review`, `held by #N`, `held by question Q-N`, `checks running`, else `ready`. A hold can name only a PR or a ledger question, so it clears by itself and no free-text reason can go stale. Each blocker carries its age. Only a PR with a recorded review is ever marked ready, so the user's own drafts never change.
 
 **Follow-up** *(my call on the limit)*. After a recorded review, new commits need no review while their changed lines total under 150. Commits already on the base branch, generated files, lock files and `*.md` do not count. When the agent changes behavior in fewer lines, it runs `rework`, which clears the review. After a rebase the review stands if the PR's whole diff is unchanged.
 
-**Stalled** *(my call)*. A PR with the same blocker for 60 minutes wakes the session; repeats back off to 4 hours.
+**Stalled** *(my call)*. A PR with the same blocker for 60 minutes wakes the session; repeats back off to 4 hours. A draft that never had a recorded review is reported at most 3 times for the same head in one session. A PR held by one that is ready and out of draft is not reported.
 
 **Questions.** A question is saved when it is asked and resolved when it is answered, so a timeout, a crash or a closed session leaves it open. The timeout setting stays at 60s *(my call)*: with `never`, one unanswered question would stop all other work. The agent is told not to assume the answer. Open items come back at launch, and after 4 hours *(my call)* the next stop is blocked until they are asked. Code catches questions; the agent must record unfinished requests itself, because code cannot tell reliably whether a request is finished.
 

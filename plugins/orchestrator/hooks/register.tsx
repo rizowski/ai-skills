@@ -340,7 +340,7 @@ export const register: Register = (on, options) => {
     }
     void $.ui.open({ id: PANE, title: TITLE }).catch(() => undefined)
     // Awaited: a read left running when this hook returns is cut short with the dispatch. The PRs
-    // are read from a timer, so the session never waits for GitHub here.
+    // are read from a timer, so the session does not wait for them. It does wait for a `github` task source.
     await readLocal($)
     try {
       $.clock.after(0, () => void readPrs($))

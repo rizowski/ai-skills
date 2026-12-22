@@ -221,7 +221,7 @@ RESCUES=$(git -C "$MAIN" for-each-ref --sort=-refname --sort=-committerdate --fo
 if [ -n "$RESCUES" ]; then
   total=$(printf '%s\n' "$RESCUES" | wc -l | tr -d ' ')
   newest=$(printf '%s\n' "$RESCUES" | head -n 3 | paste -sd, - | sed 's/,/, /g')
-  echo "  rescued work: $total rescue/* branches (newest: $newest); look with: git show --stat $(printf '%s\n' "$RESCUES" | head -n 1)"
+  echo "  rescued work: $total rescue/* branches (newest: $newest); look with: git show --stat $(printf '%s\n' "$RESCUES" | head -n 1), and look for secrets before you push one"
 fi
 
 # One-line count of waiting items with no activity (followups.py). Fail soft; 25 s limit.

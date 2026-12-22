@@ -144,7 +144,7 @@ class Marker(Base):
         self.assertIn("4 rescue/* branches", line)
         self.assertIn("rescue/agent-a4, rescue/agent-a3, rescue/agent-a2", line)
         self.assertNotIn("rescue/agent-a1", out.stdout)  # not listed as unpushed work either
-        self.assertIn("git show --stat rescue/agent-a4", line)
+        self.assertIn("git show --stat rescue/agent-a4, and look for secrets before you push", line)
 
     def test_sweep_sh_reports_timeout(self):
         # A slow fake sweep and a short limit: the real time limit (timeout, gtimeout or the

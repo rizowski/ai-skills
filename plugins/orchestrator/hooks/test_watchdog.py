@@ -105,10 +105,53 @@ class Ticks(Temp):
         self.gh.prs[476] = node(476, draft=False)
         self.assertEqual(self.tick(1), [])
 
-    def test_stalled_draft_wakes_and_backs_off(self):
+    def test_a_stall_wakes_and_backs_off(self):
+        self.reviewed()
+        self.gh.prs[476] = node(476, checks="PENDING")
         self.tick()
-        wakes = [m for m in (59, 60, 61, 180, 181, 419, 420, 659, 660) if self.tick(m)]
-        self.assertEqual(wakes, [60, 180, 420, 660])  # 60, 120, then capped at 240
+        wakes = [m for m in (59, 60, 61, 180, 181, 419, 420, 659, 660, 900) if self.tick(m)]
+        self.assertEqual(wakes, [60, 180, 420, 660, 900])  # 60, 120, then capped at 240
+
+    LATER = (59, 60, 61, 180, 420, 660, 900, 5000)
+
+    def test_a_draft_that_was_never_reviewed_is_reported_three_times_per_head(self):
+        self.tick()
+        self.assertEqual([m for m in self.LATER if self.tick(m)], [60, 180, 420])
+        self.gh.prs[476] = node(476, sha="b" * 40)
+        self.assertEqual([m for m in (5001, 5060, 5061, 5181, 5421, 5661, 9000) if self.tick(m)], [5061, 5181, 5421])
+
+    def test_another_blocker_of_the_same_head_does_not_start_the_three_reports_again(self):
+        self.tick()
+        self.assertTrue(self.tick(60) and self.tick(180))
+        self.gh.prs[476] = node(476, checks="FAILURE")
+        self.assertEqual(self.tick(200), ["#476 check failed: %s" % URL])
+        self.assertEqual([m for m in (260, 380, 620, 860) if self.tick(m)], [260])
+
+    def test_a_draft_that_was_reviewed_once_is_reported_without_a_limit(self):
+        self.led.set_pr(476, ever_reviewed=True)  # what `pr_ready.py reviewed` leaves after a rework
+        self.tick()
+        self.assertEqual([m for m in self.LATER if self.tick(m)], [60, 180, 420, 660, 900, 5000])
+
+    def held_by_477(self, **fields):
+        self.reviewed(held_by=477)
+        self.led.set_pr(477, reviewed=SHA, head=SHA, head_since=0)
+        self.gh.prs[477] = node(477, **{"draft": False, **fields})
+
+    def test_a_pr_held_by_a_pr_that_waits_for_the_user_never_stalls(self):
+        self.held_by_477()
+        self.assertEqual([self.tick(m) for m in (0, 60, 300, 600)], [[]] * 4)
+        self.gh.prs[477] = node(477, draft=False, mergeable="UNKNOWN")
+        self.assertEqual(self.tick(601), [])  # one pass of UNKNOWN is not an old stall
+        self.gh.prs[477] = node(477, draft=False)
+        self.assertEqual(self.tick(602), [])
+        self.gh.prs[477] = node(477, draft=False, checks="PENDING")
+        self.assertEqual([self.tick(m) for m in (603, 661)], [[], []])
+        self.assertIn("#476 is stalled: held by #477", self.tick(662)[0])
+
+    def test_a_pr_held_by_a_pr_that_is_not_ready_stalls(self):
+        self.held_by_477(checks="PENDING")
+        self.tick()
+        self.assertIn("#476 is stalled: held by #477 for 1h: %s" % URL, self.tick(60))
 
     def test_stall_line_names_the_pr_blocker_and_age(self):
         self.gh.prs[477] = node(477, mergeable="CONFLICTING")
@@ -257,6 +300,33 @@ class Ticks(Temp):
         self.assertEqual(self.tick(1), ["#476 check failed: %s" % URL])
         self.gh.prs[476] = node(476, draft=False, mergeable="CONFLICTING")
         self.assertEqual(self.tick(2), ["#476 has a merge conflict: %s" % URL])
+
+    def test_a_pr_that_is_bad_when_first_seen_wakes_once(self):
+        self.quiet_pr()
+        self.tick()
+        url = URL.replace("476", "477")
+        self.gh.prs[477] = node(477, checks="FAILURE", mergeable="CONFLICTING")
+        self.assertEqual(self.tick(1), ["#477 has a merge conflict: %s" % url, "#477 check failed: %s" % url])
+        self.assertEqual([self.tick(2), self.tick(20)], [[], []])
+        self.gh.prs[477] = node(477, checks="PENDING")
+        self.assertEqual(self.tick(30), [])
+        self.gh.prs[477] = node(477, checks="FAILURE")
+        self.assertEqual(self.tick(31), ["#477 check failed: %s" % url])  # another failure of the same head
+
+    def test_the_first_poll_of_a_session_is_quiet_also_when_it_finds_no_pr(self):
+        bad = self.gh.prs.pop(476)
+        self.assertEqual(self.tick(), [])
+        bad.update(node(476, checks="ERROR"))
+        self.gh.prs[476] = bad
+        other = {"cwd": self.repo}
+        self.assertEqual(watchdog.tick(other, 100000), [])  # its first poll
+        self.assertEqual(self.tick(1), ["#476 check failed: %s" % URL])
+
+    def test_a_healthy_pr_is_no_news_when_first_seen(self):
+        self.quiet_pr()
+        self.tick()
+        self.gh.prs[477] = activity(node(477), comments=2, reviews=1)
+        self.assertEqual(self.tick(1), [])
 
     def test_push_green_and_ready_for_review_do_not_wake(self):
         self.gh.prs[476] = node(476, checks="PENDING")
@@ -653,31 +723,45 @@ class SweepForReal(unittest.TestCase):
 
 
 class HookCommand(unittest.TestCase):
+    """Every command of hooks.json. Python exits 2 for a missing file, and 2 blocks a tool call or a stop."""
+
     def setUp(self):
         with open(os.path.join(HERE, "hooks.json")) as f:
-            found = [h for group in json.load(f)["hooks"]["Stop"] for h in group["hooks"]
-                     if "watchdog.py" in h["command"]]
-        (self.hook,) = found
+            self.hooks = [h for groups in json.load(f)["hooks"].values() for group in groups for h in group["hooks"]]
 
-    def run_command(self, root):
-        return subprocess.run(["/bin/sh", "-c", self.hook["command"]], input="{}", capture_output=True, text=True,
+    def run_command(self, hook, root):
+        return subprocess.run(["/bin/sh", "-c", hook["command"]], input="{}", capture_output=True, text=True,
                               env=dict(os.environ, CLAUDE_PLUGIN_ROOT=root), timeout=20)
 
-    def test_a_missing_script_does_not_wake(self):
+    def test_a_missing_script_does_not_block(self):
         with tempfile.TemporaryDirectory() as gone:
-            out = self.run_command(os.path.join(gone, "removed by an update"))
-        self.assertEqual((out.returncode, out.stderr), (0, ""))
+            for hook in self.hooks:
+                with self.subTest(command=hook["command"]):
+                    out = self.run_command(hook, os.path.join(gone, "removed by an update"))
+                    self.assertEqual((out.returncode, out.stdout, out.stderr), (0, "", ""))
 
-    def test_a_present_script_runs_with_its_own_exit_code(self):
-        with tempfile.TemporaryDirectory() as root:
-            os.makedirs(os.path.join(root, "with space", "hooks"))
-            with open(os.path.join(root, "with space", "hooks", "watchdog.py"), "w") as f:
-                f.write("import sys\nsys.stderr.write(sys.stdin.read())\nsys.exit(2)\n")
-            out = self.run_command(os.path.join(root, "with space"))
-        self.assertEqual((out.returncode, out.stderr), (2, "{}"))
+    def test_a_present_script_keeps_its_arguments_stdin_and_exit_code(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.join(tmp, "with space")
+            os.makedirs(os.path.join(root, "hooks"))
+            for name in os.listdir(HERE):
+                if name.endswith(".py"):
+                    with open(os.path.join(root, "hooks", name), "w") as f:
+                        f.write("import os, sys\nprint(os.path.basename(sys.argv[0]), *sys.argv[1:])\n"
+                                "sys.stderr.write(sys.stdin.read())\nsys.exit(2)\n")
+            ran = []
+            for hook in self.hooks:
+                with self.subTest(command=hook["command"]):
+                    out = self.run_command(hook, root)
+                    self.assertEqual((out.returncode, out.stderr), (2, "{}"))
+                    ran.append(out.stdout.strip())
+        self.assertEqual(sorted(ran), ["agent_guard.py", "due_gate.py"] + ["question_ledger.py"] * 3
+                         + ["report_check.py", "watchdog.py", "worker_limits.py", "worker_limits.py",
+                            "worker_limits.py --pre"])
 
     def test_the_time_limit_matches_the_script(self):
-        self.assertEqual((self.hook["timeout"], self.hook["asyncRewake"]), (watchdog.HOOK_TIMEOUT, True))
+        (hook,) = [h for h in self.hooks if "watchdog.py" in h["command"]]
+        self.assertEqual((hook["timeout"], hook["asyncRewake"]), (watchdog.HOOK_TIMEOUT, True))
 
 
 class SessionPid(unittest.TestCase):
@@ -778,6 +862,19 @@ class Process(Temp):
         git(self.repo, "remote", "remove", "origin")
         self.assertEqual(self.quiet_exit(self.start()), "")
         self.assertFalse(os.path.exists(self.lock))
+
+    def test_does_nothing_for_a_remote_that_is_not_github(self):
+        open(self.down, "w").close()  # gh knows no such host, so every poll would fail
+        for url in ("https://gitlab.com/acme/widgets.git", "git@bitbucket.org:acme/widgets.git", "../origin.git"):
+            git(self.repo, "remote", "set-url", "origin", url)
+            self.assertEqual(self.quiet_exit(self.start()), "", url)
+        self.assertFalse(os.path.exists(self.lock))
+
+    def test_every_form_of_a_github_remote_counts(self):
+        for url in ("https://github.com/acme/widgets.git", "git@github.com:acme/widgets.git",
+                    "ssh://git@github.com/acme/widgets", "git@github.com-work:acme/widgets.git"):
+            git(self.repo, "remote", "set-url", "origin", url)
+            self.assertTrue(watchdog.on_github(self.repo), url)
 
     def test_config_switches_it_off_under_both_names(self):
         for key in ("watchdog", "stop_watch"):

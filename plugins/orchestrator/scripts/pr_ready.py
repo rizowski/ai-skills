@@ -248,14 +248,16 @@ def _forget_rows(cwd):
         print("pr_ready: the saved rows were not removed: %s" % e, file=sys.stderr)
 
 
-def refresh(cwd, slug, now, prs=None):
+def refresh(cwd, slug, now, prs=None, marks_blocked=True):
     """One row per open PR of the user, from live data. A failed `gh` search raises.
 
     `prs` is the answer of pr_watch.fetch(slug, []) when the caller already has it.
     A row is {number, title, url, blocker, since, risk, draft}, plus what promote() checks.
     `undone` is true for a draft that was already marked ready, at any head: promote() leaves it.
     The record of a PR out of draft gets `was_blocked` when something is wrong with it, for
-    ready_again(). "checks running" is not wrong, and neither is a review or a hold that could not be read."""
+    ready_again(). `status` runs without the watchdog's lock, so its answer can be older than a repair
+    that was already reported: it passes marks_blocked=False. "checks running" is not wrong, and
+    neither is a review or a hold that could not be read."""
     cwd = os.path.abspath(cwd)
     prs = pr_watch.fetch(slug, []) if prs is None else prs
     led = Ledger(cwd)
@@ -290,7 +292,7 @@ def refresh(cwd, slug, now, prs=None):
             word = PUT_BACK
         elif not pr["draft"]:
             is_known = is_judged if word == "needs review" else is_hold_read or not word.startswith("held by")
-            if word not in ("ready", "checks running") and is_known:
+            if marks_blocked and word not in ("ready", "checks running") and is_known:
                 found["was_blocked"] = True
             if rec.get("reviewed") and not rec.get("promoted"):
                 found.update(promoted=head, promoted_at=0)  # out of draft by another way: also kept if put back
@@ -525,8 +527,8 @@ def _own_commit(cwd, number, sha):
 
 def _reviewed(cwd, led, args):
     full = _own_commit(cwd, args.number, args.head)
-    led.set_pr(args.number, reviewed=full, risk=args.risk or None, promoted=None, promoted_at=None,
-               promote_failed=None, told_draft=None)
+    led.set_pr(args.number, reviewed=full, ever_reviewed=True, risk=args.risk or None, promoted=None,
+               promoted_at=None, promote_failed=None, told_draft=None)
 
 
 def _rework(led, number):
@@ -582,7 +584,7 @@ def main(argv=None):
             now = time.time()
             rows = None if args.max_age is None else saved_rows(cwd, now, args.max_age)
             if rows is None:
-                rows = refresh(cwd, pr_watch.repo_slug(None), now)
+                rows = refresh(cwd, pr_watch.repo_slug(None), now, marks_blocked=False)
             if args.json:
                 print(json.dumps(rows))
             else:

@@ -32,7 +32,7 @@ The watchdog runs `--stale 1 --apply` at most once an hour for each repo, so you
 
 Unsaved work is kept first. Uncommitted files go into a commit on the local branch `rescue/<folder>`, and when that name is taken, on `rescue/<folder>-2` and so on. When only unpushed commits are left, that branch points at them. Nothing is pushed. A tree stays when its work cannot be kept that way: for example an `.env*` or database file that differs from the copy in the main checkout, an ignored file that is not junk, a nested repo, a submodule with files, or a rebase or merge in progress. Run the command without `--apply` to see the reason for each tree.
 
-To continue rescued work, look at it with `git show --stat rescue/<folder>`, then start a fresh worktree from that branch with `git worktree add -b <new branch> <path> rescue/<folder>`. The launch sweep prints how many `rescue/*` branches exist. Delete such a branch only when its work is merged or I say so.
+To continue rescued work, look at it with `git show --stat rescue/<folder>`, then start a fresh worktree from that branch with `git worktree add -b <new branch> <path> rescue/<folder>`. A rescue commit can hold a secret in a file that nobody ignored. Before you push work from such a branch, look for secrets in the files that `git show --stat` lists. The launch sweep prints how many `rescue/*` branches exist. Delete such a branch only when its work is merged or I say so.
 
 ### General sweep
 

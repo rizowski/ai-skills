@@ -97,7 +97,8 @@ class Ledger:
     def add(self, kind, text, options=(), ref=None, now=None):
         """A new open item, or the open item that already has this text (see _find_open).
 
-        That item keeps its kind and takes the new options and ref when they are not empty."""
+        That item keeps its kind and takes the new options and ref when they are not empty. The options
+        that it had at first stay in `first_options`."""
         if kind not in PREFIXES:
             raise ValueError("unknown kind %r" % kind)
         now = time.time() if now is None else now
@@ -107,6 +108,7 @@ class Ledger:
                 return _new_item(data, kind, text, options, "open", None, ref, now)
             item["asked"] += 1
             item["last_asked"] = now
+            item.setdefault("first_options", item["options"])
             item["options"] = list(options) or item["options"]
             item["ref"] = ref or item["ref"]
             return item

@@ -97,11 +97,11 @@ class Questions(RepoBase):
         return item["status"]
 
     def test_work_on_it_keeps_it_as_working(self):
-        self.assertEqual(self.chosen("A?", "Work on it (Recommended)"), "working")
+        self.assertEqual(self.chosen("A?", "Work on it"), "working")
         self.assertEqual(self.answers(), {})
 
     def test_file_it_files_it(self):
-        self.assertEqual(self.chosen("A?", "file it as an issue"), "filed")
+        self.assertEqual(self.chosen("A?", " file it. "), "filed")
         self.assertEqual(self.answers(), {})
 
     def test_drop_it_drops_it(self):
@@ -115,9 +115,22 @@ class Questions(RepoBase):
         self.assertEqual(self.answers(), {"What about the legacy flag?": "Drop it"})
 
     def test_other_answers_stay_answered(self):
-        for n, label in enumerate(("Work on the API first", "Work on items", "Do not drop it")):
+        labels = ("Work on the API first", "Work on items", "Do not drop it", "File it under billing",
+                  "Work on it after the release", "Drop it, but keep the flag")
+        for n, label in enumerate(labels):
             self.assertEqual(self.chosen("Q%d?" % n, label), "answered", label)
-        self.assertEqual(len(self.answers()), 3)
+        self.assertEqual(len(self.answers()), len(labels))
+
+    def test_an_own_option_of_a_question_is_never_a_choice(self):
+        self.led.add("question", "The old flag?", options=("Keep it", "Drop it."))
+        self.assertEqual(self.chosen("The old flag?", "Drop it"), "answered")
+        self.assertEqual(self.answers(), {"The old flag?": "Drop it"})
+
+    def test_a_choice_that_a_re_ask_added_is_not_an_own_option(self):
+        self.led.add("question", "Postgres?", options=("yes", "no"))
+        for _ in range(2):
+            self.led.add("question", "Postgres?", options=("yes", "no", "Drop it"))
+        self.assertEqual(self.chosen("Postgres?", "Drop it"), "dropped")
 
     def request(self, text="Add dark mode"):
         """An open request that is asked again with its saved wording."""
@@ -244,7 +257,7 @@ class DueGate(RepoBase):
         self.led.add("question", "Postgres or SQLite?", options=("Postgres", "SQLite"), now=0)
         reason = self.stop()["reason"]
         self.assertIn("Q-1: Postgres or SQLite? (options: Postgres; SQLite)", reason)
-        self.assertIn('offer its own options again plus "Drop it"', reason)
+        self.assertIn('offer its own options again plus "Drop it", at most 4 options, with "Drop it" only once', reason)
         self.assertIn('ledger.py resolve <Q-ID> done --answer', reason)
         self.assertNotIn("Request (R)", reason)
         self.assertNotIn("Record the choice", reason)

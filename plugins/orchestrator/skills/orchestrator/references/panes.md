@@ -7,7 +7,7 @@ The orchestrator mod draws one pane in every session. A second pane and a status
 It opens at session start. `/orchestrator-tasks` opens it again and starts a refresh. It answers at once, and the pane shows the result when the read ends. An empty section is not drawn. The three sections:
 
 - `WORKING ON`: the tasks of the tracker with the status `Doing` or `In progress`. Under a task stand the active agents whose description names it: by its id (`shop#1`, or `#7` for a GitHub task), or by its title for a `TASKS.md` task (at least 3 words). An active agent that names no shown task gets its own line, unless another agent started it.
-- `READY TO MERGE`: your open PRs that are out of draft and have the blocker `ready`. Each line links to the PR.
+- `READY TO MERGE`: your open PRs that are out of draft and have the blocker `ready`. Each line links to the PR. A repo has none here when the URL of its `origin` remote does not contain `github.com`, so GitHub Enterprise is not covered.
 - `QUESTIONS`: the open questions of the ledger and the requests that were asked again, as `Needs you:` with their age, the oldest first. A request that was only recorded does not show. Below them are the questions that you typed in this session, with Claude's answers.
 
 How it refreshes: every 2 minutes from a timer, also while the pane is closed, and after a write to the tracker, a PR or the ledger. The tasks, the ledger and the PRs are read apart from each other, so a slow one holds back no other. The PR read stops after 15 seconds, and a call to a tracker after 20 seconds. It takes the PR rows that the watchdog saved if they are under 2 minutes old.

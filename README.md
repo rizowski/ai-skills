@@ -41,6 +41,8 @@ gh label create "step: fixing review"
 
 A pull request without a recorded review is never taken out of draft, so your own drafts stay as they are.
 
+The watchdog and the pane read pull requests only when the URL of the `origin` remote contains `github.com`. GitHub Enterprise is not covered.
+
 ## Questions that you did not answer
 
 The plugin saves each question that the orchestrator asks, for each repository and across sessions. It also saves requests that were not finished. An open item comes back at the next launch, and after 4 hours in a running session. For each one you choose: work on it, file it, or drop it.

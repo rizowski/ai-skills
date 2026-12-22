@@ -359,6 +359,23 @@ test('a repository with no origin remote has no pull requests to read, and shows
   expect(await text($)).not.toContain('Could not')
 })
 
+test('a remote that is not on GitHub has no pull requests to read, and shows no error', async ($, on) => {
+  const w = world({ remote: 'https://gitlab.com/acme/shop.git', open: [Q1] })
+  await start($, on, w)
+
+  expect(w.calls.map(argv => argv[2]?.split('/').pop())).toEqual(['ledger.py'])
+  expect(await text($)).not.toContain('Could not')
+})
+
+for (const remote of ['https://github.com/acme/shop.git', 'ssh://git@github.com/acme/shop', 'git@github.com-work:acme/shop.git']) {
+  test(`the pull requests of ${remote} are read`, async ($, on) => {
+    const w = world({ remote })
+    await start($, on, w)
+
+    expect(w.calls.map(argv => argv[2]?.split('/').pop()).sort()).toEqual(['ledger.py', 'pr_ready.py'])
+  })
+}
+
 const scripts = (w: World) => w.calls.map(argv => `${argv[2]?.split('/').pop()} ${argv.slice(3).join(' ')}`)
 
 test('a write to the PRs or the ledger from the main session reads again, live', async ($, on) => {

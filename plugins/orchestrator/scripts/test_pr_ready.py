@@ -675,6 +675,16 @@ class Promote(Stubbed):
             self.assertIn("ready for review", self.gh.writes()[0])
             self.assertEqual(pr_ready.ready_again(self.left_draft()), [])
 
+    def test_status_with_an_older_answer_does_not_make_a_repair_news_again(self):
+        self.chdir()
+        self.gh.prs[12] = node(12, draft=False, mergeable="CONFLICTING")
+        self.rows()
+        self.assertEqual(pr_ready.ready_again(self.left_draft()), [12])
+        self.gh.prs[12] = node(12, draft=False, mergeable="CONFLICTING")  # the pane's read began before the repair
+        self.assertIn("conflict", self.run_cli("status")[1])
+        self.assertNotIn("was_blocked", self.led.pr(12))
+        self.assertEqual(pr_ready.ready_again(self.left_draft()), [])
+
     def test_a_failed_read_is_not_a_blocked_pr(self):
         self.gh.prs[12] = node(12, draft=False, sha="b" * 40)
         self.seen("b" * 40)
@@ -753,6 +763,12 @@ class Cli(Stubbed):
         for bad in ("Q-99", request, "12", "0", "after the release"):
             self.assertEqual(self.run_cli("hold", "12", "--after", bad)[0], 2, bad)
         self.assertEqual(self.led.pr(12)["held_by"], q)
+
+    def test_a_rework_keeps_that_the_pr_was_reviewed_once(self):
+        self.assertNotIn("ever_reviewed", self.led.pr(12))
+        self.run_cli("reviewed", "12", "--head", self.head)
+        self.run_cli("rework", "12")
+        self.assertEqual((self.led.pr(12).get("reviewed"), self.led.pr(12)["ever_reviewed"]), (None, True))
 
     def test_rework_clears_the_review_and_swaps_the_labels(self):
         self.gh.prs[12] = node(12, labels=("ready for review", "step: code review", "bug"))

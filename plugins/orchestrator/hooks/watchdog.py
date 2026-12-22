@@ -4,10 +4,12 @@
 One instance per session. Every poll marks reviewed PRs ready (pr_ready) and looks for
   - a PR that left draft, merged (opens a landing in the ledger) or closed
   - a PR out of draft that was blocked and is ready again
-  - a failed check, a merge conflict, or review activity by someone other than the viewer
+  - a failed check, a merge conflict, or review activity by someone other than the viewer. A PR
+    that is new since the last poll of the session counts too when its check failed or it conflicts
   - a PR put back in draft after it was marked ready
   - a PR with the same blocker for 60 minutes, or ready and still a draft because it cannot be
-    marked ready; repeats double up to 4 hours
+    marked ready; repeats double up to 4 hours. A draft that never had a recorded review is
+    reported 3 times for each head, and a PR held by one that waits for the user is not reported
   - `gh`, or a poll itself, failing 10 polls in a row (once per outage)
 News goes to stderr with exit 2, which wakes the session; the next Stop starts the watchdog
 again. It also says so and exits 2 shortly before the hook's time limit. It exits 0 when claude
@@ -45,6 +47,7 @@ LIMIT_MARGIN = 600
 STALL = 3600
 STALL_CAP = 4 * 3600
 STUCK = "ready draft"  # the stall of a PR that is ready but that promote() cannot take out of draft
+UNREVIEWED_REPORTS = 3  # stall reports of one head of a draft that never had a recorded review
 REPEAT_GAP = 3600  # the same news is not said twice within this time
 OUTAGE = 10
 SWEEP_GAP = 3600
@@ -167,6 +170,7 @@ def _threads(slug, number, before, after):
 
 def _changes(state, slug, prs, unread, news):
     """What happened to each PR since the last poll. `unread` PRs keep what was known."""
+    is_first = "snapshot" not in state
     old = {int(n): p for n, p in state.get("snapshot", {}).items()}
     new = {n: dict(p) for n, p in prs.items()}  # a copy: refresh needs the live UNKNOWN
     pr_watch.keep_known_mergeable(old, new)
@@ -188,6 +192,9 @@ def _changes(state, slug, prs, unread, news):
                 if after[kind] > before[kind] and after[kind + "_mine"]:
                     before[kind] = after[kind]  # the viewer's own, so no news
             quiet[number] = before
+        elif not is_first:
+            # New since the last poll: only a failed check or a conflict is news.
+            quiet[number] = dict(after, checks="NONE", mergeable="MERGEABLE")
     hits = [(int(reason.split()[0][1:]), code, reason) for code, reason in pr_watch.diff(quiet, new)
             if code in WAKE_CODES]
     spoken = {number for number, code, _ in hits if code == 11}
@@ -227,10 +234,26 @@ def _stuck_line(row, failed):
     return text + (" (last error: %s)" % failed["error"][:150] if failed["error"] else "")
 
 
+def _told(entry, row, led, now):
+    """How often this head was reported as stalled, or None when its reports have no limit: only a draft
+    that never had a recorded review has one. After the last report, a new head starts the clock again."""
+    rec = led.pr(row["number"])
+    if not row["draft"] or rec.get("reviewed") or rec.get("ever_reviewed"):
+        return None
+    told = entry.get("told")
+    if not told or told["head"] != row["head"]:
+        if told and told["count"] >= UNREVIEWED_REPORTS:
+            entry.update(wait=STALL, next=now + STALL)
+        entry["told"] = told = {"head": row["head"], "count": 0}
+    return told
+
+
 def _stalls(state, led, rows, prs, promoted, unread, now, news):
     asked = {"held by question %s" % i["id"] for i in led.open_items() if i["kind"] == "question"}
     old = state.get("stalls", {})
     stalls = {str(n): old[str(n)] for n in unread if str(n) in old}  # not seen is not gone
+    waiting = {"held by #%d" % r["number"] for r in rows
+               if r["blocker"] == "ready" and (not r["draft"] or r["number"] in promoted)}
     for row in rows:
         number = str(row["number"])
         entry = old.get(number)
@@ -252,10 +275,16 @@ def _stalls(state, led, rows, prs, promoted, unread, now, news):
         else:
             blocker, mark, since = row["blocker"], ("since", row["since"]), row["since"]
         if not entry or entry["blocker"] != blocker or entry.get(mark[0]) != mark[1]:
+            told = entry.get("told") if entry else None
             entry = {"blocker": blocker, mark[0]: mark[1], "head": row["head"], "wait": STALL,
-                     "next": since + STALL}
+                     "next": since + STALL, "told": told}
         entry["unknown"] = False
-        if now >= entry["next"]:
+        if blocker in waiting:
+            entry.update(wait=STALL, next=now + STALL)  # the user merges that PR; the clock starts after that
+        told = _told(entry, row, led, now)
+        if now >= entry["next"] and (told is None or told["count"] < UNREVIEWED_REPORTS):
+            if told:
+                told["count"] += 1
             if failed:
                 text = _stuck_line(row, failed)
                 news.append(("%s %s" % (text, row["head"]), text))
@@ -414,14 +443,20 @@ def _enabled():
     return guard_lib.hook_enabled(cfg, "watchdog") and guard_lib.hook_enabled(cfg, "stop_watch")
 
 
+def on_github(cwd):
+    """True when the `origin` remote is on github.com, as sweep.sh decides it. An ssh host alias counts
+    when it contains github.com. GitHub Enterprise is not covered."""
+    url = subprocess.run(["git", "-C", cwd, "remote", "get-url", "origin"], capture_output=True, text=True, timeout=10)
+    return url.returncode == 0 and "github.com" in url.stdout
+
+
 def _start():
     """(state path, state) for a new Stop event, or None when there is nothing to watch."""
     data = guard_lib.gate("watchdog")
     if not data or data.get("agent_id") or not _enabled():
         return None
     cwd = os.path.abspath(data.get("cwd") or os.getcwd())
-    remotes = subprocess.run(["git", "-C", cwd, "remote"], capture_output=True, text=True, timeout=10)
-    if remotes.returncode != 0 or not remotes.stdout.strip():
+    if not on_github(cwd):
         return None
     sid = guard_lib.safe_id(data["session_id"])
     folder = os.path.join(guard_lib.state_dir(), "watchdog")

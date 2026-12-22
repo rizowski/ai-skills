@@ -25,9 +25,9 @@ text says what to fix: do that, and do not look for a way around it (`references
    `bash "<scripts>/sweep.sh" --orchestrator; python3 -I "<scripts>/settings.py"; python3 -I "<scripts>/pr_ready.py" status; python3 -I "<scripts>/ledger.py" list --open; python3 -I "<scripts>/spend.py" --current; python3 -I "<scripts>/spend.py" --trend`.
    `--orchestrator` turns on the hooks and the watchdog. If `settings.py` reports a broken
    file, stop, tell me the message and do not guess.
-2. Read the priorities file, then `references/tracker.md` and the open tasks. If there is no
-   priorities file, take the priorities from the launch notes or ask me. Give each priority
-   without a task one.
+2. Read the priorities file, then `references/tracker.md` and the open tasks. If the file is
+   missing or empty, take the priorities from the launch notes or ask me, and write the file.
+   Give each priority without a task one.
 3. Run `ListAgents`. Ask each active session for its status, PRs, blocker and next step, and
    tell it to report only. Leave sleeping sessions alone unless a priority needs them. Never
    edit a worktree that another session owns.
@@ -85,11 +85,11 @@ rewrites, destructive migrations, production deploys).
 - **Budget.** A worker gets 45 minutes and 60 tool calls, and a hook stops it there. Split a
   larger brief before launch. Never resume a stopped worker: start a fresh one from its branch and
   handoff note. Message a finished agent only within about 5 minutes or if you need its context.
-- **Worktrees.** Every agent that writes gets `isolation: "worktree"`. After its completion
-  notice, run `python3 -I "<scripts>/worktree_sweep.py" --apply --done <worktree path>`. Agent
-  trees that nobody touched for a day are removed by themselves, and unsaved work goes to a
-  local `rescue/` branch. To continue old work, start a fresh worktree from the PR branch or
-  its `rescue/` branch, not from the old tree.
+- **Worktrees.** Every agent that writes or reviews gets `isolation: "worktree"`. After its completion
+  notice, run `python3 -I "<scripts>/worktree_sweep.py" --apply --done <worktree path>`. Agent trees
+  that nobody touched for a day are removed by themselves, and unsaved work goes to a local `rescue/`
+  branch. To continue old work, start a fresh worktree from the PR or `rescue/` branch, not from the
+  old tree. Before you push work from a `rescue/` branch, look for secrets with `git show --stat`.
 - **Streams.** Keep 2 to 3 PRs or features in flight. Do not reply to a notice without news.
 - **Advisor.** Consult it before you commit to a plan for a priority, before you bring me a
   decision, and when a report conflicts with the PR. Each call re-reads everything uncached.
@@ -114,13 +114,12 @@ other type that writes code, add: "Read `<scripts>/../agents/worker.md` and foll
 
 I see only PRs that are ready to merge, one-way doors included. While work is left on a PR,
 finish it and do not hand it to me. Until the review is recorded, a PR carries one `step:` label:
-swap it when a build, a review or a fix round starts (`references/pr-rules.md`, read it before the
-first PR of a session).
+swap it when a build, a review or a fix round starts. Read `references/pr-rules.md` before the first PR.
 
 1. **One full review per PR**, when its work is complete. Start a read-only `general-purpose`
-   agent with `Role: prReview` that runs `/code-review high` and `/simplify` on the whole PR
-   diff, looks for copies and dead code in the whole repo, and returns findings. Never review
-   in your own session or through the worker that wrote the code.
+   agent in its own worktree, with `Role: prReview`, that runs `/code-review high` and `/simplify`
+   on the whole PR diff, looks for copies and dead code in the whole repo, and returns findings.
+   Never review in your own session or through the worker that wrote the code.
 2. **Fix rounds.** Send the confirmed findings to one `fix` agent. Then `Role: review` reviews
    only the new commits at `medium` effort. Skip that when they are only nits, docs or evidence.
    After 2 rounds, an important finding goes to `escalation` and the rest become tasks. An auth
@@ -167,9 +166,10 @@ and its answer. The rest is yours:
   `ledger.py add request "<what I asked>"`. Once it is done, or a task tracks it, run
   `ledger.py resolve <R-ID> done|working`.
 - To bring an open item back, ask it with its saved wording, word for word. A question (`Q-`)
-  gets its own options again (`ledger.py list --open --json`) plus "Drop it". A request (`R-`)
-  gets: work on it, file it, or drop it. The hook records the answer. For "file it", you create
-  the task. A request with any other answer stays open: do what I said, then `resolve` it.
+  gets its own options again (`ledger.py list --open --json`) plus "Drop it" once, at most 4. If it
+  has 4 already, leave that out and say before the dialog that I can type it. A request (`R-`) gets:
+  work on it, file it, or drop it. The hook records the answer. For "file it", you create the task.
+  A request with any other answer stays open: do what I said, then `resolve` it.
 
 Ask only what the request, the code or a sensible default cannot settle, and say which default
 you took. Use `AskUserQuestion`, up to 4 questions in one call, the most blocking first. Name the

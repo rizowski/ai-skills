@@ -33,9 +33,10 @@ HANDOVERS = [re.compile(p, re.IGNORECASE) for p in (
 )]
 NEGATED = re.compile(r"(?:\bnot|\bnever|n['\u2019]t)\s+$", re.IGNORECASE)
 LEAD = "Ask these again with AskUserQuestion, word for word. The answer is saved for you."
-QUESTION = ('Question (Q): offer its own options again plus "Drop it". If the user says to work on it or file it '
-            'instead, settle the question with ledger.py resolve <Q-ID> done --answer "...", or remove a hold on it '
-            'with pr_ready.py hold <PR> --after none: a PR that waits for it stays held until then.')
+QUESTION = ('Question (Q): offer its own options again plus "Drop it", at most 4 options, with "Drop it" only once. If '
+            'it has 4 already, leave "Drop it" out and say before the dialog that the user can type it. If the user '
+            'says to work on it or file it instead, settle the question with ledger.py resolve <Q-ID> done '
+            '--answer "...", or remove a hold on it with pr_ready.py hold <PR> --after none: a PR that waits for it stays held until then.')
 REQUEST = "Request (R): offer work on it, file it, or drop it."
 LANDING = ('Close each landing with deploy evidence or "no deploy needed", or leave it open while a step of the '
            'user is left.')

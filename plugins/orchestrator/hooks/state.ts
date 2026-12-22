@@ -33,14 +33,14 @@ function logFailure($: EngineInterface, what: string, err: unknown): undefined {
 }
 
 /**
- * The PRs the user can merge: out of draft, with nothing in the way. A folder with no origin remote
- * has none. `isLive` skips the saved rows, for the read after a write. Resolves undefined when the
- * read failed; rejects only when the engine cut it short.
+ * The PRs the user can merge: out of draft, with nothing in the way. A folder whose origin remote
+ * is missing or not on github.com has none. `isLive` skips the saved rows, for the read after a write.
+ * Resolves undefined when the read failed; rejects only when the engine cut it short.
  */
 export async function readReady($: EngineInterface, isLive: boolean): Promise<ReadyPr[] | undefined> {
   try {
     const repo = await $.session.repo()
-    if (!repo?.remote) return []
+    if (!repo?.remote?.includes('github.com')) return []
     const args = ['status', '--json', ...(isLive ? [] : ['--max-age', String(PR_MAX_AGE)])]
     const rows = await runScript($, 'pr_ready.py', args, PR_TIMEOUT_MS)
 
