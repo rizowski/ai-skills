@@ -1,36 +1,53 @@
-# PR rules: evidence, step labels, review ask
+# PR rules: evidence, labels, blockers
 
-When you brief a worker on a visible change, or when a PR changes step, read this.
+Read this before the first PR of a session. A worker on a visible change reads "Evidence".
 
-## Evidence location
+## Evidence
 
-Evidence images and videos are never committed on the PR branch and never appear in the PR
-diff. They are only displayed in the PR body.
+A PR that changes something visible shows it before and after, in the PR body. The files are
+never committed on the PR branch and never appear in the PR diff.
 
-Each PR gets its own orphan branch, `pr-evidence-<pr number>`. One branch per PR, because
-workers cannot share one evidence branch: only one worktree can check out a branch, and a
-push guard can allow only `git push origin <branch>`.
+What to capture:
 
-1. Open the PR first, to get its number.
-2. Make a second worktree outside the repo:
-   `git worktree add --detach ../<repo>-evidence-<pr>`, then in it
+- Prefer a video over screenshots, so that motion and behavior are visible. Use the Claude in
+  Chrome `gif_creator` tool, the chrome-devtools `screencast_start` and `screencast_stop`
+  tools, or the recorder of a simulator or emulator. Start before the action and stop after
+  the end state settles. A screenshot is fine for a static state, or when no recorder is
+  available. Then say why in the PR.
+- Show the same screen and state before and after. Take the before from `origin/main` and the
+  after from the branch. For a new screen, say that there is no before.
+- Capture the real thing: the app in a simulator or emulator, the page in a browser, or the
+  real UI components rendered (Compose screenshot or preview tests, Playwright, Storybook).
+  Mocked data is fine. A drawn mockup is not evidence.
+
+How to attach it. `gh` cannot upload images or video, so each PR gets its own orphan branch,
+`pr-evidence-<pr number>`:
+
+1. Open the draft PR first, to get its number.
+2. Make a second worktree outside the repo with
+   `git worktree add --detach ../<repo>-evidence-<pr>`. In it, run
    `git switch --orphan pr-evidence-<pr>`.
 3. Copy the files in, commit them, and run `git push origin pr-evidence-<pr>`.
 4. Embed each image in the PR body as
    `![name](https://github.com/<owner>/<repo>/blob/pr-evidence-<pr>/<file>?raw=true)`.
-   Link a video as `[name](same URL)`.
-5. Show before and after side by side in a two-column table, before on the left, one row per screen and state.
-   Never use links for images (a video gets a link under its poster image).
-6. When done, remove the evidence worktree. Leave the branch on the remote.
+   This form also works in a private repo. An image is never a link. A video is a link,
+   `[name](same URL)`, under its poster image.
+5. Use a two-column table with before on the left, and one row for each screen and state. Name
+   the method that captured it.
+6. Remove the evidence worktree. Leave the branch on the remote.
 
-Check: `gh pr diff <n> --name-only` lists no image or video file.
+The report gives the path of each file and describes what it shows: motion, timing, flicker
+and the end state.
 
-## Step labels
+The orchestrator makes sure of three things before it records the review:
+`gh pr diff <n> --name-only` lists no image or video, the PR body embeds the before and the
+after, and the worker described both. It does not open the files. If one is missing, the work
+goes back to a worker.
 
-An open PR that the orchestrator or a worker still works on carries exactly one `step:`
-label that names the current step. With one PR per feature, the labels apply once the PR
-exists, so the branch has none while its tasks build. Set `step: building` or
-`step: code review` when the PR opens, by where the work stands:
+## Labels
+
+An open PR that an agent still works on carries exactly one `step:` label. Change it at each
+transition with `gh pr edit <n> --remove-label "<old>" --add-label "<new>"`:
 
 - `step: building`
 - `step: code review`
@@ -38,30 +55,33 @@ exists, so the branch has none while its tasks build. Set `step: building` or
 - `step: design pass`
 - `step: waiting on merge order`
 
-Create a missing label with `gh label create "<name>" --force`. Change the label at each
-transition (worker start, review start, fix start, done):
-`gh pr edit <n> --remove-label "<old>" --add-label "<new>"`.
+`pr_ready.py` sets two labels itself. A promotion replaces the `step:` label with
+`ready for review`, and `rework` sets `step: fixing review`. The repo must have both labels. If
+`ready for review` is missing, the PR still leaves draft and the watchdog tries the label
+again at each poll. Create a missing label with `gh label create "<name>"`.
 
-## Ask for review
+## Blockers
 
-When nothing is left to do on a PR, swap its step label for `ready for review`.
-In the next message, ask me to review it, with the full PR URL. This is a "review" line in
-"Waiting on you".
+`python3 -I "<scripts>/pr_ready.py" status` prints one line for each of my open PRs, with the
+one thing that blocks it and for how long. The first that applies wins:
 
-If the PR author is my own account, GitHub cannot request my review, so the label and the
-chat ask replace it. Otherwise also run `gh pr edit <n> --add-reviewer <user>`.
+| Blocker | What to do |
+|---|---|
+| `conflict` | A `fix` agent merges the base branch. |
+| `checks failing` | A `fix` agent repairs the check. |
+| `needs review` | Review the PR, or record a review that is done. |
+| `held by #N` | Finish that PR. The hold clears when it merges or closes. |
+| `held by question Q-N` | Get the answer. The hold clears when the question is answered, done or dropped. |
+| `checks running` | Nothing. A new head also waits here for 120 seconds, so that CI can register its checks. |
+| `ready` | If it is still a draft, the watchdog marks it ready at its next poll. |
 
-## Watch after the ask
-
-A PR labeled `ready for review` is not finished. Watch it until it merges or closes.
-
-- Start a background poll, for example every 3 minutes:
-  `gh pr list --label "ready for review" --json number,state,mergeable,statusCheckRollup`.
-  Make it exit on a merge conflict (`mergeable` is `CONFLICTING`), a failed check, or a
-  merge. The exit wakes you.
-- When event subscriptions are available, prefer `gh event listen --resource <PR URL>
-  --event com.github.pull_request.state.changed.v1`.
-- On a conflict or a failed check, send a fix worker at once. Do not wait for me. Swap the
-  label back to a `step:` label, usually `step: fixing review`.
-- When the fix is done, swap to `ready for review` and ask me to review again.
-- After you handle an exit, start the poll again.
+- `reviewed <n> --head <sha>` takes a pushed commit of the PR. It refuses one of the base branch.
+- The review stands while the later commits change fewer than 150 lines in total. Commits that
+  are already on the base branch, generated files, lock files, snapshots and `*.md` do not
+  count. After a rebase, it stands if the whole diff of the PR is the same. This count needs
+  git 2.40 or newer. With an older git, a later commit that changes code sets the PR back to
+  `needs review`.
+- `rework <n>` clears the review and puts the PR back in draft.
+- `gh pr ready` cannot name a commit, so a push in the same second can slip into the
+  promotion. The next poll judges the new head.
+- If I put a promoted PR back in draft, it stays there until a review is recorded again.

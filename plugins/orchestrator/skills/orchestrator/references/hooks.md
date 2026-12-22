@@ -1,6 +1,6 @@
 # Orchestrator hooks
 
-Four command hooks guard an orchestrator session. They live in the plugin's `hooks/` folder and are wired in `hooks/hooks.json`. They are Python 3 scripts that read the hook JSON from stdin. Any error or timeout makes a hook exit 0 and print nothing, so a hook bug never blocks work.
+Six command hooks guard an orchestrator session. They live in the plugin's `hooks/` folder and are wired in `hooks/hooks.json`. They are Python 3 scripts that read the hook JSON from stdin. An error makes a hook exit 0 without blocking, so a hook bug never stops work.
 
 ## Scope: the session marker
 
@@ -15,6 +15,9 @@ Set `ORCHESTRATOR_STATE_DIR` to use another state folder. One module, `scripts/o
 ```json
 {
   "agent_guard": true,
+  "question_ledger": true,
+  "due_gate": true,
+  "reask_hours": 4,
   "watchdog": true,
   "report_check": true,
   "worker_limits": true,
@@ -27,23 +30,59 @@ Set `ORCHESTRATOR_STATE_DIR` to use another state folder. One module, `scripts/o
 }
 ```
 
-Set a hook key to `false` to turn that hook off. Delete a session marker to turn all of them off for one session.
+These are the defaults. Set a hook key to `false` to turn that hook off. `reask_hours` is a positive number. Delete a session marker to turn all of them off for one session.
 
 ## 1. Agent guard (PreToolUse on Agent), key `agent_guard`
 
-It denies an agent start, with a short reason, when the model settings file is broken (the reason names the file and the problem; see "Model settings" in the skill), or when:
+It denies an agent start that breaks a rule. One deny text names every problem of that start, each with its fix. It denies when:
 
 - `subagent_type` is `fork`
-- `model` is missing and the agent type is a built-in type (`general-purpose`, `Explore`, `Plan`) or a defined type whose definition sets no model or `model: inherit`. An agent whose definition sets a model counts as pinned: this plugin's agents, the project's `.claude/agents/*.md` (read from the session `cwd`), `~/.claude/agents/*.md` and the newest installed version of every other plugin (`~/.claude/plugins/cache/*/*/<version>/agents`). A type with no known definition is allowed. The plugin prefix of an agent name is the `name` in `.claude-plugin/plugin.json`, not the folder name (the cache folder is a version number)
-- the agent type is in `writing_agents` and `isolation` is not `worktree`. A start whose prompt contains "Read-only" or "Change nothing" is exempt from this rule, in the foreground or the background.
+- the prompt has no `Role: <name>` line in its first 5 lines, names a role that the settings do not have, or has two different `Role:` lines
+- `model` is missing, or is not the model of that role. A full model id in the settings, such as `claude-opus-5-6`, matches the alias of its family (`opus`). So another model needs another role, for example `Role: escalation`
+- the settings hand the role off, and the first 5 lines have no `Handoff failed: <reason>` line. With that line, the agent starts on the fallback model
+- `model` is the name of the handoff worker
+- the agent type is in `writing_agents` and `isolation` is not `worktree`. A prompt that starts with "Read-only" or "Change nothing" is exempt. The `Role:`, `Handoff failed:` and blank lines before it do not count
+- the model settings file is broken. The reason names the file and the problem
+
+A start by a subagent needs no `Role:` line, because skills such as `/code-review` start their own agents there. If its `Role:` line names a known role, the rules above apply. Any other such line is ignored. With a broken settings file, only the `fork` and `worktree` rules apply to it.
 
 It never blocks another tool.
 
-## 2. Watchdog (Stop, `asyncRewake`), key `watchdog`
+## 2. Question ledger (PreToolUse, PostToolUse and PostToolUseFailure on AskUserQuestion), key `question_ledger`
 
-`hooks/watchdog.py` runs in the background after each stop, one per session. It polls the user's open PRs, marks reviewed PRs ready, and wakes the idle session only for news: a PR that became ready, merged or closed, a failed check, a conflict, review activity by someone else, a PR stalled on one blocker, a ready PR that cannot be taken out of draft, or a `gh` outage. Shortly before its one day hook time limit it says so, and the next stop starts it again. It exits when the session ends or the marker is removed. The old key `stop_watch` set to `false` also turns it off.
+It saves each question as open before the dialog shows, and resolves it when the user answers. A question that times out, or whose session ends, stays open. For such a question the hook tells the session its id and not to assume the answer.
 
-## 3. Report check (SubagentStop), key `report_check`
+An answer is also kept as a decision, which `ledger.py find` searches. When a question is asked again with the same wording, an answer that starts with "work on it", "file it" or "drop it" sets the status `working`, `filed` or `dropped`. The match ignores case and spacing. Any other wording makes a second item.
+
+The hook saves only questions. A request of the user that is not finished goes in with `ledger.py add request`, and the watchdog adds the landings.
+
+## 3. Due gate (Stop), key `due_gate`
+
+It blocks the end of a turn in two cases, once for each stop:
+
+- An open question, request or landing was last asked `reask_hours` ago or more (default 4). The block lists the items and counts as asking, so the next one comes `reask_hours` later.
+- The reply asks the user to merge or review a PR that is still a draft, or calls it ready. It looks at the first 3 PRs of the reply, with one `gh pr view` each. When `gh` fails, it does not block.
+
+## 4. Watchdog (Stop, `asyncRewake`), key `watchdog`
+
+`hooks/watchdog.py` starts in the background after a stop. One runs for each session, and it polls GitHub every 60 seconds with one search for the open PRs of the current user in this repo. It replaces its own process every 30 minutes and ends when Claude ends or the marker is removed. It does not run in a folder without a git remote.
+
+On each poll it takes a draft out of draft when its blocker is `ready`, and sets the label `ready for review`. It never merges. It wakes the session for:
+
+- a PR that became ready to merge, with its risk
+- a merge, which also opens a landing in the ledger, or a close without a merge
+- a failed check or a merge conflict
+- a review, a comment or a review thread by someone else
+- a PR with the same blocker for 60 minutes. Repeats come after 2 hours, then every 4 hours. A PR held by an open question is left out, because the due gate asks that question again
+- a PR that is `ready` but could not be taken out of draft for 60 minutes
+- a PR that someone put back in draft after it was marked ready
+- 10 polls in a row that failed
+
+A wake ends the watchdog, and the next stop starts it again. Shortly before the time limit of the hook, which is one day, it wakes the session for that restart.
+
+At most once an hour for each repo, it also removes agent worktrees that nobody touched for a day (see `references/sweep-and-watch.md`).
+
+## 5. Report check (SubagentStop), key `report_check`
 
 SubagentStop fires when any subagent ends, background ones too, so the check also covers a report that arrives later as a task notice. When a writing subagent changed code and its final message names no check with an exit code, or claims that a `/code-review` ran (in the first person or in a bare past tense, whatever follows: "I ran /code-review and it found no issues", "ran /code-review", "code review: done", "/code-review found nothing"; a negated sentence such as "I did not run /code-review", a plan such as "the orchestrator will run /code-review" or "please run /code-review" passes), the hook blocks once (`decision: "block"`). The subagent then gets a short reason: add the checks with exit codes and drop the review claim, and send its final message again. The exit-code check skips a message under 40 characters; the review-claim check does not. It never blocks when `stop_hook_active` is true.
 
@@ -53,7 +92,7 @@ Fields used: `agent_type`, `agent_transcript_path` (the last assistant message, 
 
 There is no PostToolUse copy: SubagentStop covers foreground agents too.
 
-## 4. Worker limits (PostToolUse warning and PreToolUse hard stop), key `worker_limits`
+## 6. Worker limits (PostToolUse warning and PreToolUse hard stop), key `worker_limits`
 
 Every tool call of a writing subagent (an `agent_id` in the input and an `agent_type` in `writing_agents`) counts for that agent. The first call starts its clock. The time limit counts from the first tool call of the agent, not from its launch. When the agent has made `worker_max_calls` calls (default 60) or has run `worker_max_minutes` minutes (default 45), the hook adds a message to the tool result: stop new work, commit (a `WIP:` commit if not done), push, write a handoff note (done, left, next step, branch and head) and end. It repeats the message every 5 calls after that, never on each call. The orchestrator then starts a fresh worker from the branch and the note; it never resumes the old one. The PostToolUse part only tells the agent. Workers ignored the warning (three of them ran 102, 128 and 173 calls), so the same script also runs as a PreToolUse hook on every tool (`worker_limits.py --pre`, a hard stop). Once an agent is over its limit, it denies every tool call except the wrap-up, for `worker_grace` more calls (default 10, env `ORCHESTRATOR_WORKER_GRACE`). The wrap-up is: `git add`, `commit`, `push` (never a force push, a delete, `--mirror`, `--prune`, `--receive-pack` or `--exec`, also when abbreviated), `status`, `log` and `diff`; `gh pr` and `gh issue` `comment`, `create`, `edit` and `view`; a tracker comment or update tool (an `mcp__` tool whose own name, after the server name, is `update_task`, `update_issue`, or a comment tool such as `add_issue_comment`, but not `delete_comment`); and `SubagentHandback`. A shell line counts as wrap-up only when every part (split on `;`, `&&` and `||`) is one of these. A pipe, a redirect, `$(...)`, a backtick or a background run makes it a normal command, which is denied. After the grace every call is denied. Only calls that ran are counted, so a denied call never uses up the grace. The deny text says that the limit comes from the user's own settings and lists the wrap-up steps. Set `"worker_hard_stop": false` to keep only the warning.
 

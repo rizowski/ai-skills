@@ -1,6 +1,18 @@
-# Worker pane, PR status line and review pane
+# Panes and the PR status line
 
-Three optional parts of the orchestrator mod. All are off by default. Turn each on or off in the plugin options (the `/config` menu, or `pluginConfigs` in settings under `orchestrator`). A change reloads the mod.
+The orchestrator mod draws one pane in every session. A second pane and a status line are off by default. Turn those on or off in the plugin options (the `/config` menu, or `pluginConfigs` in settings under `orchestrator`). A change reloads the mod.
+
+## Orchestrator tasks pane
+
+It opens at session start. `/orchestrator-tasks` opens it again and starts a refresh. It answers at once, and the pane shows the result when the read ends. An empty section is not drawn. The three sections:
+
+- `WORKING ON`: the tasks of the tracker with the status `Doing` or `In progress`. Under a task stand the active agents whose description names it: by its id (`shop#1`, or `#7` for a GitHub task), or by its title for a `TASKS.md` task (at least 3 words). An active agent that names no shown task gets its own line, unless another agent started it.
+- `READY TO MERGE`: your open PRs that are out of draft and have the blocker `ready`. Each line links to the PR.
+- `QUESTIONS`: the open questions of the ledger, as `Needs you:` with their age, the oldest first. Below them are the questions that you typed in this session, with Claude's answers.
+
+How it refreshes: every 2 minutes from a timer, also while the pane is closed, and after a write to the tracker, a PR or the ledger. The tasks, the ledger and the PRs are read apart from each other, so a slow one holds back no other. The PR read stops after 15 seconds, and a call to a tracker after 20 seconds. It takes the PR rows that the watchdog saved if they are under 2 minutes old.
+
+A part that cannot be read keeps its last list, and one line at the top says which part failed. The pane says `Loading…` until the first reads end.
 
 ## Worker pane
 
@@ -27,19 +39,6 @@ How it refreshes:
 
 The mod reads the branch checked out in the session's current folder, finds the PR number with `gh pr view <branch>`, then runs `python3 -I scripts/pr_watch.py --snapshot <number>`. The rules for the state, the check rollup and the review state live only in `pr_watch.py`. The mod only words one line of its output.
 
-## Ready for review pane
-
-Option `reviewPane` (boolean, default off). When on, a pane titled Ready for review opens at session start, and the `/orchestrator-review` command opens it again. Option `reviewLabel` (string, default `ready for review`) names the PR label that marks a PR as waiting for you.
-
-The pane lists the open PRs of the repository of the session's folder that carry the label. Drafts are skipped. The newest PR is first. Each line is `#<number> <title>` and nothing else. The whole line is a link to the PR. On the terminal it is an OSC 8 hyperlink, and the desktop app draws an anchor. A title that is longer than the pane is cut with an ellipsis.
-
-What the pane shows when something is off:
-
-- With no PR, it shows `Nothing waits for your review.`
-- When `gh` fails, it shows `Could not read pull requests.` and keeps the last good list below it.
-
-How it refreshes: the same way as the PR status line. Every 60 seconds, once at session start, and after a Bash command of the main session that runs `git` or `gh`, at most once per 60 seconds. One read runs at a time. The read is one call: `gh pr list --label <label> --state open --json number,title,url,isDraft`.
-
 ## Tests
 
-`claude plugin test plugins/orchestrator` runs `hooks/workers.test.tsx`, `hooks/prstatus.test.tsx` and `hooks/review.test.tsx` with the other mod tests.
+`claude plugin test plugins/orchestrator` runs the `*.test.tsx` files in `hooks/`.

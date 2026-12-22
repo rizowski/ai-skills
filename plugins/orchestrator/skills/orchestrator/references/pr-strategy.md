@@ -8,36 +8,26 @@ If the priorities file header has no `PR strategy:` line, ask once with `AskUser
 Options, the first one recommended:
 
 1. One PR per feature (Recommended): many tasks on one branch, one review, one PR.
-2. One PR per task: each task has its own branch, PR and review rounds.
+2. One PR per task: each task has its own branch, PR and review.
 
 Write the answer as the `PR strategy:` header line. With no answer, use one PR per feature.
 
 ## One PR per feature
 
 1. Pick one feature branch from origin/main. Name it in every brief.
-2. Workers build the tasks one after another on that branch. Each commits, pushes the
-   branch, comments on its task and opens no PR. Only one worker edits the branch at a time.
-3. When the last task is done, start a `general-purpose` agent on the `review` model that
-   runs `/code-review high <last reviewed commit>..<head>` and returns the findings. Do
-   not run it in your own session (its reviewer agents inherit your model), and do not
-   hand it to a worker. Review covers only unreviewed commits; record the last reviewed
-   commit (for example in a PR comment).
-4. Send the confirmed findings to a fix worker on the `fix` model, or the `escalation` model when a failure signal or a
-   one-way door says so (the brief names it with a one-line reason). The worker clears
-   them and runs `/simplify`. Review only the new fix commits at `medium` effort, and only
-   after a fix for an important finding (skip nits, docs and evidence). At most 2 rounds;
-   then the PR goes to me with the remaining findings listed.
-5. A worker opens a draft PR. The draft rule, the evidence rules and the step labels
-   (`references/pr-rules.md`) apply from here.
+2. Workers build the tasks one after another on that branch. Each one commits, pushes the
+   branch and opens no PR. Only one worker edits the branch at a time.
+3. The worker of the last task opens the draft PR. From here, follow "From draft to merge" in
+   the skill: the full review, the fix rounds, and the recorded review.
 
 ## One-way doors
 
 A part that cannot be undone cleanly once it runs gets its own branch and PR. Examples:
 dropping a column or table, deleting or rewriting data, a destructive production
 migration. Merging that PR is then a deliberate commitment. Keep it out of the feature
-branch, and run the same review gate on it.
+branch. It takes the same path to the merge as every other PR, and `--risk` carries its risk in
+one sentence. If it must merge after the feature, hold it with `pr_ready.py hold`.
 
 ## One PR per task
 
-The old flow: each task has its own PR, a review after the worker reports it open, and
-its own step labels from the start.
+Each task has its own branch, draft PR and review from the start.

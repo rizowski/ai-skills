@@ -145,11 +145,13 @@ Write no tests. Say what would settle it.
 
 ## Cost
 
-The code read is the large part of the work. When the orchestrator runs this skill, give the
-read to a read-only agent with an explicit model from the orchestrator model settings (`settings.py`): the `lookup` model to locate entry points, the `review` model to
-judge the chain. Pass it the promise, the challenge and these rules, and ask for the
-proof chain with file:line citations. Check the cited lines of any Broken verdict yourself
-before you report it. Do not read the code in the orchestrator's own context.
+The code read is the large part of the work. When the orchestrator runs this skill, it gives
+the read to read-only agents. Each prompt starts with its role, and `settings.py` names the
+model or the handoff of that role: `Role: lookup` to locate the entry points, and `Role: review`
+to judge the chain. The next line is `Read-only: change nothing.` Pass on the promise, the
+challenge and these rules, and ask for the proof chain with file:line citations. Check the cited
+lines of any Broken verdict yourself before you report it. Do not read the code in the
+orchestrator's own context.
 
-The orchestrator gives the test writing and the fix to a worker agent with an explicit model
-(the `worker` model), in a worktree. Pass it the verdict, the proof chain, the reproduction and these rules.
+The orchestrator gives the test writing and the fix to a `Role: worker` agent in a worktree. Pass
+it the verdict, the proof chain, the reproduction and these rules.
