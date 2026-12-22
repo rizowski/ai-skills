@@ -35,6 +35,18 @@ export function runSerial(state: Serial, read: () => Promise<void>): Promise<voi
   return state.running
 }
 
+/**
+ * Runs `work` from a timer, so none of its calls is in flight when the hook that asks for it ends:
+ * those would be cut short with the hook's dispatch. `work` must not reject.
+ */
+export function later($: EngineInterface, work: () => Promise<void>) {
+  try {
+    $.clock.after(0, () => void work())
+  } catch {
+    // Without a timer the next period reads.
+  }
+}
+
 /** When the last command-driven refresh began; one per module that refreshes after a command. */
 export type CommandGate = { last: number | undefined }
 

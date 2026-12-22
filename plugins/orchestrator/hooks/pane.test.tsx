@@ -97,13 +97,14 @@ const start = async ($: Parameters<TestBody>[0], on: Parameters<TestBody>[1], st
   on('session.repo', () => ({ value: { root: '/repo', remote: 'git@github.com:acme/shop.git', internal: false, name: 'acme/shop' } }))
   const clock = mock.clock(on, { now: Date.UTC(2026, 10, 16, 12, 0) })
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.settle()
 
   return clock
 }
 
 const fresh = (abortsLeft = 0): Shell => ({ files: new Map(), ghCalls: [], abortsLeft })
 
-test('the first read is done when session.start resolves, so no read is left running on its dispatch', async ($, on) => {
+test('the first read runs from a timer that session.start sets, with no period in between', async ($, on) => {
   await start($, on, fresh())
 
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
