@@ -77,6 +77,13 @@ class Items(Base):
         self.assertEqual((found[0]["kind"], found[0]["status"], found[0]["text"]),
                          ("decision", "done", q["text"]))
 
+    def test_clear_pr_removes_a_field_only_when_it_still_has_that_value(self):
+        self.led.set_pr(12, held_by="Q-9", reviewed="abc")
+        self.led.clear_pr(12, "held_by", 476)
+        self.assertEqual(self.led.pr(12), {"held_by": "Q-9", "reviewed": "abc"})
+        self.led.clear_pr(12, "held_by", "Q-9")
+        self.assertEqual(self.led.pr(12), {"reviewed": "abc"})
+
     def test_answering_twice_keeps_one_decision(self):
         q = self.led.add("question", "Which isolation?")
         self.led.resolve(q["id"], "answered", answer="Shelve it")

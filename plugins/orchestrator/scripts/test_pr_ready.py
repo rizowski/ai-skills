@@ -179,6 +179,28 @@ class Covers(Temp):
         git(self.repo, "commit", "-qa", "--amend", "--no-edit")
         self.assertFalse(self.covers(git(self.repo, "rev-parse", "HEAD")))
 
+    def test_a_base_commit_is_not_a_review(self):
+        self.on_main({"other.py": lines(5)})
+        tip = git(self.repo, "rev-parse", "main")
+        git(self.repo, "merge", "-q", "--no-edit", "main")
+        head = git(self.repo, "rev-parse", "HEAD")
+        self.assertFalse(self.covers(head, reviewed=tip))
+        self.assertFalse(self.covers(head, reviewed=git(self.repo, "rev-parse", "main~1")))
+        self.on_main({"more.py": "1\n"})
+        git(self.repo, "switch", "-q", "main")
+        git(self.repo, "merge", "-q", "--no-edit", "f")  # the branch is now part of the base
+        self.publish()
+        self.assertFalse(self.covers(head))
+
+    def test_color_settings_do_not_change_the_answer(self):
+        for key in ("color.ui", "color.diff"):
+            git(self.repo, "config", key, "always")
+        self.on_main({"other.py": lines(500)})
+        git(self.repo, "rebase", "-q", "main")
+        rebased = git(self.repo, "rev-parse", "HEAD")
+        self.assertTrue(self.covers(rebased))
+        self.assertTrue(self.covers(commit(self.repo, {"small.py": "1\n"}), reviewed=rebased))
+
     def test_git_failure_is_not_covered(self):
         self.assertFalse(self.covers("b" * 40))
         self.assertFalse(review_covers(self.repo, self.reviewed, commit(self.repo, {"a": "1\n"}), "nope"))
@@ -203,6 +225,7 @@ class Gh:
         self.prs = {n["number"]: n for n in nodes}
         self.fail = set()
         self.others = set()
+        self.during = {}  # "number" or "ready": runs while that call is in flight
         self.calls = []
 
     def __call__(self, args, timeout=30):
@@ -217,11 +240,15 @@ class Gh:
                 return json.dumps({"data": {"search": {"nodes": [n for n in self.prs.values()
                                                            if n["state"] == "OPEN" and n["number"] not in self.others]}}})
             number = int(query.split("pullRequest(number: ")[1].split(")")[0])
+            self.during.get("number", lambda: None)()
             if "number" in self.fail or number not in self.prs:
                 raise RuntimeError("number boom")
             return json.dumps({"data": {"repository": {"p%d" % number: self.prs[number]}}})
-        if args[1] in self.fail:
-            raise RuntimeError("%s boom" % args[1])
+        name = "undo" if "--undo" in args else args[1]
+        if name == "ready":
+            self.during.get("ready", lambda: None)()
+        if name in self.fail:
+            raise RuntimeError("%s boom" % name)
         return ""
 
     def writes(self):
@@ -246,6 +273,18 @@ class Stubbed(Temp):
 
     def rows(self, now=1000):
         return {r["number"]: r for r in refresh(self.repo, "acme/widgets", now)}
+
+    def run_cli(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = pr_ready.main(list(args))
+        self.err = err.getvalue()
+        return code, out.getvalue()
+
+    def chdir(self):
+        cwd = os.getcwd()
+        os.chdir(self.repo)
+        self.addCleanup(os.chdir, cwd)
 
     def quietly(self, fn, *args):
         self.err = io.StringIO()
@@ -297,6 +336,37 @@ class Refresh(Stubbed):
         self.gh.fail.add("number")
         self.assertEqual(self.rows()[12]["blocker"], "ready")
 
+    def test_a_hold_set_while_the_old_one_is_read_is_kept(self):
+        self.led.set_pr(12, reviewed=SHA, held_by=476)
+        self.seen()
+        self.gh.prs[476] = node(476, state="MERGED")
+        self.gh.during["number"] = lambda: self.led.set_pr(12, held_by="Q-9")
+        row = self.rows()[12]
+        self.assertEqual((row["blocker"], row["held_by"]), ("held by question Q-9", "Q-9"))
+        self.assertEqual(self.led.pr(12)["held_by"], "Q-9")
+
+    def test_a_review_cleared_while_the_hold_is_read_counts(self):
+        self.led.set_pr(12, reviewed=SHA, held_by=476)
+        self.seen()
+        self.gh.prs[476] = node(476, state="MERGED")
+        self.gh.during["number"] = lambda: self.led.set_pr(12, reviewed=None)
+        self.assertEqual(self.rows()[12]["blocker"], "needs review")
+
+    def test_unknown_mergeable_keeps_the_last_known_blocker(self):
+        for mergeable, now in (("CONFLICTING", 1000), ("UNKNOWN", 2000), ("CONFLICTING", 3000)):
+            self.gh.prs[12] = node(12, mergeable=mergeable)
+            row = self.rows(now)[12]
+            self.assertEqual((row["blocker"], row["since"]), ("conflict", 1000), mergeable)
+        self.gh.prs[12] = node(12, mergeable="UNKNOWN", sha="b" * 40)  # a new head: nothing is known
+        self.assertEqual(self.rows(4000)[12]["blocker"], "needs review")
+
+    def test_unknown_mergeable_never_makes_a_pr_ready(self):
+        self.led.set_pr(12, reviewed=SHA)
+        self.seen()
+        self.assertEqual(self.rows()[12]["blocker"], "ready")
+        self.gh.prs[12] = node(12, mergeable="UNKNOWN")
+        self.assertEqual(self.rows()[12]["blocker"], "checks running")
+
     def test_hold_on_another_authors_open_pr_stays(self):
         self.led.set_pr(12, reviewed=SHA, held_by=476)
         self.gh.prs[476] = node(476)
@@ -323,7 +393,7 @@ class Refresh(Stubbed):
             self.rows()
 
 
-class Fetching(Stubbed):
+class Remote(Stubbed):
     """`origin` is a bare repo; the PR head and the new main commits exist only there."""
 
     def setUp(self):
@@ -333,7 +403,7 @@ class Fetching(Stubbed):
         git(self.repo, "remote", "add", "origin", self.origin)
         commit(self.repo, {"app.py": lines(10)})
         git(self.repo, "push", "-q", "origin", "main")
-        other = os.path.join(self.root, "other")
+        other = self.other = os.path.join(self.root, "other")
         git(self.root, "clone", "-q", self.origin, other)
         git(other, "switch", "-qc", "f")
         self.reviewed = commit(other, {"feature.py": lines(20)})
@@ -350,6 +420,7 @@ class Fetching(Stubbed):
         self.led.set_pr(12, reviewed=self.reviewed)
         self.seen(self.head)
 
+class Fetching(Remote):
     def state(self):
         return [git(self.repo, *a) for a in (["rev-parse", "HEAD"], ["for-each-ref", "refs/heads"],
                                              ["status", "--porcelain"])]
@@ -379,6 +450,53 @@ class Fetching(Stubbed):
     def test_network_failure_is_not_covered(self):
         git(self.repo, "remote", "set-url", "origin", os.path.join(self.root, "nowhere"))
         self.assertEqual(self.rows()[12]["blocker"], "needs review")
+
+
+class Reviewed(Remote):
+    """The PR's commits: `reviewed`, then `head`, a merge of the main tip `base_sha`."""
+
+    def setUp(self):
+        super().setUp()
+        self.led.set_pr(12, reviewed=None)
+        self.chdir()
+
+    def record(self, sha):
+        return self.run_cli("reviewed", "12", "--head", sha)[0]
+
+    def test_the_head_is_fetched_when_missing(self):
+        git(self.repo, "fetch", "-q", "origin", "main")
+        self.assertEqual(self.record(self.head), 0)
+        self.assertEqual(self.led.pr(12)["reviewed"], self.head)
+
+    def test_an_own_commit_of_the_pr_is_taken(self):
+        self.assertEqual(self.record(self.reviewed[:10]), 0)
+        self.assertEqual(self.led.pr(12)["reviewed"], self.reviewed)
+
+    def test_a_base_commit_is_refused(self):
+        self.assertEqual(self.record(self.base_sha), 2)
+        self.assertIn("#12", self.err)
+        self.assertEqual(self.led.pr(12).get("reviewed"), None)
+
+    def test_a_commit_that_is_not_in_the_pr_is_refused(self):
+        git(self.repo, "switch", "-qc", "local", self.reviewed)
+        self.assertEqual(self.record(commit(self.repo, {"z.py": "1\n"})), 2)
+        self.assertIn("push", self.err)
+        self.assertEqual(self.led.pr(12).get("reviewed"), None)
+
+    def test_a_failure_refuses_and_says_what_to_do(self):
+        url = git(self.repo, "remote", "get-url", "origin")
+        garbled = mock.patch.object(pr_ready.pr_watch, "fetch", side_effect=json.JSONDecodeError("x", "", 0))
+        with garbled:
+            self.assertEqual(self.record(self.reviewed), 1)
+        self.assertIn("run `reviewed` again", self.err)
+        for break_it in (lambda: self.gh.fail.add("number"),
+                         lambda: git(self.repo, "remote", "set-url", "origin", os.path.join(self.root, "nowhere"))):
+            self.gh.fail.clear()
+            git(self.repo, "remote", "set-url", "origin", url)
+            break_it()
+            self.assertEqual(self.record(self.reviewed), 1)
+            self.assertIn("run `reviewed` again", self.err)
+            self.assertEqual(self.led.pr(12).get("reviewed"), None)
 
 
 class Promote(Stubbed):
@@ -411,6 +529,80 @@ class Promote(Stubbed):
         self.gh.fail.add("edit")
         self.assertEqual(self.quietly(promote, [row]), [12])
         self.assertIn("edit boom", self.err.getvalue())
+
+    def test_a_rework_or_hold_during_the_fetch_stops_it(self):
+        row = self.draft_ready()
+        for change in ({"reviewed": None}, {"held_by": "Q-9"}):
+            self.led.set_pr(12, reviewed=SHA, held_by=None)
+            self.gh.during["number"] = lambda: self.led.set_pr(12, **change)
+            self.assertEqual(promote([row]), [], change)
+            self.assertEqual(self.gh.writes(), [], change)
+            self.assertNotIn("pending_label", self.led.pr(12))
+
+    def test_a_rework_or_hold_during_pr_ready_is_undone(self):
+        row = self.draft_ready()
+        for change in ({"reviewed": None}, {"held_by": 476}):
+            self.led.set_pr(12, reviewed=SHA, held_by=None)
+            self.gh.calls.clear()
+            self.gh.during["ready"] = lambda: self.led.set_pr(12, **change)
+            self.assertEqual(promote([row]), [], change)
+            self.assertEqual(self.gh.writes(), [["pr", "ready", "12", "-R", "acme/widgets"],
+                                                ["pr", "ready", "12", "--undo", "-R", "acme/widgets"]])
+            self.assertNotIn("pending_label", self.led.pr(12))
+            self.assertNotIn("promoted", self.led.pr(12))
+
+    def test_a_failed_undo_is_said(self):
+        row = self.draft_ready()
+        self.gh.during["ready"] = lambda: self.led.set_pr(12, reviewed=None)
+        self.gh.fail.add("undo")
+        self.assertEqual(self.quietly(promote, [row]), [])
+        self.assertIn("undo boom", self.err.getvalue())
+        self.assertEqual([c[1] for c in self.gh.writes()], ["ready", "ready"])
+
+    def left_draft(self):
+        self.gh.prs[12] = node(12, draft=False)
+        self.gh.calls.clear()
+        return list(self.rows().values())
+
+    def test_a_failed_label_is_repaired_on_a_later_pass(self):
+        row = self.draft_ready()
+        self.gh.fail.add("edit")
+        self.assertEqual(self.quietly(promote, [row]), [12])
+        rows = self.left_draft()
+        self.assertEqual(self.quietly(promote, rows), [])  # still failing, not reported twice
+        self.gh.fail.clear()
+        self.gh.calls.clear()
+        self.assertEqual(promote(rows), [])
+        self.assertEqual([c[1] for c in self.gh.writes()], ["edit"])
+        self.assertIn("ready for review", self.gh.writes()[0])
+        self.assertNotIn("pending_label", self.led.pr(12))
+        self.gh.calls.clear()
+        self.assertEqual(promote(rows), [])
+        self.assertEqual(self.gh.calls, [])
+
+    def test_a_timeout_that_worked_is_reported_once_and_labelled(self):
+        row = self.draft_ready()
+
+        def time_out():
+            raise subprocess.TimeoutExpired("gh", 30)
+        self.gh.during["ready"] = time_out
+        self.assertEqual(self.quietly(promote, [row]), [])
+        rows = self.left_draft()
+        self.assertEqual(promote(rows), [12])
+        self.assertEqual([c[1] for c in self.gh.writes()], ["edit"])
+        self.assertEqual(promote(rows), [])
+        self.assertEqual(self.led.pr(12)["promoted"], SHA)
+
+    def test_the_label_waits_until_the_pr_is_ready_again(self):
+        row = self.draft_ready()
+        self.gh.fail.add("edit")
+        self.quietly(promote, [row])
+        self.gh.fail.clear()
+        rows = self.left_draft()
+        self.led.set_pr(12, held_by="Q-9")
+        self.assertEqual(promote(rows), [])
+        self.assertEqual(promote(self.left_draft()), [])
+        self.assertEqual(self.gh.writes(), [])
 
     def test_only_ready_drafts(self):
         row = self.draft_ready()
@@ -445,16 +637,7 @@ class Cli(Stubbed):
         super().setUp()
         self.head = commit(self.repo, {"app.py": "1\n"})
         self.gh.prs[12] = node(12, sha=self.head)
-        cwd = os.getcwd()
-        os.chdir(self.repo)
-        self.addCleanup(os.chdir, cwd)
-
-    def run_cli(self, *args):
-        out, err = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = pr_ready.main(list(args))
-        self.err = err.getvalue()
-        return code, out.getvalue()
+        self.chdir()
 
     def test_reviewed_takes_a_short_sha_and_status_shows_the_risk(self):
         self.led.set_pr(12, promoted=self.head)
@@ -507,11 +690,11 @@ class Cli(Stubbed):
             self.assertNotIn("reviewed", self.led.pr(12))
 
     def test_rework_with_a_failed_undo_leaves_the_labels(self):
-        self.led.set_pr(12, reviewed=self.head)
-        self.gh.fail.add("ready")
+        self.led.set_pr(12, reviewed=self.head, pending_label={"reported": True})
+        self.gh.fail.add("undo")
         self.assertEqual(self.run_cli("rework", "12")[0], 1)
         self.assertEqual(self.gh.writes(), [["pr", "ready", "12", "--undo"]])
-        self.assertNotIn("reviewed", self.led.pr(12))
+        self.assertEqual(self.led.pr(12), {})
 
     def test_hold_after_none_removes_the_hold(self):
         self.led.set_pr(12, reviewed=self.head, held_by=476)

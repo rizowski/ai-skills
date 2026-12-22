@@ -167,6 +167,13 @@ class Ledger:
                     pr[name] = value
             return pr
 
+    def clear_pr(self, number, name, value):
+        """Remove a PR's field only when it still holds `value`, in one locked step."""
+        with self._change() as data:
+            pr = data["prs"].get(str(number), {})
+            if pr.get(name) == value:
+                pr.pop(name, None)
+
 
 def line(item):
     answer = " -> %s" % item["answer"] if item["answer"] is not None else ""
