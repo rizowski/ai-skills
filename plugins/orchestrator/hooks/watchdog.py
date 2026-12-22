@@ -92,7 +92,13 @@ def _sweep_is_due(cwd, now):
 
 def _promotion(row, again=False):
     text = "#%d is ready to merge%s: %s" % (row["number"], " again" if again else "", row["url"])
-    return text + (". Risk: %s" % " ".join(row["risk"].split()) if row["risk"] else "")
+    text += ". Risk: %s" % " ".join(row["risk"].split()) if row["risk"] else ""
+    # The first try is made before the news, so this wake can say it: nothing is said after the last try.
+    with contextlib.suppress(*pr_ready.FAILURES):
+        if pr_ready.label_is_missing(row):
+            text += ('. The label "%s" could not be set. The next %d polls try again. If the repo has no such label, '
+                     "create it; after that, set it by hand" % (pr_ready.READY_LABEL, pr_ready.LABEL_TRIES - 1))
+    return text
 
 
 def _lookup(slug, numbers):
@@ -270,12 +276,9 @@ def _told(entry, row, led, now):
     return told
 
 
-def _held_by_waiting(rows, promoted, may_wait=False):
-    """The blockers "held by #N" where N waits for the user, or is itself held by such a PR.
-
-    With may_wait, also where one pass of UNKNOWN hides whether N is ready."""
-    waiting = {r["number"] for r in rows if (not r["draft"] or r["number"] in promoted)
-               and (r["blocker"] == "ready" or may_wait and r["unknown"] and r["blocker"] == "checks running")}
+def _held_by_waiting(rows, promoted):
+    """The blockers "held by #N" where N waits for the user, or is itself held by such a PR."""
+    waiting = {r["number"] for r in rows if r["blocker"] == "ready" and (not r["draft"] or r["number"] in promoted)}
     while True:
         held = {"held by #%d" % n for n in waiting}
         more = {r["number"] for r in rows if r["blocker"] in held} - waiting
@@ -288,12 +291,13 @@ def _stalls(state, led, rows, prs, promoted, unread, now, news):
     asked = {"held by question %s" % i["id"] for i in led.open_items() if i["kind"] == "question"}
     old = state.get("stalls", {})
     stalls = {str(n): old[str(n)] for n in unread if str(n) in old}  # not seen is not gone
-    waiting, may_wait = _held_by_waiting(rows, promoted), _held_by_waiting(rows, promoted, may_wait=True)
+    waiting, has_unknown = _held_by_waiting(rows, promoted), any(r["unknown"] for r in rows)
     for row in rows:
         number = str(row["number"])
         entry = old.get(number)
         # On the first look an UNKNOWN can hide a ready PR, so the clock starts now and not at an old time.
-        is_unsure = not entry and (row["blocker"] in may_wait or row["blocker"] == "checks running" and row["unknown"])
+        is_unsure = not entry and (row["unknown"] if row["blocker"] == "checks running"
+                                   else has_unknown and row["blocker"].startswith("held by #"))
         # One pass of UNKNOWN turns a ready row into "checks running": the stuck draft keeps its clock.
         if (entry and entry["blocker"] == STUCK and not entry.get("unknown") and entry["head"] == row["head"]
                 and row["blocker"] == "checks running" and prs[row["number"]]["mergeable"] == "UNKNOWN"):

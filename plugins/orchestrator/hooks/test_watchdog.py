@@ -105,6 +105,27 @@ class Ticks(Temp):
         self.gh.prs[476] = node(476, draft=False)
         self.assertEqual(self.tick(1), [])
 
+    def test_a_label_that_could_not_be_set_is_said_once_with_the_promotion_or_the_repair(self):
+        self.reviewed()
+        self.gh.fail.add("edit")
+        note = 'The label "ready for review" could not be set.'
+        line, = self.tick()
+        self.assertIn("#476 is ready to merge: ", line)
+        self.assertIn(note, line)
+        self.gh.prs[476] = node(476, draft=False)
+        self.assertEqual([self.tick(m) for m in range(1, 31)], [[]] * 30)
+        self.gh.prs[476] = node(476, draft=False, checks="FAILURE")
+        self.tick(31)
+        self.gh.prs[476] = node(476, draft=False)
+        line, = self.tick(32)
+        self.assertIn("ready to merge again", line)
+        self.assertIn(note, line)
+
+    def test_a_failed_read_for_the_label_note_keeps_the_promotion(self):
+        self.reviewed()
+        with mock.patch.object(watchdog.pr_ready, "label_is_missing", side_effect=OSError("boom")):
+            self.assertIn("#476 is ready to merge", self.tick()[0])
+
     def test_a_stall_wakes_and_backs_off(self):
         self.reviewed()
         self.gh.prs[476] = node(476, checks="PENDING")
@@ -172,6 +193,21 @@ class Ticks(Temp):
         self.assertEqual(self.tick(600), [])
         self.gh.prs[477] = node(477, draft=False)
         self.assertEqual([self.tick(601), self.tick(700)], [[], []])
+
+    def test_unknown_at_the_end_of_a_chain_on_the_first_poll_is_no_stall(self):
+        self.held_by_477()
+        self.led.set_pr(475, reviewed=SHA, head=SHA, head_since=0, held_by=476)
+        self.gh.prs[475] = node(475)
+        self.tick()
+        self.st = {"cwd": self.repo}
+        self.gh.prs[477] = node(477, draft=False, mergeable="UNKNOWN")
+        self.assertEqual(self.tick(600), [])
+
+    def test_unknown_on_the_first_poll_does_not_hide_a_stall_that_is_sure(self):
+        self.tick()
+        self.st = {"cwd": self.repo}
+        self.gh.prs[476] = node(476, mergeable="UNKNOWN")
+        self.assertIn("needs review", self.tick(600)[0])
 
     def test_an_old_checks_running_with_unknown_on_the_first_poll_is_no_stall(self):
         self.quiet_pr()
