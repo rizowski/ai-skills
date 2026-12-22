@@ -4,8 +4,8 @@
 It blocks when
   - open questions, requests or landings of the ledger were last asked `reask_hours` ago or
     more (config, a positive number, default 4). A block marks them asked.
-  - the reply asks the user to merge or review a PR that is still a draft (one `gh pr view`
-    per PR; a `gh` failure never blocks).
+  - the reply asks the user to merge or review a PR that is still a draft, or calls it ready
+    for that (one `gh pr view` per PR; a `gh` failure never blocks).
 Never when stop_hook_active is true. Config key to switch it off: "due_gate": false.
 """
 
@@ -24,9 +24,13 @@ LEDGER_PY = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file_
 REASK_HOURS = 4
 GH_TIMEOUT = 5
 MAX_PRS = 3  # keeps the gh calls inside the hook's time limit
-HANDOVER = re.compile(r"\b(?:merge|review)\s+[\[*_`]*"
-                      r"(https://github\.com/[\w.-]+/[\w.-]+/pull/\d+|(?:(?:PR|pull request)\s*#?|#)\d+)",
-                      re.IGNORECASE)
+REF = r"(https://github\.com/[\w.-]+/[\w.-]+/pull/\d+|(?:(?:PR|pull request)\s*#?|#)\d+)"
+HANDOVERS = [re.compile(p, re.IGNORECASE) for p in (
+    r"\b(?:merge|review)\s+[\[*_`]*" + REF,
+    REF + r"[\])*_`]*\s+(?:is\s+(?:now\s+)?ready\s+(?:to\s+merge|for\s+review)"
+          r"|(?:is\s+)?(?:now\s+)?ready\s+for\s+your\s+review)\b",
+    r"\b(?:now\s+)?ready\s+(?:to\s+merge|for\s+(?:your\s+)?review):\s*[\[*_`]*" + REF,
+)]
 NEGATED = re.compile(r"(?:\bnot|\bnever|n['\u2019]t)\s+$", re.IGNORECASE)
 LEAD = ("Ask these again with AskUserQuestion. For each, offer: work on it, file it, or drop it. "
         "Record the choice with ledger.py resolve.")
@@ -34,9 +38,9 @@ LANDING = 'Close each landing with deploy evidence or "no deploy needed".'
 
 
 def handovers(reply):
-    """The PRs (URL or number) that the reply asks the user to merge or review."""
+    """The PRs (URL or number) that the reply hands to the user to merge or review."""
     refs = []
-    for m in HANDOVER.finditer(reply):
+    for m in (m for pattern in HANDOVERS for m in pattern.finditer(reply)):
         if not NEGATED.search(reply[:m.start()]):
             ref = m.group(1)
             ref = ref if ref.startswith("https:") else re.search(r"\d+$", ref).group()

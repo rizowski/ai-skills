@@ -88,6 +88,30 @@ class Questions(RepoBase):
         self.assertIsNone(self.post({"answers": {"A?": "no"}}))
         self.assertEqual(self.open(), [])
 
+    def chosen(self, question, label):
+        self.pre(question)
+        self.post({"answers": {question: label}})
+        item = [i for i in self.led.find([]) if i["kind"] == "question"][0]
+        self.assertEqual(item["answer"], label)
+        return item["status"]
+
+    def test_work_on_it_keeps_it_as_working(self):
+        self.assertEqual(self.chosen("A?", "Work on it (Recommended)"), "working")
+        self.assertEqual(self.answers(), {})
+
+    def test_file_it_files_it(self):
+        self.assertEqual(self.chosen("A?", "file it as an issue"), "filed")
+        self.assertEqual(self.answers(), {})
+
+    def test_drop_it_drops_it(self):
+        self.assertEqual(self.chosen("A?", "Drop It"), "dropped")
+        self.assertEqual(self.answers(), {})
+
+    def test_other_answers_stay_answered(self):
+        for n, label in enumerate(("Work on the API first", "Work on items", "Do not drop it")):
+            self.assertEqual(self.chosen("Q%d?" % n, label), "answered", label)
+        self.assertEqual(len(self.answers()), 3)
+
     def test_text_answers_with_quotes_and_commas(self):
         a, b, c = 'Use "main", or a branch?', "Ship it, today?", "Skipped?"
         for lead, tail in (("Your questions have been answered: ",
@@ -193,6 +217,26 @@ class DueGate(RepoBase):
             with self.subTest(reply=reply):
                 self.assertIn("#12 is a draft", self.stop(reply)["reason"])
                 self.assertEqual(self.gh_calls()[-1], "pr view %s --json isDraft,number" % ref)
+
+    def test_ready_claims_about_a_draft_block(self):
+        url = "https://github.com/o/r/pull/12"
+        for reply, ref in (("#12 is ready to merge.", "12"), ("#12 is now ready to merge", "12"),
+                           ("PR #12 is ready for review", "12"), ("%s is ready for review" % url, url),
+                           ("**#12** is now ready for your review", "12"), ("#12 ready for your review", "12"),
+                           ("[#12](%s) is ready to merge" % url, url), ("Ready to merge: #12", "12"),
+                           ("Now ready for review: %s" % url, url), ("Ready for your review: PR 12", "12")):
+            with self.subTest(reply=reply):
+                out = self.stop(reply)
+                self.assertIsNotNone(out)
+                self.assertIn("#12 is a draft", out["reason"])
+                self.assertEqual(self.gh_calls()[-1], "pr view %s --json isDraft,number" % ref)
+
+    def test_negated_ready_claims_read_nothing(self):
+        for reply in ("#12 is not ready to merge", "#12 is never ready for review", "#12 is not ready for your review",
+                      "#12 is not yet ready to merge", "Not ready to merge: #12", "never ready for review: #12",
+                      "#12 will be ready to merge after CI"):
+            self.assertIsNone(self.stop(reply), reply)
+        self.assertEqual(self.gh_calls(), [])
 
     def test_no_handover_reads_nothing(self):
         for reply in ("Do not merge #12 yet", "I will never merge #12", "Please don't review #12",

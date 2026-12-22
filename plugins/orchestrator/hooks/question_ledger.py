@@ -2,7 +2,8 @@
 """PreToolUse, PostToolUse and PostToolUseFailure hook on AskUserQuestion: keep every question.
 
 Pre saves each question as open in the ledger (scripts/ledger.py). Post resolves the
-questions that have an answer. A dialog that times out, is closed or gets no Post event
+questions that have an answer: an answer that starts with "work on it", "file it" or "drop it"
+sets working, filed or dropped, any other one answered. A dialog that times out, is closed or gets no Post event
 therefore leaves its questions open. Subagents do not ask the user, so their calls are
 ignored. Config key to switch it off: "question_ledger": false.
 """
@@ -16,6 +17,9 @@ import guard_lib  # noqa: E402  (also puts scripts/ on sys.path)
 from ledger import Ledger  # noqa: E402
 
 NO_ANSWER = "No response after"
+# The choices that due_gate asks to offer for a waiting item, and the status each one sets.
+CHOICES = {"work on it": "working", "file it": "filed", "drop it": "dropped"}
+CHOICE = re.compile(r"\s*(%s)\b" % "|".join(CHOICES), re.IGNORECASE)
 
 
 def answers_of(tool_response, questions):
@@ -63,7 +67,9 @@ def main():
         if item is None:
             continue
         if question in answers:
-            led.resolve(item["id"], "answered", answer=answers[question])
+            choice = CHOICE.match(answers[question])
+            status = CHOICES[choice.group(1).lower()] if choice else "answered"
+            led.resolve(item["id"], status, answer=answers[question])
         else:
             missed.append(item["id"])
     if missed:
