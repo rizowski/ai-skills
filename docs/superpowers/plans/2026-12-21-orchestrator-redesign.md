@@ -315,7 +315,7 @@ The controller session does this task itself: that repo does not let workers edi
 
 **Files:** Modify `.claude/hooks/lib.mjs`, `pr-ready-gate.mjs`, `finish-gate.mjs`, `review-record.mjs` or `review-finish.mjs`, `docs/hooks.md`, and tests `__tests__/{lib,pr-ready-gate}.test.mjs`.
 
-**Handoff reviews (approved by the user on 2026-12-22):** a finished review by athena covers a fix-round range. Limits: it counts only for commits after a full Claude `/code-review` and `/simplify` of the PR, never as the only review; it is tied to its Kanzo task and the exact start and head shas; nobody can write one by hand, so the gate reads the proof from where athena posts it and not from a local file; a PR that changes auth or security code needs a Claude review of every fix round, and the small follow-up rule does not apply to its code lines; the minimum agent count of a large `/simplify` stays for Claude records. First find out what athena posts today and whether its author can be verified. If it cannot, stop and ask the user.
+Reviews by athena are Task 10, a separate PR.
 
 **Interfaces — Produces:** `followUpLines(cwd, from, to, base) -> number | null` in `lib.mjs`, with the same skip list as Task 3; `diffLines` skips the same files. `missingReviews(head, records, isBase, isSmall, isFollowUp = () => false)`: a chain may start at a reviewed head `r` when `isFollowUp(r, head)` is true (`r` is an ancestor and `followUpLines` is under 150).
 
@@ -337,3 +337,21 @@ test("generated snapshots do not count", () => { /* temp repo: 6209-line *_snaps
 - [ ] **Step 3:** Implement and update `docs/hooks.md`.
 - [ ] **Step 4:** Run `pnpm test:hooks`. Expected: pass.
 - [ ] **Step 5:** Commit `hooks: a small follow-up keeps its review`, push, open the PR.
+
+### Task 10: Athena's reviews count for fix rounds (repo `Rizowskillc/the-monorepo`, own PR; the controller does it)
+
+Starts when the user has created the GitHub App and the worker in `rizowski/athena` posts the record below. It does not hold up Tasks 1 to 9.
+
+**The proof is a GitHub check run, not a comment.** Only the app that owns a check run can create or change it, while an account with write access can edit another author's comment. Record: name `athena-review`; `app.id` equals the app; `head_sha` is the reviewed head; `external_id` is the Kanzo task, for example `core#280`; `status` `completed`; `conclusion` `success` (no findings) or `neutral` (findings listed), never `failure`; `output.summary` is one JSON line `{"v":1,"pr":628,"start":"<40 hex>","head":"<40 hex>","skills":["code-review","simplify"]}`. The worker, not the agent, resolves both shas and refuses a mismatch.
+
+**Files:** Create `.claude/hooks/athena-review.mjs`, `__tests__/athena-review.test.mjs`. Modify `pr-ready-gate.mjs`, `docs/hooks.md`.
+
+**Interfaces — Produces:** `ATHENA_APP_ID` (a constant in the file); `athenaRecords(checkRuns, prNumber) -> [{skill, start, head, task}]`.
+
+Limits: a record extends a chain only when the chain below it ends in a full Claude review of both skills that starts on the base branch; a PR that changes auth or security code ignores athena records.
+
+- [ ] **Step 1: Write failing tests:** an app record covers a fix round after a full Claude review; it does not count as the only review; another app id, another PR number, a `head` that differs from `head_sha`, a short sha, an unfinished run and broken JSON each give no record; a security PR ignores the record; a failed `gh` call gives no records.
+- [ ] **Step 2:** Run `pnpm test:hooks`. Expected: FAIL.
+- [ ] **Step 3:** Implement with `gh api repos/<slug>/commits/<sha>/check-runs?check_name=athena-review&filter=all`.
+- [ ] **Step 4:** Run `pnpm test:hooks`. Expected: pass. Then check one real athena review on an open PR.
+- [ ] **Step 5:** Commit `hooks: count athena reviews of fix rounds`, push, open the PR.
