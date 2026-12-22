@@ -447,9 +447,11 @@ def judge_section(out, labels, checks):
     out("  checked by a person: %d, marked right: %s" % (done, "%d%%" % round(100.0 * checks["right"] / done) if done else "-"))
 
 
-def report(weeks, ledger_path, out=print):
+def report(weeks, ledger_path, out=print, now=None):
+    """now is the end of the window in epoch seconds (default: the current time)."""
     ledger = Ledger(ledger_path)
-    since = (datetime.now(timezone.utc) - timedelta(weeks=weeks)).strftime("%Y-%m-%dT%H:%M:%S")
+    end = datetime.fromtimestamp(time.time() if now is None else now, timezone.utc)
+    since = (end - timedelta(weeks=weeks)).strftime("%Y-%m-%dT%H:%M:%S")
     rows = ledger.runs_since(since)
     denials = ledger.denials_since(since)
     labels, checks = ledger.label_counts_since(since), ledger.check_counts_since(since)

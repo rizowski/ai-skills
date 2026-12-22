@@ -10,6 +10,7 @@ import os
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -18,6 +19,8 @@ import score  # noqa: E402
 import transcripts  # noqa: E402
 
 SECRET = "SECRETPROMPTTEXT"
+# The fixture runs are dated 2026-11-20, so the report window must end near then.
+REPORT_NOW = datetime(2026, 11, 28, tzinfo=timezone.utc).timestamp()
 SID = "11111111-aaaa-bbbb-cccc-222222222222"
 USAGE = {"input_tokens": 10, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0, "output_tokens": 5}
 
@@ -223,7 +226,7 @@ class ScoreTest(unittest.TestCase):
         with open(self.ledger, "rb") as fh:
             self.assertNotIn(SECRET.encode(), fh.read())
         out = []
-        score.report(4, self.ledger, out=out.append)
+        score.report(4, self.ledger, out=out.append, now=REPORT_NOW)
         text = "\n".join(out)
         self.assertNotIn(SECRET, text)
         self.assertIn("owner/repo#42", text)
@@ -298,7 +301,7 @@ class ScoreTest(unittest.TestCase):
         self.scan([good_worker("a1")])
         self.assertEqual(self.denials(), {"git-push": 2, "protected-file": 1})
         out = []
-        score.report(4, self.ledger, out=out.append)
+        score.report(4, self.ledger, out=out.append, now=REPORT_NOW)
         text = "\n".join(out)
         self.assertIn("DENIALS BY RULE", text)
         self.assertRegex(text, r"git-push\s+2")
@@ -309,7 +312,7 @@ class ScoreTest(unittest.TestCase):
         rows = self.scan([good_worker("a1"), good_worker("a3"), bad])
         self.assertEqual(len(rows), 3)
         out = []
-        score.report(4, self.ledger, out=out.append)
+        score.report(4, self.ledger, out=out.append, now=REPORT_NOW)
         text = "\n".join(out)
         self.assertIn("BY MODEL", text)
         self.assertRegex(text, r"claude-sonnet-5-5\s+2\s+\d+\s+0%")
