@@ -29,6 +29,8 @@ export type OrchView = {
   needsYou: Ask[]
   isPrsFailed: boolean
   isLedgerFailed: boolean
+  /** A PR read has ended, well or badly: until then an empty pane is still loading. */
+  isPrsRead: boolean
 }
 
 /** A question the person asked and the answer to it, kept until they dismiss it. */

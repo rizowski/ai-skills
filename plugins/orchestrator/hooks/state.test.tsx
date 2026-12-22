@@ -48,6 +48,10 @@ type World = {
   timeOut?: () => void
   /** How many PR reads the engine cuts short. */
   cuts?: number
+  /** While true, an MCP call gets no answer until `answerLate`. */
+  isMcpHung?: boolean
+  /** Answers the last hung MCP call with these tasks. */
+  answerLate?: (tasks: unknown[]) => void
   /** While true, a PR read waits for `release`. */
   isHeld?: boolean
   release?: () => void
@@ -70,7 +74,8 @@ const done = (stdout: string, exitCode = 0, stderr = '') => ({
   value: { exitCode, stdout, stderr, isStdoutTruncated: false, isStderrTruncated: false },
 })
 
-const start = async ($: Parameters<TestBody>[0], on: Parameters<TestBody>[1], w: World) => {
+/** Begins a session without waiting for session.start: `started` resolves when it returns. */
+const begin = async ($: Parameters<TestBody>[0], on: Parameters<TestBody>[1], w: World) => {
   const commands: string[] = []
   on('command.register', (_, e) => {
     commands.push(e.name)
@@ -84,7 +89,14 @@ const start = async ($: Parameters<TestBody>[0], on: Parameters<TestBody>[1], w:
   }))
   on('fs.exists', (_, e) => ({ value: e.path === '/repo/.claude/orchestrator-tasks.json' }))
   on('fs.read', () => ({ value: JSON.stringify({ sources: [{ type: 'mcp', server: 'kanzo', tool: 'list_tasks' }] }) }))
-  on('mcp.call', () => ({ value: { content: [{ type: 'text', text: JSON.stringify({ tasks: w.tasks ?? [] }) }], isError: false } }))
+  const listed = (tasks: unknown[]) => ({ value: { content: [{ type: 'text' as const, text: JSON.stringify({ tasks }) }], isError: false } })
+  on('mcp.call', () => {
+    if (!w.isMcpHung) return listed(w.tasks ?? [])
+
+    return new Promise<ReturnType<typeof listed>>(resolve => {
+      w.answerLate = tasks => resolve(listed(tasks))
+    })
+  })
   on('agent.list', () => ({ value: (w.agents ?? []) as never }))
   on('tool.call', () => ({ result: { ok: true } }))
   on('prompt.submit', (_, e) => ({ text: e.text }))
@@ -134,10 +146,21 @@ const start = async ($: Parameters<TestBody>[0], on: Parameters<TestBody>[1], w:
     return done(JSON.stringify(isPrs ? (w.prs ?? []) : (w.open ?? [])))
   })
   const clock = mock.clock(on, { now: NOW })
-  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const run = { isStarted: false }
+  const started = $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true }).then(() => {
+    run.isStarted = true
+  })
   await clock.settle()
 
-  return { clock, commands }
+  return { clock, commands, run, started }
+}
+
+const start = async ($: Parameters<TestBody>[0], on: Parameters<TestBody>[1], w: World) => {
+  const session = await begin($, on, w)
+  await session.started
+  await session.clock.settle()
+
+  return session
 }
 
 /** Draws the pane and returns all of its text. `width` also makes the draw new input. */
@@ -673,4 +696,92 @@ test('a dialog of a subagent, or another tool, reads nothing', async ($, on) => 
   await clock.settle()
 
   expect(w.calls).toEqual([])
+})
+
+test('a hung MCP call in session.start holds no question back, and the hook returns at the 20 s limit', async ($, on) => {
+  const w = world({ isMcpHung: true, open: [Q1] })
+  const { clock, run, started } = await begin($, on, w)
+  expect(await text($)).toContain('Needs you: isolation')
+
+  await clock.advance(19_000)
+  expect(run.isStarted).toBe(false)
+  await clock.advance(1_000)
+  await started
+
+  const all = await text($, 61)
+  expect(all).toContain('Could not read tasks (kanzo: no answer in 20 s)')
+  expect(all).toContain('Needs you: isolation')
+})
+
+test('a hung MCP call keeps the last tasks, holds no later question, and the next period reads again', async ($, on) => {
+  const w = world({ tasks: [DOING] })
+  const { clock } = await start($, on, w)
+  w.isMcpHung = true
+  await clock.advance(2 * 60 * 1000)
+
+  // A write while the task read still hangs shows its question at once.
+  w.open = [Q1]
+  await $.tool.call({ tool: 'Bash', command: 'python3 -I scripts/ledger.py add question x' })
+  await clock.settle()
+  expect(await text($)).toContain('Needs you: isolation')
+
+  await clock.advance(20_000)
+  const expired = await text($, 61)
+  expect(expired).toContain('Fix the probe')
+  expect(expired).toContain('Could not read tasks')
+
+  w.open = []
+  await clock.advance(2 * 60 * 1000)
+  expect(await text($, 62)).not.toContain('Needs you')
+})
+
+test('a late answer of an expired task read is ignored, and the next period reads the tasks', async ($, on) => {
+  const w = world({ tasks: [DOING] })
+  const { clock } = await start($, on, w)
+  w.isMcpHung = true
+  await clock.advance(2 * 60 * 1000)
+  await clock.advance(20_000)
+  const answerLate = w.answerLate
+
+  answerLate?.([{ id: 'shop#8', title: 'Stale answer', status: 'doing' }])
+  await clock.settle()
+  expect(await text($)).not.toContain('Stale answer')
+
+  w.isMcpHung = false
+  w.tasks = [{ id: 'shop#9', title: 'Fresh answer', status: 'doing' }]
+  await clock.advance(2 * 60 * 1000)
+  const all = await text($, 61)
+  expect(all).toContain('Fresh answer')
+  expect(all).not.toContain('Could not read')
+})
+
+for (const isJoining of [false, true]) {
+  test(`/orchestrator-tasks returns at the limit while the MCP server hangs, joining a read: ${isJoining}`, async ($, on) => {
+    const w = world()
+    const { clock } = await start($, on, w)
+    w.isMcpHung = true
+    if (isJoining) await clock.advance(2 * 60 * 1000 + 5_000)
+
+    let answer = ''
+    const command = $.command.run({ command: 'orchestrator-tasks' }).then(result => {
+      answer = result.text ?? ''
+    })
+    await clock.settle()
+    await clock.advance(20_000)
+    await command
+
+    expect(answer).toContain('Orchestrator tasks pane opened')
+  })
+}
+
+test('an empty pane says Loading until the first PR read has ended', async ($, on) => {
+  const w = world({ isHeld: true })
+  const { clock } = await start($, on, w)
+  const before = await text($)
+  expect(before).toContain('Loading…')
+  expect(before).not.toContain('Nothing in progress.')
+
+  w.release?.()
+  await clock.settle()
+  expect(await text($, 61)).toBe('Nothing in progress.')
 })

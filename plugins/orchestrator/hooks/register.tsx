@@ -58,8 +58,8 @@ const PR_WRITE = /\bgh\s+pr\s+(?:create|edit|ready|merge|close|reopen)\b/
 /** A command that writes with one of the plugin's scripts. */
 const SCRIPT_WRITE = /\b(?:pr_ready\.py["']?\s+(?:reviewed|hold|rework)|ledger\.py["']?\s+(?:add|resolve))\b/
 
-const EMPTY: OrchView = { loaded: null, error: null, ready: [], needsYou: [], isPrsFailed: false, isLedgerFailed: false }
-const view = atom({ plugin: 'orchestrator', key: 'view' } as const, EMPTY, { shape: 'view-4' })
+const EMPTY: OrchView = { loaded: null, error: null, ready: [], needsYou: [], isPrsFailed: false, isLedgerFailed: false, isPrsRead: false }
+const view = atom({ plugin: 'orchestrator', key: 'view' } as const, EMPTY, { shape: 'view-5' })
 const NO_QUESTIONS: TrackedQuestion[] = []
 /** The questions the person asked and their answers, newest last, until dismissed. */
 const questions = atom({ plugin: 'orchestrator', key: 'questions' } as const, NO_QUESTIONS, { shape: 'questions-1' })
@@ -159,6 +159,16 @@ const githubCache = async ($: EngineInterface, now: number): Promise<GithubCache
 
 type Project = { remote: string | null; root: string }
 
+/**
+ * Settles as `work` does, or rejects after `ms`. The work is not stopped: its
+ * late answer goes nowhere. For a call that has no time limit of its own.
+ */
+const within = <T,>($: EngineInterface, ms: number, work: Promise<T>) =>
+  new Promise<T>((resolve, reject) => {
+    const timer = $.clock.after(ms, () => reject(new Error(`no answer in ${ms / 1000} s`)))
+    void work.then(resolve, reject).finally(() => timer.cancel())
+  })
+
 const loadSource = async ($: EngineInterface, source: Source, project: Project, now: number): Promise<Loaded> => {
   if (source.type === 'github') return loadGithub(source, project.remote, argv => $.process.run(argv, { timeoutMs: GH_TIMEOUT_MS }), await githubCache($, now))
   if (source.type === 'markdown') {
@@ -167,7 +177,7 @@ const loadSource = async ($: EngineInterface, source: Source, project: Project, 
 
   return loadMcp(
     source,
-    (server, tool, args) => $.mcp.call(server, tool, args),
+    (server, tool, args) => within($, GH_TIMEOUT_MS, $.mcp.call(server, tool, args)),
     path => $.fs.read(path),
   )
 }
@@ -222,20 +232,26 @@ const readTasks = async (
 /** Puts what one read found in the pane's view, which redraws the pane. */
 const show = ($: EngineInterface, part: Partial<OrchView>) => update($, view, prev => ({ ...(prev ?? EMPTY), ...part }))
 
-/** Reads the tasks and the ledger's questions once. Never throws: see `refresh`. */
-const readLocalOnce = async ($: EngineInterface) => {
+/** Reads the tasks once. Never throws: see `refresh`. */
+const readTasksOnce = async ($: EngineInterface) => {
   isReadForced = isForced
   isForced = false
   try {
     const now = await $.clock.now()
-    await Promise.allSettled([
-      readTasks($, now).then(({ loaded, error, isAborted }) =>
-        isAborted ? undefined : show($, loaded ? { loaded, error: null } : { error }),
-      ),
-      readNeedsYou($).then(needsYou => show($, needsYou ? { needsYou, isLedgerFailed: false } : { isLedgerFailed: true })),
-    ])
+    const { loaded, error, isAborted } = await readTasks($, now)
+    if (!isAborted) await show($, loaded ? { loaded, error: null } : { error })
   } catch {
-    // The clock could not be read; the next period tries again.
+    // The clock or the view failed; the next period tries again.
+  }
+}
+
+/** Reads the ledger's questions once. Never throws: see `refresh`. */
+const readLedgerOnce = async ($: EngineInterface) => {
+  try {
+    const needsYou = await readNeedsYou($)
+    await show($, needsYou ? { needsYou, isLedgerFailed: false } : { isLedgerFailed: true })
+  } catch {
+    // Cut short; the next period tries again.
   }
 }
 
@@ -247,14 +263,15 @@ const readPrsOnce = async ($: EngineInterface) => {
     const ready = await readReady($, isLive)
     // A live read that did not work is still owed.
     if (!ready) isStateStale ||= isLive
-    await show($, ready ? { ready, isPrsFailed: false } : { isPrsFailed: true })
+    await show($, ready ? { ready, isPrsFailed: false, isPrsRead: true } : { isPrsFailed: true, isPrsRead: true })
   } catch {
     isStateStale ||= isLive
   }
 }
 
-const localReads: Serial = { running: undefined, isStale: false }
-/** A lane of its own, so a slow GitHub holds back neither the tasks nor the questions. */
+/** Each part has a lane of its own, so a slow tracker or GitHub holds back no other. */
+const taskReads: Serial = { running: undefined, isStale: false }
+const ledgerReads: Serial = { running: undefined, isStale: false }
 const prReads: Serial = { running: undefined, isStale: false }
 /** Set by a refresh that follows a write: the shared GitHub read may be reused only if it is under 30 seconds old. */
 let isForced = false
@@ -263,7 +280,9 @@ let isReadForced = false
 /** Set by a write to the PRs or the ledger: the next read skips the saved PR rows. */
 let isStateStale = false
 
-const readLocal = ($: EngineInterface) => runSerial(localReads, () => readLocalOnce($))
+const readLocal = async ($: EngineInterface) => {
+  await Promise.all([runSerial(taskReads, () => readTasksOnce($)), runSerial(ledgerReads, () => readLedgerOnce($))])
+}
 const readPrs = ($: EngineInterface) => runSerial(prReads, () => readPrsOnce($))
 
 /** Prunes the worker maps from the agent list, for when the Workers pane is not drawn. */
@@ -346,9 +365,13 @@ export const register: Register = (on, options) => {
   on('command.run', { command: COMMAND }, async $ => {
     await $.ui.open({ id: PANE, title: TITLE })
     isStateStale = true
-    await refresh($, true)
+    // A read that joins a hung one waits for that one and then its own, so the wait has its own limit.
+    const isRead = await within($, GH_TIMEOUT_MS, refresh($, true)).then(
+      () => true,
+      () => false,
+    )
 
-    return { text: 'Orchestrator tasks pane opened and refreshed.' }
+    return { text: `Orchestrator tasks pane opened${isRead ? ' and refreshed' : '; the refresh is still running'}.` }
   })
 
   on('tool.call', { tool: MCP_TOOL }, async ($, e, next) => {
@@ -458,7 +481,7 @@ export const register: Register = (on, options) => {
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Button, Link, Markdown, Text } = $.ui.resolve(e)
-    const { loaded, error, ready, needsYou, isPrsFailed, isLedgerFailed } = await read($, view)
+    const { loaded, error, ready, needsYou, isPrsFailed, isLedgerFailed, isPrsRead } = await read($, view)
     const scriptError = errorLine(isPrsFailed, isLedgerFailed)
     const asked = [...(await read($, questions))].reverse()
     const width = Math.max(12, e.props.bodyColumns ?? 40)
@@ -470,8 +493,9 @@ export const register: Register = (on, options) => {
     const others = agents.filter(a => a.parentId === undefined && !working.some(t => namesTask(a.description, t, working)))
     const isWorking = working.length > 0 || others.length > 0
     const isEmpty = !isWorking && ready.length === 0 && needsYou.length === 0 && asked.length === 0
-    // Before the first read of the tasks there is nothing to say yet, and a failed one says so itself.
-    const quiet = loaded ? (isEmpty ? 'Nothing in progress.' : null) : error === null ? 'Loading…' : null
+    // Before the first reads of the tasks and the PRs there is nothing to say yet, and a failed task read says so itself.
+    const empty = isPrsRead ? 'Nothing in progress.' : 'Loading…'
+    const quiet = loaded ? (isEmpty ? empty : null) : error === null ? 'Loading…' : null
     const agentLine = (description: string, type: string, startTime: number) => {
       const tail = ` · ${type} · ${duration(now - startTime)}`
 
