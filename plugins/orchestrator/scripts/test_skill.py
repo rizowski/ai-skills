@@ -27,16 +27,19 @@ class Skill(unittest.TestCase):
     def test_is_short(self):
         self.assertLessEqual(len(read(ORCHESTRATOR, "SKILL.md").splitlines()), MAX_LINES)
 
-    def test_scripts_it_names_exist(self):
-        names = set(re.findall(r"[\w-]+\.(?:py|sh)\b", read(ORCHESTRATOR, "SKILL.md")))
-        self.assertTrue(names)
-        there = set(os.listdir(os.path.join(PLUGIN, "scripts"))) | set(os.listdir(os.path.join(PLUGIN, "hooks")))
-        self.assertEqual(names - there, set())
+    def assert_named_files_exist(self, pattern, folders):
+        there = {name for folder in folders for name in os.listdir(folder)}
+        found = {path: set(re.findall(pattern, read(path))) for path in instruction_files()}
+        self.assertTrue(found[os.path.join(ORCHESTRATOR, "SKILL.md")])
+        for path, names in found.items():
+            with self.subTest(file=os.path.relpath(path, PLUGIN)):
+                self.assertEqual(names - there, set())
 
-    def test_references_it_names_exist(self):
-        names = set(re.findall(r"references/([\w-]+\.md)\b", read(ORCHESTRATOR, "SKILL.md")))
-        self.assertTrue(names)
-        self.assertEqual(names - set(os.listdir(os.path.join(ORCHESTRATOR, "references"))), set())
+    def test_scripts_they_name_exist(self):
+        self.assert_named_files_exist(r"[\w-]+\.(?:py|sh)\b", [os.path.join(PLUGIN, "scripts"), os.path.join(PLUGIN, "hooks")])
+
+    def test_references_they_name_exist(self):
+        self.assert_named_files_exist(r"references/([\w-]+\.md)\b", [os.path.join(ORCHESTRATOR, "references")])
 
     def test_nothing_describes_a_flow_that_is_gone(self):
         files = instruction_files()

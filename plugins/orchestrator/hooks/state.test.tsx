@@ -268,6 +268,19 @@ test('only open questions of the ledger show, oldest first, with their age', asy
   expect(all).not.toMatch(/a landing|a request/)
 })
 
+test('a request that was asked again waits for the user, and one that was only recorded does not', async ($, on) => {
+  const all = await draw($, on, {
+    open: [
+      { ...question('R-1', 'asked twice', 30, 'request'), asked: 2 },
+      { ...question('R-2', 'only recorded', 30, 'request'), asked: 1 },
+      { ...question('L-3', 'a landing', 30, 'landing'), asked: 2 },
+    ],
+  })
+
+  expect(all).toContain('Needs you: asked twice (30m)')
+  expect(all).not.toMatch(/only recorded|a landing/)
+})
+
 test('a title or a question longer than the pane is cut, and the age stays', async ($, on) => {
   await start($, on, world({ prs: [row(7, { title: 'x'.repeat(80) })], open: [question('Q-1', `${'y'.repeat(80)}\nmore`, 7)] }))
 

@@ -3,6 +3,7 @@
 
 One instance per session. Every poll marks reviewed PRs ready (pr_ready) and looks for
   - a PR that left draft, merged (opens a landing in the ledger) or closed
+  - a PR out of draft that was blocked and is ready again
   - a failed check, a merge conflict, or review activity by someone other than the viewer
   - a PR put back in draft after it was marked ready
   - a PR with the same blocker for 60 minutes, or ready and still a draft because it cannot be
@@ -85,8 +86,8 @@ def _sweep_is_due(cwd, now):
     return True
 
 
-def _promotion(row):
-    text = "#%d is ready to merge: %s" % (row["number"], row["url"])
+def _promotion(row, again=False):
+    text = "#%d is ready to merge%s: %s" % (row["number"], " again" if again else "", row["url"])
     return text + (". Risk: %s" % " ".join(row["risk"].split()) if row["risk"] else "")
 
 
@@ -209,8 +210,10 @@ def _changes(state, slug, prs, unread, news):
 def _put_back(led, rows, now, news):
     """Say once that a PR which someone put back in draft will not be marked ready again."""
     for row in rows:
-        number = row["number"]
-        if not (row["undone"] and row["blocker"] == "ready") or led.pr(number).get("told_draft") == row["head"]:
+        number, told = row["number"], led.pr(row["number"]).get("told_draft")
+        if told and not row["draft"]:
+            led.set_pr(number, told_draft=None)  # out of draft again, so the next time is news
+        if row["blocker"] != pr_ready.PUT_BACK or told:
             continue
         led.set_pr(number, told_draft=row["head"])
         text = ("#%d is back in draft after it was marked ready, and it will not be marked ready again "
@@ -244,8 +247,8 @@ def _stalls(state, led, rows, prs, promoted, unread, now, news):
                     or not failed or failed["head"] != row["head"]):
                 continue
             blocker, mark, since = STUCK, ("at", failed["at"]), failed["at"]
-        elif row["blocker"] in asked:
-            continue
+        elif row["blocker"] in asked or row["blocker"] == pr_ready.PUT_BACK:
+            continue  # the due gate asks the question again; the user chose the draft state
         else:
             blocker, mark, since = row["blocker"], ("since", row["since"]), row["since"]
         if not entry or entry["blocker"] != blocker or entry.get(mark[0]) != mark[1]:
@@ -259,6 +262,8 @@ def _stalls(state, led, rows, prs, promoted, unread, now, news):
             else:
                 text = "#%s is stalled: %s for %s: %s" % (number, blocker, pr_ready._age(now - since), row["url"])
                 news.append((text, text))
+                if not row["draft"]:
+                    led.set_pr(row["number"], was_blocked=True)  # reported, so the repair is news too
             entry["wait"] = min(entry["wait"] * 2, STALL_CAP)
             entry["next"] = now + entry["wait"]
         stalls[number] = entry
@@ -299,6 +304,9 @@ def _poll(state, now, news):
         for number in promoted:
             text = _promotion(by_number[number])
             news.append(("%s %s" % (text, now), text))  # the ledger's `promoted` stops a repeat
+        for number in pr_ready.ready_again(rows):
+            text = _promotion(by_number[number], again=True)
+            news.append(("%s %s" % (text, now), text))  # the ledger's `was_blocked` stops a repeat
         _finished(led, prs, found, now, news)
         _changes(state, slug, prs, unread, news)
         _put_back(led, rows, now, news)

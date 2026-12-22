@@ -13,9 +13,9 @@ from ledger import Ledger
 
 TIMEOUT = ("No response after 60s \u2014 the user may be away from keyboard. Proceed using your best judgment "
            "based on the context so far; you can re-ask this question later if it's still relevant.")
-LEAD = ("Ask these again with AskUserQuestion. For each, offer: work on it, file it, or drop it. "
-        "Record the choice with ledger.py resolve.")
-LANDING = 'Close each landing with deploy evidence or "no deploy needed".'
+LEAD = "Ask these again with AskUserQuestion, word for word. The answer is saved for you."
+LANDING = ('Close each landing with deploy evidence or "no deploy needed", or leave it open while a step of the '
+           'user is left.')
 
 
 class RepoBase(Base):
@@ -239,6 +239,24 @@ class DueGate(RepoBase):
         self.assertIn("Q-1: Merge order?", out["reason"])
         self.assertNotIn(LANDING, out["reason"])
         self.assertIsNone(self.stop())  # marked asked, due again in 4 h
+
+    def test_a_question_offers_its_options_and_a_request_the_three_choices(self):
+        self.led.add("question", "Postgres or SQLite?", options=("Postgres", "SQLite"), now=0)
+        reason = self.stop()["reason"]
+        self.assertIn("Q-1: Postgres or SQLite? (options: Postgres; SQLite)", reason)
+        self.assertIn('offer its own options again plus "Drop it"', reason)
+        self.assertIn('ledger.py resolve <Q-ID> done --answer', reason)
+        self.assertNotIn("Request (R)", reason)
+        self.assertNotIn("Record the choice", reason)
+        self.old("request", "Add dark mode")
+        reason = self.stop()["reason"]
+        self.assertIn("Request (R): offer work on it, file it, or drop it.", reason)
+        self.assertNotIn("Question (Q)", reason)
+
+    def test_an_open_landing_blocks_once_in_the_reask_time(self):
+        self.old("landing", "PR 7 landed")
+        self.assertIn("or leave it open while a step of the user is left", self.stop()["reason"])
+        self.assertEqual([self.stop() for _ in range(3)], [None] * 3)
 
     def test_landings_are_listed_apart(self):
         self.old("landing", "PR 7 landed")

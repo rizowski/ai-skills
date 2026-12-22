@@ -631,6 +631,86 @@ class Promote(Stubbed):
         self.led.set_pr(12, promoted=None)
         self.assertEqual(promote([self.draft_ready()]), [12])
 
+    def test_a_pr_put_back_in_draft_stays_there_whatever_is_pushed(self):
+        self.assertEqual(promote([self.draft_ready()], 1000), [12])
+        self.gh.prs[12] = node(12, sha="b" * 40)
+        self.seen("b" * 40)
+        with mock.patch.object(pr_ready, "_fetch_for_review", return_value=True), \
+                mock.patch.object(pr_ready, "review_covers", return_value=True):
+            row = self.rows(5000)[12]
+            self.assertEqual((row["blocker"], row["undone"]), ("put back in draft", True))
+            self.gh.calls.clear()
+            self.assertEqual(promote([row], 5000), [])
+            self.assertEqual(promote([{**row, "blocker": "ready"}], 5000), [])  # a row of an older read
+            self.assertEqual(self.gh.writes(), [])
+            self.gh.prs[12] = node(12, sha="b" * 40, checks="FAILURE")
+            self.assertEqual(self.rows(5001)[12]["blocker"], "checks failing")
+
+    def test_a_late_draft_answer_is_not_yet_put_back(self):
+        self.assertEqual(promote([self.draft_ready()], 1000), [12])
+        self.assertEqual(self.rows(1119)[12]["blocker"], "ready")
+        self.gh.calls.clear()
+        self.assertEqual(promote([self.rows(1119)[12]], 1119), [])
+        self.assertEqual(self.gh.writes(), [])
+        self.assertEqual(self.rows(1120)[12]["blocker"], "put back in draft")
+
+    def test_a_pr_reviewed_again_while_out_of_draft_is_protected_too(self):
+        self.gh.prs[12] = node(12, draft=False)
+        self.rows(1000)  # `reviewed` cleared the marker, and the PR is seen out of draft
+        self.gh.prs[12] = node(12)
+        self.assertEqual(self.rows(1001)[12]["blocker"], "put back in draft")
+
+    def test_a_blocked_pr_that_is_ready_again_is_returned_once_and_relabelled(self):
+        for bad in ({"mergeable": "CONFLICTING"}, {"checks": "FAILURE"}):
+            self.gh.prs[12] = node(12, draft=False, labels=("step: fixing review", "bug"), **bad)
+            rows = list(self.rows().values())
+            self.gh.calls.clear()
+            self.assertEqual(pr_ready.ready_again(rows), [], bad)
+            rows = self.left_draft()
+            self.gh.fail.add("number")
+            self.assertEqual(self.quietly(pr_ready.ready_again, rows), [])  # not lost
+            self.gh.fail.clear()
+            self.assertEqual(pr_ready.ready_again(rows), [12], bad)
+            self.assertEqual([c[1] for c in self.gh.writes()], ["edit"])
+            self.assertIn("ready for review", self.gh.writes()[0])
+            self.assertEqual(pr_ready.ready_again(self.left_draft()), [])
+
+    def test_a_failed_read_is_not_a_blocked_pr(self):
+        self.gh.prs[12] = node(12, draft=False, sha="b" * 40)
+        self.seen("b" * 40)
+        for fetched, covered in ((False, False), (True, None)):
+            with mock.patch.object(pr_ready, "_fetch_for_review", return_value=fetched), \
+                    mock.patch.object(pr_ready, "review_covers", return_value=covered):
+                self.assertEqual(self.rows()[12]["blocker"], "needs review")
+            self.assertNotIn("was_blocked", self.led.pr(12))
+            self.led.set_pr(12, blocker=None)
+        with mock.patch.object(pr_ready, "_fetch_for_review", return_value=True), \
+                mock.patch.object(pr_ready, "review_covers", return_value=False):
+            self.rows()
+        self.assertTrue(self.led.pr(12)["was_blocked"])
+
+    def test_a_git_that_can_never_judge_the_review_is_a_blocked_pr(self):  # older than 2.40
+        self.gh.prs[12] = node(12, draft=False, sha="b" * 40)
+        with mock.patch.object(pr_ready, "_fetch_for_review", return_value=True), \
+                mock.patch.object(pr_ready, "review_covers", return_value=None):
+            self.rows(1000)
+            self.assertNotIn("was_blocked", self.led.pr(12))
+            self.rows(1060)
+        self.assertTrue(self.led.pr(12)["was_blocked"])
+
+    def test_an_unreadable_hold_is_not_a_blocked_pr(self):
+        self.gh.prs[12] = node(12, draft=False)
+        self.gh.prs[476] = node(476, state="CLOSED")
+        self.led.set_pr(12, held_by=476)
+        self.assertEqual(self.rows()[12]["blocker"], "ready")
+        self.gh.fail.add("number")
+        self.assertEqual(self.quietly(self.rows)[12]["blocker"], "held by #476")
+        self.assertNotIn("was_blocked", self.led.pr(12))
+        self.gh.fail.clear()
+        self.gh.prs[476] = node(476)
+        self.assertEqual(self.rows()[12]["blocker"], "held by #476")
+        self.assertTrue(self.led.pr(12)["was_blocked"])
+
     def test_saved_rows_do_not_still_say_draft_after_a_promotion(self):
         row = self.draft_ready()
         self.assertTrue(pr_ready.saved_rows(self.repo, row["since"], 120))

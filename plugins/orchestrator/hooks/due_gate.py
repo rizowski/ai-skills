@@ -32,9 +32,13 @@ HANDOVERS = [re.compile(p, re.IGNORECASE) for p in (
     r"\b(?:now\s+)?ready\s+(?:to\s+merge|for\s+(?:your\s+)?review):\s*[\[*_`]*" + REF,
 )]
 NEGATED = re.compile(r"(?:\bnot|\bnever|n['\u2019]t)\s+$", re.IGNORECASE)
-LEAD = ("Ask these again with AskUserQuestion. For each, offer: work on it, file it, or drop it. "
-        "Record the choice with ledger.py resolve.")
-LANDING = 'Close each landing with deploy evidence or "no deploy needed".'
+LEAD = "Ask these again with AskUserQuestion, word for word. The answer is saved for you."
+QUESTION = ('Question (Q): offer its own options again plus "Drop it". If the user says to work on it or file it '
+            'instead, settle the question with ledger.py resolve <Q-ID> done --answer "...", or remove a hold on it '
+            'with pr_ready.py hold <PR> --after none: a PR that waits for it stays held until then.')
+REQUEST = "Request (R): offer work on it, file it, or drop it."
+LANDING = ('Close each landing with deploy evidence or "no deploy needed", or leave it open while a step of the '
+           'user is left.')
 
 
 def handovers(reply):
@@ -59,7 +63,12 @@ def is_draft(ref, cwd):
 
 
 def listed(lead, items):
-    return "\n".join([lead] + ["  %s: %s" % (i["id"], " ".join(i["text"].split())) for i in items])
+    """The lead and one line for each item, with the options of a question."""
+    lines = [lead]
+    for i in items:
+        options = " (options: %s)" % "; ".join(i["options"]) if i["kind"] == "question" and i["options"] else ""
+        lines.append("  %s: %s%s" % (i["id"], " ".join(i["text"].split()), options))
+    return "\n".join(lines)
 
 
 def main():
@@ -79,7 +88,12 @@ def main():
     if due:
         landings = [i for i in due if i["kind"] == "landing"]
         asks = [i for i in due if i["kind"] != "landing"]
-        notes += [listed(lead, items) for lead, items in ((LEAD, asks), (LANDING, landings)) if items]
+        if asks:
+            kinds = {i["kind"] for i in asks}
+            rules = [rule for kind, rule in (("question", QUESTION), ("request", REQUEST)) if kind in kinds]
+            notes.append("\n".join([listed(LEAD, asks)] + rules))
+        if landings:
+            notes.append(listed(LANDING, landings))
         notes.append('ledger.py: python3 -I "%s" resolve ID STATUS [--answer ANSWER]' % LEDGER_PY)
         led.mark_asked([i["id"] for i in due], now)
     if notes:

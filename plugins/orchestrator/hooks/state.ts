@@ -55,7 +55,8 @@ export async function readReady($: EngineInterface, isLive: boolean): Promise<Re
 }
 
 /**
- * The open questions of the ledger, the oldest first. Requests and landings are the agent's own work.
+ * The open questions of the ledger and the requests that were asked again, the oldest first. A request that
+ * was only recorded, and a landing, are the agent's own work.
  * Resolves and rejects as readReady does.
  */
 export async function readNeedsYou($: EngineInterface): Promise<Ask[] | undefined> {
@@ -64,7 +65,7 @@ export async function readNeedsYou($: EngineInterface): Promise<Ask[] | undefine
 
     return items
       .flatMap(i =>
-        isRecord(i) && i.kind === 'question' && typeof i.id === 'string' && typeof i.text === 'string' && typeof i.created === 'number'
+        isRecord(i) && (i.kind === 'question' || (i.kind === 'request' && Number(i.asked) > 1)) && typeof i.id === 'string' && typeof i.text === 'string' && typeof i.created === 'number'
           ? [{ id: i.id, text: i.text, created: i.created * 1000 }]
           : [],
       )

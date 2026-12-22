@@ -7,15 +7,17 @@ Usage: python3 -I pr_ready.py status [--json] [--max-age SECONDS]
        python3 -I pr_ready.py rework N
 
 The blocker is the first of: conflict, checks failing, needs review, held by #N,
-held by question Q-N, checks running; else ready. A PR is not ready until its head
-has been seen for 120 s. `reviewed` records a full review
-of the PR's head or of one of its own commits. Later commits keep that review while they change fewer than 150
-lines of code. `rework` clears the review, puts the PR back in draft and labels it
+held by question Q-N, checks running; else ready. A PR that was marked ready and is a draft
+again is "put back in draft" unless it has a conflict or a failed check, and it stays a draft
+until `reviewed` runs again. A PR is not ready until its head has been seen for 120 s.
+`reviewed` records a full review of the PR's head or of one of its own commits. Later commits
+keep that review while they change fewer than 150 lines of code. `rework` clears the review, puts the PR back in draft and labels it
 `step: fixing review`. `hold N --after none` removes a hold.
 
 `status` changes nothing on GitHub. It writes the ledger, and for a reviewed PR it
 may fetch commits (never a local branch, the index or the checkout). Promotion is
-`promote()`, which only other scripts call.
+`promote()`, and `ready_again()` finds the PRs out of draft that were blocked and are
+ready again. Only other scripts call these two.
 
 Every read of the rows is saved in the state folder. `status --max-age SECONDS` prints the saved
 rows, and asks GitHub nothing, when they are younger than that. `reviewed`, `hold`, `rework` and a
@@ -40,6 +42,8 @@ from ledger import Ledger  # noqa: E402
 
 FOLLOW_UP_LIMIT = 150
 HEAD_WAIT = 120
+DRAFT_LAG = 120  # GitHub may still answer "draft" this long after `gh pr ready`
+PUT_BACK = "put back in draft"
 GIT_TIMEOUT = 60
 SKIPPED = ("*.md", "*.lock", "*lock.json", "*lock.yaml", "*_snapshot.json", "*.snap")
 SETTLED = ("answered", "done", "dropped")
@@ -127,7 +131,7 @@ def _patch_id(root, base_ref, commit):
 
 
 def review_covers(cwd, reviewed, head, base):
-    """True when the review of `reviewed` still stands for `head`. Any git failure is False."""
+    """True when the review of `reviewed` still stands for `head`, None when git could not tell."""
     if reviewed == head:
         return True
     try:
@@ -141,11 +145,11 @@ def review_covers(cwd, reviewed, head, base):
             total = _changed_lines(root, reviewed, head, base_ref)
             return total is not None and total < FOLLOW_UP_LIMIT
         if ancestor != 1:
-            return False
+            return None
         before = _patch_id(root, base_ref, reviewed)
         return bool(before) and before == _patch_id(root, base_ref, head)
     except FAILURES:
-        return False
+        return None
 
 
 def _has(cwd, commit):
@@ -166,13 +170,13 @@ def _fetch_base(cwd, base):
 
 
 def _fetch_for_review(cwd, led, pr, rec):
-    """Get the PR head and the base branch when one of them is new. Failures only print."""
+    """Get the PR head and the base branch when one of them is new. False, and a printed line, on a failure."""
     number, head = pr["number"], pr["sha"]
     pair = [head, pr["base_sha"]]
     try:
         have_head = _has(cwd, head)
         if have_head and rec.get("fetched") == pair:
-            return
+            return True
         if not have_head:
             _fetch_head(cwd, number)
         # Every new head or base: a merge in the head may bring base commits that are not here yet.
@@ -180,15 +184,18 @@ def _fetch_for_review(cwd, led, pr, rec):
         led.set_pr(number, fetched=pair)
     except FAILURES as e:
         print("pr_ready: #%d: %s" % (number, e), file=sys.stderr)
+        return False
+    return True
 
 
 def _current_hold(slug, led, number, prs):
-    """The PR's record as it is now, and the PR numbers and question ids that hold it.
+    """The PR's record as it is now, the PR numbers and the question ids that hold it, and False
+    when the held PR could not be read.
 
     Reading the held PR takes a while, so the answer counts only while the hold is unchanged."""
     while True:
         held_by = led.pr(number).get("held_by")
-        pr_numbers, question_ids = set(), set()
+        pr_numbers, question_ids, is_read = set(), set(), True
         if isinstance(held_by, str):
             settled = {i["id"] for i in led.find([]) if i["kind"] == "question" and i["status"] in SETTLED}
             question_ids = {held_by} - settled
@@ -199,7 +206,7 @@ def _current_hold(slug, led, number, prs):
                 state = pr_watch.fetch(slug, [held_by])[held_by]["state"]
             except FAILURES as e:
                 print("pr_ready: #%d stays held, #%d could not be read: %s" % (number, held_by, e), file=sys.stderr)
-                state = None
+                state, is_read = None, False
             if state == "MERGED":
                 led.clear_pr(number, "held_by", held_by)  # for good, so a later failed read cannot bring it back
                 continue
@@ -207,7 +214,7 @@ def _current_hold(slug, led, number, prs):
                 pr_numbers = {held_by}
         rec = led.pr(number)
         if rec.get("held_by") == held_by:
-            return rec, pr_numbers, question_ids
+            return rec, pr_numbers, question_ids, is_read
 
 
 def saved_path(cwd):
@@ -246,7 +253,9 @@ def refresh(cwd, slug, now, prs=None):
 
     `prs` is the answer of pr_watch.fetch(slug, []) when the caller already has it.
     A row is {number, title, url, blocker, since, risk, draft}, plus what promote() checks.
-    `undone` is true for a draft at a head that was already marked ready: promote() leaves it."""
+    `undone` is true for a draft that was already marked ready, at any head: promote() leaves it.
+    The record of a PR out of draft gets `was_blocked` when something is wrong with it, for
+    ready_again(). "checks running" is not wrong, and neither is a review or a hold that could not be read."""
     cwd = os.path.abspath(cwd)
     prs = pr_watch.fetch(slug, []) if prs is None else prs
     led = Ledger(cwd)
@@ -254,13 +263,14 @@ def refresh(cwd, slug, now, prs=None):
     for number in sorted(prs):
         pr, rec = prs[number], led.pr(number)
         head, reviewed = pr["sha"], rec.get("reviewed")
-        covered = False
+        covered, is_judged = False, True
         if reviewed:
-            if reviewed != head:
-                _fetch_for_review(cwd, led, pr, rec)
+            fetched = reviewed == head or _fetch_for_review(cwd, led, pr, rec)
             covered = review_covers(cwd, reviewed, head, pr["base"])
+            # A git failure that repeats is no bad read: a git that is too old never judges it.
+            is_judged = fetched and (covered is not None or rec.get("blocker") == "needs review")
         # Last, because it reads the record the row is made from.
-        rec, held_prs, held_questions = _current_hold(slug, led, number, prs)
+        rec, held_prs, held_questions, is_hold_read = _current_hold(slug, led, number, prs)
         covered = covered and rec.get("reviewed") == reviewed
         mergeable, known = pr["mergeable"], rec.get("mergeable")
         if mergeable == "UNKNOWN":
@@ -274,12 +284,22 @@ def refresh(cwd, slug, now, prs=None):
         # Ready needs a live MERGEABLE. On a new head CI may not have registered all of its checks yet.
         if word == "ready" and (pr["mergeable"] != "MERGEABLE" or now - head_since < HEAD_WAIT):
             word = "checks running"
+        found = {}
+        undone = pr["draft"] and bool(rec.get("promoted"))
+        if undone and word not in ("conflict", "checks failing") and now - rec.get("promoted_at", 0) >= DRAFT_LAG:
+            word = PUT_BACK
+        elif not pr["draft"]:
+            is_known = is_judged if word == "needs review" else is_hold_read or not word.startswith("held by")
+            if word not in ("ready", "checks running") and is_known:
+                found["was_blocked"] = True
+            if rec.get("reviewed") and not rec.get("promoted"):
+                found.update(promoted=head, promoted_at=0)  # out of draft by another way: also kept if put back
         since = rec["since"] if rec.get("blocker") == word else now
-        led.set_pr(number, blocker=word, since=since, head=head, head_since=head_since, mergeable=known)
+        led.set_pr(number, blocker=word, since=since, head=head, head_since=head_since, mergeable=known, **found)
         rows.append({"number": number, "title": pr["title"], "url": pr["url"], "blocker": word, "since": since,
                      "risk": rec.get("risk"), "draft": pr["draft"], "head": head, "slug": slug, "cwd": cwd,
                      "reviewed": reviewed, "held_by": rec.get("held_by"),
-                     "undone": pr["draft"] and rec.get("promoted") == head,
+                     "undone": undone,
                      "unknown": pr["mergeable"] == "UNKNOWN"})
     _save(cwd, rows, now)
     return rows
@@ -319,7 +339,7 @@ def _label(row, led, pr):
               file=sys.stderr)
 
 
-def _mark_ready(row, led):
+def _mark_ready(row, led, now):
     """Take a draft out of draft. True when it left draft and stays out."""
     number = row["number"]
     pr = _live(row, draft=True)
@@ -328,8 +348,8 @@ def _mark_ready(row, led):
     # The ledger is read last, in the same locked step that stores the marker. The marker goes in before
     # the call: `gh` can succeed on GitHub and still time out here.
     rec = led.set_pr(number, pending_label={"reported": False})
-    # `promoted` is the head this code already marked ready: someone put it back in draft.
-    if _changed(rec, row) or rec.get("promoted") == row["head"]:
+    # `promoted` stays until the next `reviewed`: someone put the PR back in draft.
+    if _changed(rec, row) or rec.get("promoted"):
         led.set_pr(number, pending_label=None)
         return False
     failed = None
@@ -350,14 +370,14 @@ def _mark_ready(row, led):
         failed.from_ready_call = True
         raise failed
     try:
-        led.set_pr(number, promoted=row["head"], pending_label={"reported": True})
+        led.set_pr(number, promoted=row["head"], promoted_at=now, was_blocked=None, pending_label={"reported": True})
     except FAILURES as e:
         print("pr_ready: #%d is ready, but: %s" % (number, e), file=sys.stderr)
     _label(row, led, pr)
     return True
 
 
-def _finish_label(row, led):
+def _finish_label(row, led, now):
     """Retry the label of a PR that left draft. True when that PR was never reported as promoted."""
     number = row["number"]
     if not led.pr(number).get("pending_label"):
@@ -368,9 +388,33 @@ def _finish_label(row, led):
     if pr is None or not marker or _changed(rec, row):
         return False
     if not marker["reported"]:
-        led.set_pr(number, promoted=row["head"], pending_label={"reported": True})
+        led.set_pr(number, promoted=row["head"], promoted_at=now, was_blocked=None, pending_label={"reported": True})
     _label(row, led, pr)
     return not marker["reported"]
+
+
+def ready_again(rows):
+    """The PRs out of draft that were blocked and are ready now, each one once. Sets their ready label.
+
+    The mark is in the ledger, so neither a restart nor another session says it twice."""
+    again = []
+    for row in rows:
+        number = row["number"]
+        if row["draft"] or row["blocker"] != "ready":
+            continue
+        try:
+            led = Ledger(row["cwd"])
+            if not led.pr(number).get("was_blocked"):
+                continue
+            pr = _live(row, draft=False)
+            if pr is None or _changed(led.pr(number), row):
+                continue
+            led.set_pr(number, was_blocked=None, pending_label={"reported": True})
+            _label(row, led, pr)
+            again.append(number)
+        except FAILURES as e:
+            print("pr_ready: #%d is ready again, but it could not be read: %s" % (number, e), file=sys.stderr)
+    return again
 
 
 def _note_attempt(row, now, error=None, done=False):
@@ -425,7 +469,7 @@ def promote(rows, now=None):
             continue
         step = _mark_ready if row["draft"] else _finish_label
         try:
-            done = step(row, Ledger(row["cwd"]))
+            done = step(row, Ledger(row["cwd"]), now)
             if done:
                 promoted.append(row["number"])
                 _forget_rows(row["cwd"])  # they still say draft
@@ -481,14 +525,14 @@ def _own_commit(cwd, number, sha):
 
 def _reviewed(cwd, led, args):
     full = _own_commit(cwd, args.number, args.head)
-    led.set_pr(args.number, reviewed=full, risk=args.risk or None, promoted=None, promote_failed=None,
-               told_draft=None)
+    led.set_pr(args.number, reviewed=full, risk=args.risk or None, promoted=None, promoted_at=None,
+               promote_failed=None, told_draft=None)
 
 
 def _rework(led, number):
     # The review goes first: if gh then fails, the PR still cannot be promoted.
-    led.set_pr(number, reviewed=None, risk=None, promoted=None, pending_label=None, promote_failed=None,
-               told_draft=None)
+    led.set_pr(number, reviewed=None, risk=None, promoted=None, promoted_at=None, pending_label=None,
+               promote_failed=None, told_draft=None, was_blocked=None)
     pr_watch.gh(["pr", "ready", str(number), "--undo"])
     try:
         slug = pr_watch.repo_slug(None)

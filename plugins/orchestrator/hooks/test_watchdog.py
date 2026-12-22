@@ -328,7 +328,88 @@ class Ticks(Temp):
             for minute, value in ((1, bad), (10, good), (20, bad), (30, bad)):
                 self.gh.prs[476] = node(476, draft=False, **{kind: value})
                 woke.append(self.tick(minute))
-            self.assertEqual(woke, [[line % URL], [], [line % URL], []], kind)
+            again = [] if good == "PENDING" else [self.AGAIN]
+            self.assertEqual(woke, [[line % URL], again, [line % URL], []], kind)
+
+    AGAIN = "#476 is ready to merge again: %s" % URL
+
+    def test_a_repaired_pr_is_news_once_and_gets_its_label_back(self):
+        for bad in ({"mergeable": "CONFLICTING"}, {"checks": "FAILURE"}):
+            self.reviewed(risk=RISK)
+            self.gh.prs[476] = node(476, draft=False)
+            self.st = {"cwd": self.repo}
+            self.assertEqual(self.tick(0), [])
+            self.gh.prs[476] = node(476, draft=False, labels=("step: fixing review",), **bad)
+            self.assertEqual(len(self.tick(1)), 1)
+            self.assertEqual(self.tick(2), [])
+            self.st = {"cwd": self.repo}  # a restart that lost its state
+            self.assertEqual(self.tick(3), [])
+            self.gh.prs[476] = node(476, draft=False, labels=("step: fixing review",))
+            self.gh.calls.clear()
+            self.assertEqual(self.tick(4), [self.AGAIN + ". Risk: " + RISK], bad)
+            self.assertEqual(self.gh.writes(), [["pr", "edit", "476", "-R", "acme/widgets", "--add-label",
+                                                 "ready for review", "--remove-label", "step: fixing review"]])
+            self.assertEqual([self.tick(5), self.tick(300)], [[], []])
+            self.st = {"cwd": self.repo}
+            self.assertEqual([self.tick(301), self.tick(302)], [[], []])
+
+    def test_a_repair_with_a_new_head_waits_for_its_checks(self):
+        self.quiet_pr()
+        self.tick()
+        self.gh.prs[476] = node(476, draft=False, mergeable="CONFLICTING")
+        self.assertTrue(self.tick(1))
+        with mock.patch.object(watchdog.pr_ready, "_fetch_for_review", return_value=True), \
+                mock.patch.object(watchdog.pr_ready, "review_covers", return_value=True):
+            woke = []
+            for minute, fields in ((2, {"mergeable": "UNKNOWN"}), (3, {"checks": "PENDING"}), (4, {}), (5, {})):
+                self.gh.prs[476] = node(476, draft=False, sha="b" * 40, **fields)
+                woke.append(self.tick(minute))
+        self.assertEqual(woke, [[], [], [self.AGAIN], []])
+
+    def test_a_push_whose_checks_only_run_again_is_no_news(self):
+        self.quiet_pr()
+        self.tick()
+        with mock.patch.object(watchdog.pr_ready, "_fetch_for_review", return_value=True), \
+                mock.patch.object(watchdog.pr_ready, "review_covers", return_value=True):
+            for minute, checks in ((1, "PENDING"), (2, "PENDING"), (5, "SUCCESS"), (6, "SUCCESS")):
+                self.gh.prs[476] = node(476, draft=False, sha="b" * 40, checks=checks)
+                self.assertEqual(self.tick(minute), [], minute)
+        self.assertEqual(self.gh.writes(), [])
+
+    def test_checks_that_were_reported_as_stalled_are_news_when_they_pass(self):
+        self.quiet_pr()
+        self.gh.prs[476] = node(476, draft=False, checks="PENDING")
+        self.tick()
+        self.assertIn("checks running", self.tick(60)[0])
+        self.gh.prs[476] = node(476, draft=False)
+        self.assertEqual(self.tick(61), [self.AGAIN])
+
+    def test_a_failed_read_of_a_ready_pr_is_no_news(self):
+        self.quiet_pr()
+        self.tick()
+        self.gh.fail.add("search")
+        self.assertEqual(self.tick(1), [])
+        self.gh.fail.clear()
+        with mock.patch.object(watchdog.pr_ready, "_fetch_for_review", return_value=False), \
+                mock.patch.object(watchdog.pr_ready, "review_covers", return_value=False):
+            self.gh.prs[476] = node(476, draft=False, sha="b" * 40)
+            self.assertEqual(self.tick(2), [])
+        self.gh.prs[476] = node(476, draft=False)
+        self.assertEqual([self.tick(3), self.tick(10)], [[], []])
+
+    def test_a_put_back_pr_stays_draft_after_a_push(self):
+        self.reviewed()
+        self.assertTrue(self.tick())
+        self.gh.prs[476] = node(476, draft=False)
+        self.tick(1)
+        self.gh.prs[476] = node(476)
+        self.assertIn("back in draft", self.tick(10)[0])
+        self.gh.calls.clear()
+        self.gh.prs[476] = node(476, sha="b" * 40)
+        with mock.patch.object(watchdog.pr_ready, "_fetch_for_review", return_value=True), \
+                mock.patch.object(watchdog.pr_ready, "review_covers", return_value=True):
+            self.assertEqual([self.tick(m) for m in (11, 14, 80, 600)], [[]] * 4)
+        self.assertEqual(self.gh.writes(), [])
 
     def search_misses(self, minute, unreadable=False):
         """One poll whose search answer lacks every PR."""
@@ -369,14 +450,15 @@ class Ticks(Temp):
         self.reviewed()
         self.assertTrue(self.tick())
         self.assertEqual(len(self.gh.writes()), 2)  # ready, label
-        lines = self.tick(1)  # the stub still says draft: someone put it back
+        self.assertEqual(self.tick(1), [])  # GitHub can answer late, so one draft answer says nothing yet
+        lines = self.tick(2)  # the stub still says draft: someone put it back
         self.assertEqual(len(lines), 1)
         self.assertIn("#476 is back in draft", lines[0])
         self.assertIn(URL, lines[0])
         other = {"cwd": self.repo}
         self.assertEqual(watchdog.tick(other, 100000 + 600), [])  # another session does not say it again
         # Someone chose the draft state: it does not stall as a stuck promotion.
-        self.assertEqual([self.tick(m) for m in (2, 60, 180, 600)], [[]] * 4)
+        self.assertEqual([self.tick(m) for m in (3, 60, 180, 600)], [[]] * 4)
         self.assertEqual(len(self.gh.writes()), 2)
 
     def test_ready_and_put_back_are_said_again_after_a_new_review_of_the_same_head(self):

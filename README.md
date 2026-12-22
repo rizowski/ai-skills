@@ -268,7 +268,7 @@ Version 2.0.0 removed the pane because it read only the Work MCP server. Version
 
 ### Questions
 
-The `QUESTIONS` section starts with the questions that the orchestrator asked and you did not answer, as `Needs you:` with their age. Below them are the questions that you typed in this session, with Claude's answers.
+The `QUESTIONS` section starts with the questions that the orchestrator asked and you did not answer, as `Needs you:` with their age. An unfinished request of yours is there too once it was asked again. Below them are the questions that you typed in this session, with Claude's answers.
 
 - After each prompt that you type, the small fast model labels it `question` or `task`. It also sees the end of the previous reply. A polite request such as "can we add X?" counts as a task. The label runs while the turn runs, so it never delays the prompt. It costs one small model call per prompt. A prompt of 3 words or fewer with no `?` gets no label and no call.
 - When a turn that answered a question ends, the question appears, collapsed, with the newest first. If the pane is closed, it opens.

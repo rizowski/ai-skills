@@ -23,7 +23,8 @@ What to capture:
 How to attach it. `gh` cannot upload images or video, so each PR gets its own orphan branch,
 `pr-evidence-<pr number>`:
 
-1. Open the draft PR first, to get its number.
+1. Open the draft PR first, to get its number. Under one PR per feature, only the worker of the
+   last task opens it, so that worker captures the evidence for the whole feature.
 2. Make a second worktree outside the repo with
    `git worktree add --detach ../<repo>-evidence-<pr>`. In it, run
    `git switch --orphan pr-evidence-<pr>`.
@@ -47,7 +48,9 @@ goes back to a worker.
 ## Labels
 
 An open PR that an agent still works on carries exactly one `step:` label. Change it at each
-transition with `gh pr edit <n> --remove-label "<old>" --add-label "<new>"`:
+transition with `gh pr edit <n> --remove-label "<old>" --add-label "<new>"`. A PR out of draft
+gets one only while it has a blocker. For a small fix without a blocker, such as an answer to a
+comment, it keeps `ready for review`, because nothing would set that label back. The labels:
 
 - `step: building`
 - `step: code review`
@@ -56,7 +59,9 @@ transition with `gh pr edit <n> --remove-label "<old>" --add-label "<new>"`:
 - `step: waiting on merge order`
 
 `pr_ready.py` sets two labels itself. A promotion replaces the `step:` label with
-`ready for review`, and `rework` sets `step: fixing review`. The repo must have both labels. If
+`ready for review`, and so does a repair: when a PR out of draft was blocked and is `ready`
+again, the watchdog sets that label back and wakes you once. `rework` sets
+`step: fixing review`. The repo must have both labels. If
 `ready for review` is missing, the PR still leaves draft and the watchdog tries the label
 again at each poll. Create a missing label with `gh label create "<name>"`.
 
@@ -69,9 +74,10 @@ one thing that blocks it and for how long. The first that applies wins:
 |---|---|
 | `conflict` | A `fix` agent merges the base branch. |
 | `checks failing` | A `fix` agent repairs the check. |
+| `put back in draft` | Nothing. I put it back after it was marked ready. When I want it finished, do the work and record a review again. |
 | `needs review` | Review the PR, or record a review that is done. |
 | `held by #N` | Finish that PR. The hold clears when it merges or closes. |
-| `held by question Q-N` | Get the answer. The hold clears when the question is answered, done or dropped. |
+| `held by question Q-N` | Get the answer. The hold clears when the question is answered, done or dropped. If I only say "work on it" or "file it", the PR stays held: settle the question with `ledger.py resolve <Q-ID> done --answer "..."`, or run `pr_ready.py hold <n> --after none`. |
 | `checks running` | Nothing. A new head also waits here for 120 seconds, so that CI can register its checks. |
 | `ready` | If it is still a draft, the watchdog marks it ready at its next poll. |
 
@@ -84,4 +90,5 @@ one thing that blocks it and for how long. The first that applies wins:
 - `rework <n>` clears the review and puts the PR back in draft.
 - `gh pr ready` cannot name a commit, so a push in the same second can slip into the
   promotion. The next poll judges the new head.
-- If I put a promoted PR back in draft, it stays there until a review is recorded again.
+- If I put a promoted PR back in draft, it stays there, whatever is pushed, until `reviewed` runs
+  again. GitHub can answer late, so this blocker shows only 120 seconds after the promotion.
