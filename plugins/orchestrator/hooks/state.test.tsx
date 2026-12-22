@@ -542,6 +542,22 @@ test('the description of an agent line is cut to the pane, and the type and time
   await ui.unmount()
 })
 
+test('a long agent type is cut with its line, and the run time stays', async ($, on) => {
+  const type = 'impeccable:impeccable-finish-reviewer'
+  await start($, on, world({ agents: [running(type, 'read the logs of the sync worker'), running('b'.repeat(40), 'ok', { status: 'waiting' })] }))
+
+  for (const width of [30, 12]) {
+    const ui = await $.ui.mount({ ...PANE, props: { ...PANE.props, bodyColumns: width }, surface: 'terminal' })
+    const [long, short] = [(await ui.find({ type: 'Text', text: /^r/ }))?.text ?? '', (await ui.find({ type: 'Text', text: /^(ok|…).*b/ }))?.text ?? '']
+    expect(long.length).toBeLessThanOrEqual(width)
+    if (width === 30) {
+      expect(long).toBe('read the … · impeccab… · 4m12s')
+      expect(short).toBe(`ok · ${'b'.repeat(16)}… · 4m12s`)
+    }
+    await ui.unmount()
+  }
+})
+
 test('an idle teammate is not current work; a waiting or pending agent is', async ($, on) => {
   const w = world({
     tasks: [doing('shop#1', 'Fix the probe')],

@@ -498,9 +498,13 @@ export const register: Register = (on, options) => {
     const empty = isPrsRead ? 'Nothing in progress.' : 'Loading…'
     const quiet = loaded ? (isEmpty ? empty : null) : error === null ? 'Loading…' : null
     const agentLine = (description: string, type: string, startTime: number) => {
-      const tail = ` · ${type} · ${duration(now - startTime)}`
+      const what = description.replace(/\s+/g, ' ').trim()
+      const time = ` · ${duration(now - startTime)}`
+      const room = width - time.length - 3
+      // A long type leaves the description at least half of the room, or all it needs.
+      const tail = ` · ${truncate(type, Math.max(Math.floor(room / 2), room - what.length))}${time}`
 
-      return `${truncate(description.replace(/\s+/g, ' ').trim(), width - tail.length)}${tail}`
+      return truncate(`${truncate(what, width - tail.length)}${tail}`, width)
     }
     const needsLine = (text: string, created: number) => {
       const tail = ` (${age(now - created)})`
