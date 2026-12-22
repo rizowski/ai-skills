@@ -62,8 +62,9 @@ comment, it keeps `ready for review`, because nothing would set that label back.
 `ready for review`, and so does a repair: when a PR out of draft was blocked and is `ready`
 again, the watchdog sets that label back and wakes you once. `rework` sets
 `step: fixing review`. The repo must have both labels. If
-`ready for review` is missing, the PR still leaves draft and the watchdog tries the label
-again at each poll. Create a missing label with `gh label create "<name>"`.
+`ready for review` is missing, the PR still leaves draft. The label is tried 10 times, once at
+each poll, and then you set it yourself. If `rework` says that the labels were not changed,
+run it again. Create a missing label with `gh label create "<name>"`.
 
 ## Blockers
 
@@ -81,12 +82,18 @@ one thing that blocks it and for how long. The first that applies wins:
 | `checks running` | Nothing. A new head also waits here for 120 seconds, so that CI can register its checks. |
 | `ready` | If it is still a draft, the watchdog marks it ready at its next poll. |
 
+- A reviewer checks out with `gh pr checkout <n> --detach`. Without `--detach`, git refuses while the
+  worker's tree still holds the branch.
 - `reviewed <n> --head <sha>` takes a pushed commit of the PR. It refuses one of the base branch.
 - The review stands while the later commits change fewer than 150 lines in total. Commits that
   are already on the base branch, generated files, lock files, snapshots and `*.md` do not
   count. After a rebase, it stands if the whole diff of the PR is the same. This count needs
-  git 2.40 or newer. With an older git, a later commit that changes code sets the PR back to
+  git 2.41 or newer. With an older git, a later commit that changes code sets the PR back to
   `needs review`.
+- The review of a commit whose content is already on the base branch, as after a squash merge,
+  covers no later commit.
+- `hold <n> --after <PR>` refuses a number that is not a PR. If GitHub cannot be asked, the hold
+  is set, with a warning.
 - `rework <n>` clears the review and puts the PR back in draft.
 - `gh pr ready` cannot name a commit, so a push in the same second can slip into the
   promotion. The next poll judges the new head.
