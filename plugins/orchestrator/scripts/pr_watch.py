@@ -155,6 +155,7 @@ def parse(doc):
             "checks": rollup,
             "review": n.get("reviewDecision") or "NONE",
             "threads": sum(1 for t in n["reviewThreads"]["nodes"] if not t["isResolved"]),
+            "all_threads": len(n["reviewThreads"]["nodes"]),
             "comments": n["comments"]["totalCount"],
             "reviews": n["reviews"]["totalCount"],
             "comments_mine": _mine(n["comments"]),

@@ -55,6 +55,28 @@ for (const [name, text] of [
   })
 }
 
+test('no read starts inside the hook that asks for it', { options: { prStatusLine: true } }, async ($, on) => {
+  const state = { pr: LINES.draft, calls: [] as string[], status: [] as Array<string | undefined> }
+  let isInHook = false
+  let early = 0
+  on('session.cwd', () => {
+    if (isInHook) early += 1
+
+    return { value: '/work/tree' }
+  })
+  on('tool.call', () => ({ result: {} }))
+  const clock = await start($, on, state)
+  const base = state.calls.length
+
+  isInHook = true
+  await $.tool.call({ tool: 'Bash', command: 'git push origin b' })
+  for (let i = 0; i < 50; i++) await Promise.resolve()
+  isInHook = false
+  expect(early).toBe(0)
+  await clock.settle()
+  expect(state.calls.length).toBeGreaterThan(base)
+})
+
 test('a branch with no PR leaves no status line', { options: { prStatusLine: true } }, async ($, on) => {
   const state = { calls: [] as string[], status: [] as Array<string | undefined> }
   await start($, on, state)

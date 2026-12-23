@@ -105,6 +105,27 @@ class Ticks(Temp):
         self.gh.prs[476] = node(476, draft=False)
         self.assertEqual(self.tick(1), [])
 
+    def test_a_label_that_could_not_be_set_is_said_once_with_the_promotion_or_the_repair(self):
+        self.reviewed()
+        self.gh.fail.add("edit")
+        note = 'The label "ready for review" could not be set.'
+        line, = self.tick()
+        self.assertIn("#476 is ready to merge: ", line)
+        self.assertIn(note, line)
+        self.gh.prs[476] = node(476, draft=False)
+        self.assertEqual([self.tick(m) for m in range(1, 31)], [[]] * 30)
+        self.gh.prs[476] = node(476, draft=False, checks="FAILURE")
+        self.tick(31)
+        self.gh.prs[476] = node(476, draft=False)
+        line, = self.tick(32)
+        self.assertIn("ready to merge again", line)
+        self.assertIn(note, line)
+
+    def test_a_failed_read_for_the_label_note_keeps_the_promotion(self):
+        self.reviewed()
+        with mock.patch.object(watchdog.pr_ready, "label_is_missing", side_effect=OSError("boom")):
+            self.assertIn("#476 is ready to merge", self.tick()[0])
+
     def test_a_stall_wakes_and_backs_off(self):
         self.reviewed()
         self.gh.prs[476] = node(476, checks="PENDING")
@@ -153,6 +174,48 @@ class Ticks(Temp):
         self.tick()
         self.assertIn("#476 is stalled: held by #477 for 1h: %s" % URL, self.tick(60))
 
+    def test_a_pr_at_the_end_of_a_chain_of_holds_waits_for_the_user_too(self):
+        self.held_by_477()
+        self.led.set_pr(475, reviewed=SHA, head=SHA, head_since=0, held_by=476)
+        self.gh.prs[475] = node(475)
+        self.assertEqual([self.tick(m) for m in (0, 60, 300, 600)], [[]] * 4)
+        self.gh.prs[477] = node(477, draft=False, checks="PENDING")
+        self.tick(601)
+        self.assertEqual(len(self.tick(662)), 3)
+
+    def test_unknown_on_the_first_poll_of_a_session_is_no_stall(self):
+        self.held_by_477()
+        for minute in (0, 300):
+            self.st = {"cwd": self.repo}
+            self.assertEqual(self.tick(minute), [])
+        self.st = {"cwd": self.repo}
+        self.gh.prs[477] = node(477, draft=False, mergeable="UNKNOWN")
+        self.assertEqual(self.tick(600), [])
+        self.gh.prs[477] = node(477, draft=False)
+        self.assertEqual([self.tick(601), self.tick(700)], [[], []])
+
+    def test_unknown_at_the_end_of_a_chain_on_the_first_poll_is_no_stall(self):
+        self.held_by_477()
+        self.led.set_pr(475, reviewed=SHA, head=SHA, head_since=0, held_by=476)
+        self.gh.prs[475] = node(475)
+        self.tick()
+        self.st = {"cwd": self.repo}
+        self.gh.prs[477] = node(477, draft=False, mergeable="UNKNOWN")
+        self.assertEqual(self.tick(600), [])
+
+    def test_unknown_on_the_first_poll_does_not_hide_a_stall_that_is_sure(self):
+        self.tick()
+        self.st = {"cwd": self.repo}
+        self.gh.prs[476] = node(476, mergeable="UNKNOWN")
+        self.assertIn("needs review", self.tick(600)[0])
+
+    def test_an_old_checks_running_with_unknown_on_the_first_poll_is_no_stall(self):
+        self.quiet_pr()
+        self.led.set_pr(476, blocker="checks running", since=0)
+        self.gh.prs[476] = node(476, draft=False, mergeable="UNKNOWN")
+        self.assertEqual(self.tick(), [])
+        self.assertIn("checks running", self.tick(60)[0])  # it lasts, so it is said
+
     def test_stall_line_names_the_pr_blocker_and_age(self):
         self.gh.prs[477] = node(477, mergeable="CONFLICTING")
         self.tick()
@@ -182,6 +245,16 @@ class Ticks(Temp):
         self.stuck_draft()
         wakes = {m: lines for m in (59, 60, 61, 179, 180, 419, 420, 659, 660) if (lines := self.tick(m))}
         self.assertEqual(wakes, {m: [self.STUCK] for m in (60, 180, 420, 660)})
+
+    def test_the_clock_survives_an_unknown_pass_that_two_sessions_see(self):
+        self.stuck_draft()
+        other = {"cwd": self.repo}
+        for minute, mergeable in ((30, "UNKNOWN"), (31, "MERGEABLE")):
+            self.gh.prs[476] = node(476, mergeable=mergeable)
+            self.assertEqual(self.tick(minute), [])
+            with mock.patch.object(sys, "stderr", io.StringIO()):
+                self.assertEqual(watchdog.tick(other, 100000 + minute * 60 + 30), [])
+        self.assertEqual(self.tick(60), [self.STUCK])
 
     def test_the_stuck_draft_clock_starts_at_the_first_failed_attempt(self):
         self.reviewed(blocker="ready", since=100000 - 7200)  # ready long before anyone tried
@@ -274,6 +347,33 @@ class Ticks(Temp):
         self.assertEqual(watchdog.tick(other, 100120), [])
         self.assertEqual(len(self.led.find(["merged"])), 1)
 
+    def test_a_missing_pr_that_stays_open_is_read_less_and_less(self):
+        self.led.set_pr(476, reviewed=SHA)
+        self.gh.others.add(476)  # of another author
+        self.gh.fail.add("number")
+        reads = []
+        for minute in range(0, 200):
+            if minute == 100:
+                self.gh.fail.clear()
+            self.gh.calls.clear()
+            self.tick(minute)
+            if any("pullRequest(number" in a for c in self.gh.calls for a in c):
+                reads.append(minute)
+        self.assertEqual(reads, [0, 1, 3, 7, 15, 31, 61, 91, 121, 151, 181])
+        self.gh.prs[476] = node(476, state="MERGED")
+        self.assertEqual([len(self.tick(m)) for m in (200, 211, 212)], [0, 1, 0])
+
+    def test_the_other_repos_of_a_session_keep_their_state(self):
+        self.quiet_pr()
+        self.tick()
+        self.st = watchdog.for_repo(self.st, "/other")
+        self.assertEqual({k: v for k, v in self.st.items() if k != "others"}, {"cwd": "/other"})
+        self.st = watchdog.for_repo(self.st, "/third")
+        self.st = watchdog.for_repo(self.st, self.repo)
+        self.assertEqual(sorted(self.st["others"]), ["/other", "/third"])
+        self.gh.prs[476] = node(476, draft=False, checks="FAILURE")
+        self.assertEqual(self.tick(1), ["#476 check failed: %s" % URL])
+
     def test_closed_without_merging(self):
         self.quiet_pr()
         self.tick()
@@ -321,6 +421,24 @@ class Ticks(Temp):
         other = {"cwd": self.repo}
         self.assertEqual(watchdog.tick(other, 100000), [])  # its first poll
         self.assertEqual(self.tick(1), ["#476 check failed: %s" % URL])
+
+    def test_a_conflict_that_was_unknown_on_the_first_poll_is_not_new(self):
+        for bad in ("UNKNOWN", "UNKNOWN", "CONFLICTING"):
+            self.gh.prs[476] = node(476, mergeable=bad)
+            self.assertEqual(self.tick(), [], bad)
+        self.gh.prs[476] = node(476)
+        self.tick(1)
+        self.gh.prs[476] = node(476, mergeable="CONFLICTING")
+        self.assertEqual(self.tick(2), ["#476 has a merge conflict: %s" % URL])
+
+    def test_a_conflict_of_a_new_pr_wakes_also_when_it_was_unknown_at_first(self):
+        self.quiet_pr()
+        self.tick()
+        for minute in (1, 2):
+            self.gh.prs[477] = node(477, mergeable="UNKNOWN")
+            self.assertEqual(self.tick(minute), [])
+        self.gh.prs[477] = node(477, mergeable="CONFLICTING")
+        self.assertEqual(self.tick(3), ["#477 has a merge conflict: %s" % URL.replace("476", "477")])
 
     def test_a_healthy_pr_is_no_news_when_first_seen(self):
         self.quiet_pr()
@@ -372,6 +490,16 @@ class Ticks(Temp):
         self.tick()
         self.threads_are(thread("T1", False, reply=2), thread("T2", True, reply=2), reviews=4, mine=True)
         self.assertEqual(self.tick(1), ["#476 new reply in an unresolved thread: %s" % URL])
+
+    def test_an_old_thread_that_is_unresolved_again_is_no_new_thread(self):
+        self.quiet_pr()
+        self.threads_are(thread("T1", False, resolved=True), reviews=1)
+        self.gh.prs[476]["reviewThreads"] = {"nodes": [{"isResolved": True}]}
+        self.tick()
+        self.threads_are(thread("T1", False), reviews=1)
+        self.assertEqual(self.tick(1), [])
+        self.threads_are(thread("T1", False), thread("T2", False), reviews=2)
+        self.assertEqual(self.tick(2), ["#476 new review: %s" % URL])
 
     def test_unreadable_threads_are_not_taken_as_quiet(self):
         self.quiet_pr()
@@ -594,6 +722,17 @@ class Ticks(Temp):
         with mock.patch.object(watchdog.pr_watch, "thread_heads", side_effect=RuntimeError("boom")):
             self.assertEqual(self.tick(1), [])
         self.assertEqual(self.tick(2), ["#476 new reply in an unresolved thread: %s" % URL])
+
+    def test_a_comment_does_not_hide_a_reply_whose_first_read_failed(self):
+        self.quiet_pr()
+        self.threads_are(thread("T1", True), reviews=1, mine=True)
+        self.tick()
+        self.threads_are(thread("T1", False, reply=2), reviews=2, mine=True)
+        self.gh.prs[476]["comments"] = {"totalCount": 1, "nodes": [{"viewerDidAuthor": False}]}
+        with mock.patch.object(watchdog.pr_watch, "thread_heads", side_effect=RuntimeError("boom")):
+            self.assertEqual(self.tick(1), ["#476 new comment: %s" % URL])
+        self.assertEqual([self.tick(2), self.tick(3)],
+                         [["#476 new reply in an unresolved thread: %s" % URL], []])
 
     def test_gh_failure_is_quiet_until_the_tenth(self):
         self.gh.fail.add("search")
@@ -875,6 +1014,18 @@ class Process(Temp):
                     "ssh://git@github.com/acme/widgets", "git@github.com-work:acme/widgets.git"):
             git(self.repo, "remote", "set-url", "origin", url)
             self.assertTrue(watchdog.on_github(self.repo), url)
+
+    def test_a_session_that_comes_back_to_a_repo_finds_its_state(self):
+        path = os.path.join(self.state_dir, "watchdog", "s1.json")
+        os.makedirs(os.path.dirname(path))
+        with open(path, "w") as f:
+            json.dump({"cwd": "/other", "snapshot": {}, "others": {self.repo: {"cwd": self.repo, "failures": 3}}}, f)
+        open(self.down, "w").close()
+        p = self.start()
+        self.assertEqual(p.wait(timeout=10), 2)  # the tenth failure after three
+        with open(path) as f:
+            state = json.load(f)
+        self.assertEqual((state["cwd"], state["failures"], list(state["others"])), (self.repo, 10, ["/other"]))
 
     def test_config_switches_it_off_under_both_names(self):
         for key in ("watchdog", "stop_watch"):

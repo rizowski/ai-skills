@@ -48,13 +48,13 @@ const toItem = (value: unknown): Item[] => {
     : []
 }
 
-/** Groups the items by Status in the order of `statuses`, each group sorted by issue number. */
+/** Groups the items by Status in the order of `statuses` (matched without regard to case), each group sorted by issue number. */
 const groupByStatus = (items: Item[], statuses: string[]): TaskGroup[] =>
   statuses
     .map(status => ({
       id: status,
       tasks: items
-        .filter(item => item.status === status)
+        .filter(item => item.status.toLowerCase() === status.toLowerCase())
         .sort((a, b) => a.number - b.number)
         .map(
           ({ number, title, repository }): TaskRow => ({

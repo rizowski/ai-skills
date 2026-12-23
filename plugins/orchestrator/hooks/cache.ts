@@ -45,6 +45,8 @@ export type Cached = {
   now: number
   /** A write happened that makes the cache stale; skip the TTL (not the back-off). */
   isForced: boolean
+  /** Called when a forced read got a list that may be older than the write: another session holds the lock. */
+  onOwed: () => void
   run: Run
 }
 
@@ -151,7 +153,11 @@ export const readCached = async (cache: Cached, fetch: Fetch): Promise<Loaded> =
   const lock = `${file}.lock`
   if ((await takeLock(run, lock, now)) === 'held') {
     const other = await readEntry(run, file)
-    if (other.loaded) return other.loaded
+    if (other.loaded) {
+      if (isForced) cache.onOwed()
+
+      return other.loaded
+    }
     throw new Error('Another session is reading GitHub. Waiting for it')
   }
   try {

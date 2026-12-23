@@ -116,10 +116,10 @@ I see only PRs that are ready to merge, one-way doors included. While work is le
 finish it and do not hand it to me. Until the review is recorded, a PR carries one `step:` label:
 swap it when a build, a review or a fix round starts. Read `references/pr-rules.md` before the first PR.
 
-1. **One full review per PR**, when its work is complete. Start a read-only `general-purpose`
-   agent in its own worktree, with `Role: prReview`, that runs `/code-review high` and `/simplify`
-   on the whole PR diff, looks for copies and dead code in the whole repo, and returns findings.
-   Never review in your own session or through the worker that wrote the code.
+1. **One full review per PR**, when its work is complete. Start a read-only `general-purpose` agent
+   in its own worktree, with `Role: prReview`. It runs `gh pr checkout <n> --detach`, `/code-review high`
+   and `/simplify` on the whole PR diff, looks for copies and dead code in the whole repo, and returns
+   findings. Never review in your own session or through the worker that wrote the code.
 2. **Fix rounds.** Send the confirmed findings to one `fix` agent. Then `Role: review` reviews
    only the new commits at `medium` effort. Skip that when they are only nits, docs or evidence.
    After 2 rounds, an important finding goes to `escalation` and the rest become tasks. An auth

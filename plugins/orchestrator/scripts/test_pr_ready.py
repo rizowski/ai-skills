@@ -111,9 +111,9 @@ class Covers(Temp):
     def publish(self):
         git(self.repo, "update-ref", "refs/remotes/origin/main", "main")
 
-    def on_main(self, files):
+    def on_main(self, files, message="c"):
         git(self.repo, "switch", "-q", "main")
-        commit(self.repo, files)
+        commit(self.repo, files, message)
         self.publish()
         git(self.repo, "switch", "-q", "f")
 
@@ -148,6 +148,54 @@ class Covers(Temp):
         names = ["README.md", "uv.lock", "package-lock.json", "pnpm-lock.yaml", "a.snap",
                  "drizzle/meta/journal.json", "big.gen"]
         self.assertTrue(self.covers(commit(self.repo, {n: lines(200) for n in names})))
+
+    def test_a_name_that_only_ends_in_lock_counts(self):
+        self.assertFalse(self.covers(commit(self.repo, {"clock.json": lines(200)})))
+        self.assertFalse(self.covers(commit(self.repo, {"src/block.yaml": lines(200)})))
+
+    def test_a_branch_cannot_hide_a_dropped_change_of_main_in_a_merge(self):
+        self.on_main({"app.py": lines(300, "m")})
+        head = commit(self.repo, {".gitattributes": "*.py -merge\n", "app.py": lines(9)})
+        self.assertTrue(self.covers(head))
+        with self.assertRaises(subprocess.CalledProcessError):
+            git(self.repo, "merge", "-q", "--no-commit", "main")
+        git(self.repo, "checkout", "-q", "--ours", "app.py")
+        self.assertFalse(self.covers(commit(self.repo, {}, "merge")))
+
+    def test_the_review_of_a_squash_merged_pr_does_not_cover_later_commits(self):
+        head = commit(self.repo, {"small.py": "1\n"})
+        self.on_main({"feature.py": lines(20)}, "squash")
+        self.assertIs(self.covers(head), False)
+        self.on_main({"other.py": lines(5)})
+        self.assertIs(self.covers(head), False)
+
+    def test_a_conflict_that_keeps_the_file_of_main_is_not_on_the_base(self):
+        git(self.repo, "switch", "-q", "main")
+        start = commit(self.repo, {".gitattributes": "*.dat -merge\n", "a.dat": "1\n", "b.bin": b"\x00\x01"})
+        for name, mine, theirs in (("a.dat", "2\n", "3\n"), ("b.bin", b"\x00\x02", b"\x00\x03")):
+            git(self.repo, "switch", "-q", "main")
+            git(self.repo, "reset", "-q", "--hard", start)
+            self.publish()
+            git(self.repo, "switch", "-qC", "f")
+            reviewed = commit(self.repo, {name: mine})
+            head = commit(self.repo, {"small.py": "1\n"})
+            self.assertTrue(self.covers(head, reviewed), name)
+            self.on_main({name: theirs}, "other change")
+            self.assertTrue(self.covers(head, reviewed), name)
+            self.on_main({name: mine}, "squash")
+            self.assertIs(self.covers(head, reviewed), False, name)
+
+    def test_a_failed_squash_check_is_unknown(self):
+        head, real = commit(self.repo, {"small.py": "1\n"}), subprocess.run
+
+        def broken(cmd, *a, **kw):
+            if "merge-tree" in cmd:
+                return subprocess.CompletedProcess(cmd, code, b"", b"boom")
+            return real(cmd, *a, **kw)
+        self.assertTrue(self.covers(head))
+        for code in (128, 1):  # git exits 1 without output for a missing commit
+            with mock.patch.object(pr_ready.subprocess, "run", broken):
+                self.assertIsNone(self.covers(head), code)
 
     def test_a_branch_cannot_mark_its_own_files_generated(self):
         head = commit(self.repo, {".gitattributes": "*.py linguist-generated=true\n", "more.py": lines(200)})
@@ -208,6 +256,11 @@ class Covers(Temp):
         with mock.patch.object(pr_ready.subprocess, "run", side_effect=subprocess.TimeoutExpired("git", 1)):
             self.assertFalse(self.covers("b" * 40))
 
+    def test_a_failed_first_read_is_unknown(self):
+        head = commit(self.repo, {"a": "1\n"})
+        self.assertIsNone(review_covers(self.repo, self.reviewed, head, "nope"))
+        self.assertIsNone(self.covers(head, reviewed="b" * 40))
+
 
 def node(number, draft=True, state="OPEN", mergeable="MERGEABLE", checks="SUCCESS", sha=SHA, base_sha=None,
          labels=("step: code review", "bug")):
@@ -225,7 +278,7 @@ class Gh:
         self.prs = {n["number"]: n for n in nodes}
         self.fail = set()
         self.others = set()
-        self.during = {}  # "number" or "ready": runs while that call is in flight
+        self.during = {}  # "number", "ready" or "edit": runs while that call is in flight
         self.calls = []
 
     def __call__(self, args, timeout=30):
@@ -245,8 +298,8 @@ class Gh:
                 raise RuntimeError("number boom")
             return json.dumps({"data": {"repository": {"p%d" % number: self.prs[number]}}})
         name = "undo" if "--undo" in args else args[1]
-        if name == "ready":
-            self.during.get("ready", lambda: None)()
+        if name in ("ready", "edit"):
+            self.during.get(name, lambda: None)()
         if name in self.fail:
             raise RuntimeError("%s boom" % name)
         return ""
@@ -553,11 +606,116 @@ class Promote(Stubbed):
 
     def test_a_failed_undo_is_said(self):
         row = self.draft_ready()
-        self.gh.during["ready"] = lambda: self.led.set_pr(12, reviewed=None)
+        self.gh.during["ready"] = lambda: self.led.set_pr(12, reviewed=None, pending_label=None)  # a rework
         self.gh.fail.add("undo")
         self.assertEqual(self.quietly(promote, [row]), [])
         self.assertIn("undo boom", self.err.getvalue())
+        self.assertIn("run `reviewed 12", self.err.getvalue())
         self.assertEqual([c[1] for c in self.gh.writes()], ["ready", "ready"])
+        self.assertNotIn("pending_label", self.led.pr(12))  # gone with the review
+
+    def test_a_pr_held_after_a_failed_undo_is_reported_and_labelled_when_the_hold_ends(self):
+        row = self.draft_ready()
+        self.gh.during["ready"] = lambda: self.led.set_pr(12, held_by=476)
+        self.gh.fail.add("undo")
+        self.assertEqual(self.quietly(promote, [row]), [])
+        self.gh.during.clear()
+        self.led.set_pr(12, held_by=None)
+        rows = self.left_draft()
+        self.assertEqual(promote(rows), [12])
+        self.assertEqual([c[1] for c in self.gh.writes()], ["edit"])
+        self.assertEqual(promote(rows), [])
+
+    def test_a_late_answer_after_an_undo_is_not_put_back_in_draft(self):
+        row = self.draft_ready()
+        self.gh.during["ready"] = lambda: self.led.set_pr(12, held_by=476)
+        self.assertEqual(promote([row], 1000), [])
+        self.gh.during.clear()
+        self.gh.prs[476] = node(476)
+        self.gh.prs[12] = node(12, draft=False)  # GitHub answers with the state between the two calls
+        self.rows(1060)
+        self.gh.prs[12] = node(12)
+        self.assertEqual(self.rows(1119)[12]["blocker"], "held by #476")
+        self.gh.prs[476] = node(476, state="MERGED")
+        self.assertEqual(promote([self.rows(1120)[12]], 1120), [12])
+
+    def test_a_rework_while_the_label_is_set_leaves_the_fixing_label(self):
+        row = self.draft_ready()
+
+        def rework():
+            self.gh.during.clear()
+            self.led.set_pr(12, reviewed=None, promoted=None, pending_label=None)
+            self.gh.prs[12] = node(12, labels=("ready for review",))
+        self.gh.during["edit"] = rework
+        self.assertEqual(promote([row]), [])
+        self.assertEqual(self.gh.writes()[-1], ["pr", "edit", "12", "-R", "acme/widgets", "--add-label",
+                                                "step: fixing review", "--remove-label", "ready for review"])
+
+    def test_a_promotion_that_the_ledger_did_not_keep_is_reported_once(self):
+        row, real = self.draft_ready(), Ledger.set_pr
+
+        def full(led, number, **fields):
+            if self.gh.writes():
+                raise OSError("disk full")
+            return real(led, number, **fields)
+        with mock.patch.object(Ledger, "set_pr", full):
+            reported = self.quietly(promote, [row])
+        self.assertIn("disk full", self.err.getvalue())
+        rows = self.left_draft()
+        reported += promote(rows) + promote(rows)
+        self.assertEqual(reported, [12])
+        self.assertEqual(self.led.pr(12)["promoted"], SHA)
+
+    def unreadable_after_the_label(self):
+        """The next read of the ledger after the label call fails, once."""
+        real, state = Ledger.pr, {"left": 1}
+
+        def broken(led, number):
+            if state["left"] and any(c[1] == "edit" for c in self.gh.writes()):
+                state["left"] = 0
+                raise OSError("read boom")
+            return real(led, number)
+        self.addCleanup(lambda: self.assertEqual(state["left"], 0))
+        return mock.patch.object(Ledger, "pr", broken)
+
+    def test_a_failed_read_after_the_label_does_not_lose_the_promotion(self):
+        row = self.draft_ready()
+        with self.unreadable_after_the_label():
+            self.assertEqual(self.quietly(promote, [row]), [12])
+
+    def test_a_failed_read_after_the_label_does_not_lose_a_repair(self):
+        rows = self.left_draft()
+        self.led.set_pr(12, was_blocked=True)
+        with self.unreadable_after_the_label():
+            self.assertEqual(self.quietly(pr_ready.ready_again, rows), [12])
+
+    def test_the_label_is_not_tried_forever(self):
+        row = self.draft_ready()
+        self.gh.fail.add("edit")  # the repo has no such label
+        self.assertEqual(self.quietly(promote, [row]), [12])
+        rows = self.left_draft()
+        for _ in range(30):
+            self.assertEqual(self.quietly(promote, rows), [])
+        self.assertEqual(len(self.gh.writes()), pr_ready.LABEL_TRIES - 1)
+        self.assertNotIn("pending_label", self.led.pr(12))
+
+    def test_one_unknown_pass_seen_by_two_sessions_keeps_the_attempt(self):
+        row = self.draft_ready()
+        self.gh.fail.add("ready")
+        self.quietly(promote, [row], 1000)
+        unknown = {**row, "blocker": "checks running", "unknown": True}
+        for now, kept in ((1060, True), (1090, True), (1121, False)):
+            promote([unknown], now)
+            self.assertEqual("promote_failed" in self.led.pr(12), kept, now)
+
+    def test_a_pr_out_of_draft_forgets_its_failed_attempt(self):
+        for blocker_now in ("ready", "checks running"):
+            row = self.draft_ready()
+            self.gh.fail.add("ready")
+            self.quietly(promote, [row], 1000)
+            self.assertIn("promote_failed", self.led.pr(12))
+            promote([{**row, "draft": False, "blocker": blocker_now, "unknown": True}], 1060)
+            self.assertNotIn("promote_failed", self.led.pr(12), blocker_now)
 
     def left_draft(self):
         self.gh.prs[12] = node(12, draft=False)
@@ -699,7 +857,7 @@ class Promote(Stubbed):
             self.rows()
         self.assertTrue(self.led.pr(12)["was_blocked"])
 
-    def test_a_git_that_can_never_judge_the_review_is_a_blocked_pr(self):  # older than 2.40
+    def test_a_git_that_can_never_judge_the_review_is_a_blocked_pr(self):  # older than 2.41
         self.gh.prs[12] = node(12, draft=False, sha="b" * 40)
         with mock.patch.object(pr_ready, "_fetch_for_review", return_value=True), \
                 mock.patch.object(pr_ready, "review_covers", return_value=None):
@@ -764,6 +922,19 @@ class Cli(Stubbed):
             self.assertEqual(self.run_cli("hold", "12", "--after", bad)[0], 2, bad)
         self.assertEqual(self.led.pr(12)["held_by"], q)
 
+    def test_hold_refuses_a_number_that_is_no_pr(self):
+        def no_such_pr():
+            raise RuntimeError("gh: Could not resolve to a PullRequest with the number of 476.")
+        self.gh.during["number"] = no_such_pr
+        self.assertEqual(self.run_cli("hold", "12", "--after", "476")[0], 2)
+        self.assertIn("#476 is not a pull request", self.err)
+        self.assertEqual(self.led.pr(12), {})
+        self.gh.during.clear()
+        self.gh.fail.add("number")  # not known: the hold is the safe side
+        self.assertEqual(self.run_cli("hold", "12", "--after", "476")[0], 0)
+        self.assertIn("could not be checked", self.err)
+        self.assertEqual(self.led.pr(12)["held_by"], 476)
+
     def test_a_rework_keeps_that_the_pr_was_reviewed_once(self):
         self.assertNotIn("ever_reviewed", self.led.pr(12))
         self.run_cli("reviewed", "12", "--head", self.head)
@@ -791,6 +962,7 @@ class Cli(Stubbed):
             self.gh.fail = {what}
             self.assertEqual(self.run_cli("rework", "12")[0], 0, what)
             self.assertIn("%s boom" % what, self.err)
+            self.assertIn("run `rework 12` again", self.err)
             self.assertNotIn("reviewed", self.led.pr(12))
 
     def test_rework_with_a_failed_undo_leaves_the_labels(self):

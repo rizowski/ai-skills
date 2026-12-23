@@ -13,7 +13,7 @@ The repo is the one of the current folder; its worktrees share one file,
 ledger/<slug>.json in the state folder (ORCHESTRATOR_STATE_DIR, default
 ~/.claude/orchestrator-state). The file also holds what is known about each PR.
 
-Exit codes: 0 done, 1 the ledger could not be locked or written, 2 bad usage.
+Exit codes: 0 done, 1 the ledger could not be locked, read or written, 2 bad usage.
 """
 
 import argparse
@@ -57,6 +57,10 @@ def _find_open(data, kind, text):
             if item["status"] == "open" and item["kind"] == wanted and _normalized(item["text"]) == _normalized(text):
                 return item
     return None
+
+
+class UnknownId(KeyError):
+    """No item has this id."""
 
 
 class Ledger:
@@ -118,6 +122,8 @@ class Ledger:
         if status not in STATUSES:
             raise ValueError("unknown status %r" % status)
         with self._change() as data:
+            if item_id not in data["items"]:
+                raise UnknownId(item_id)
             item = data["items"][item_id]
             repeated = item["status"] == "answered" and answer in (None, item["answer"])
             if status == "answered" and item["kind"] == "question" and not repeated and not answer:
@@ -219,20 +225,21 @@ def main(argv=None):
             items = led.find(args.words)
         else:
             items = led.open_items() if args.open else led.find([])[::-1]
+        text = json.dumps(items) if args.cmd == "list" and args.json else "\n".join(map(line, items))
     except ValueError as e:
         print("ledger: %s" % e, file=sys.stderr)
         return 2
-    except KeyError:
+    except UnknownId:
         print("ledger: unknown id %s" % args.id, file=sys.stderr)
         return 2
+    except KeyError as e:
+        print("ledger: an item in %s has no %s" % (led.path, e), file=sys.stderr)
+        return 1
     except (RuntimeError, OSError) as e:
         print("ledger: %s" % e, file=sys.stderr)
         return 1
-    if args.cmd == "list" and args.json:
-        print(json.dumps(items))
-    else:
-        for item in items:
-            print(line(item))
+    if text:
+        print(text)
     return 0
 
 

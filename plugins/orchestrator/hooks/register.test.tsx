@@ -412,6 +412,27 @@ test('the project config file picks the owner, the projects and the statuses', a
   await ui.unmount()
 })
 
+test('a GitHub board with the column In Progress shows its tasks with no `statuses`, and an issue of two boards once', async ($, on) => {
+  shells.add(on)
+  on('process.run', (_, e) => {
+    if (e.argv[0] === 'python3') return NO_STATE
+    const items: Record<string, unknown> = {
+      '1': { items: [ghItem(7, 'In Progress'), ghItem(8, 'Todo'), ghItem(9, 'doing')] },
+      '2': { items: [ghItem(7, 'Doing')] },
+    }
+
+    return { value: { exitCode: 0, stdout: JSON.stringify(e.argv[2] === 'list' ? GH_PROJECTS : items[e.argv[3] ?? '']), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  await start($, on, GITHUB_CONFIG)
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const all = await drawn(ui)
+  expect(all.split('Issue 7')).toHaveLength(2)
+  expect(all).toContain('Issue 9')
+  expect(all).not.toContain('Issue 8')
+  await ui.unmount()
+})
+
 const configError = (name: string, sources: unknown[], reason: string) =>
   test(`a config file with a mistake is an error line, and no source is read: ${name}`, async ($, on) => {
     let mcpCalls = 0
@@ -465,22 +486,26 @@ test('a gh command that moves an issue refreshes the pane, and another command d
 })
 
 const CACHE = '/home/someone/.claude/dev-mods/orchestrator-tasks-cache'
-const CACHE_FILE = `${CACHE}/github-v2-acme__shop_____Doing,Review.json`
+const CACHE_FILE = `${CACHE}/github-v2-acme__shop_____Doing,In_progress,Review.json`
 const MINUTE = 60 * 1000
 
 /**
  * Stands for the shell and `gh` of a machine whose home is `/home/someone`:
  * `files` holds the cache and lock files, `limit` is the GraphQL points left,
- * `isFailing` makes every `gh project` command fail with a rate limit error.
+ * `isFailing` makes every `gh project` command fail with a rate limit error,
+ * and `isCut` has the engine cut every command from the next `gh project` on.
  * Records each `gh project` call in `calls`.
  */
-const sharedGh = (on: Parameters<TestBody>[1], files: Map<string, string>, state: { remaining: number; isFailing: boolean; projects?: typeof GH_PROJECTS; lockMtime?: number }) => {
+const sharedGh = (on: Parameters<TestBody>[1], files: Map<string, string>, state: { remaining: number; isFailing: boolean; isCut?: boolean; projects?: typeof GH_PROJECTS; lockMtime?: number }) => {
   const calls: string[] = []
+  let isDead = false
   shells.add(on)
   on('env.get', () => ({ value: '/home/someone' }))
   on('process.run', (_, e) => {
     if (e.argv[0] === 'python3') return NO_STATE
     const [cmd, ...rest] = e.argv
+    isDead = state.isCut === true && (isDead || (cmd === 'gh' && rest[0] === 'project'))
+    if (isDead) return { deny: `orchestrator: $.process.run(${cmd}) aborted` }
     const done = (stdout: string, exitCode = 0, stderr = '') => ({
       value: { exitCode, stdout, stderr, isStdoutTruncated: false, isStderrTruncated: false },
     })
@@ -661,6 +686,36 @@ test('a gh write right after a read does not read again, and a write after 30 se
   await $.tool.call({ tool: 'Bash', command: edit })
   await clock.settle()
   expect(calls).toHaveLength(6)
+})
+
+test('a forced read that the engine cut is still owed, also when it left its lock', async ($, on) => {
+  const files = new Map<string, string>()
+  const state = { remaining: 4000, isFailing: false, isCut: false }
+  const calls = sharedGh(on, files, state)
+  const clock = await start($, on, GITHUB_CONFIG)
+  await advance($, clock, MINUTE)
+  calls.length = 0
+
+  // The person interrupts the command: its read is cut, and so is the removal of the lock.
+  state.isCut = true
+  await $.command.run({ command: 'orchestrator-tasks' })
+  await clock.settle()
+  expect(files.has(`${CACHE_FILE}.lock`)).toBe(true)
+  state.isCut = false
+
+  // The shared read is under ten minutes old, so only a forced read asks GitHub.
+  await advance($, clock, 4 * MINUTE)
+  expect(calls).toEqual(FULL_SCAN)
+  await advance($, clock, 2 * MINUTE)
+  expect(calls).toEqual(FULL_SCAN)
+})
+
+test('session.start does not wait for a GitHub task source', async ($, on) => {
+  shells.add(on)
+  on('process.run', (_, e) => (e.argv[0] === 'gh' ? new Promise<never>(() => undefined) : NO_STATE))
+
+  // A session.start that waited for the hung scan would never resolve here.
+  await start($, on, GITHUB_CONFIG)
 })
 
 /** Answers the small model's label for each prompt, and records what it was asked. */

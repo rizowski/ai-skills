@@ -52,7 +52,7 @@ It never blocks another tool.
 
 It saves each question as open before the dialog shows, and resolves it when the user answers. A question that times out, or whose session ends, stays open. For such a question the hook tells the session its id and not to assume the answer.
 
-An answer is also kept as a decision, which `ledger.py find` searches. When a question is asked again with the same wording, the answer "work on it", "file it" or "drop it" sets the status `working`, `filed` or `dropped`. It has to be the whole answer. Case, outer spaces and a final period do not count. If the question had that phrase as one of its options when it was first asked, the answer is an ordinary one. Every other answer sets `answered`. A question in any other wording makes a second item.
+An answer is also kept as a decision, which `ledger.py find` searches. When a question is asked again with the same wording, the answer "work on it", "file it" or "drop it" sets the status `working`, `filed` or `dropped`. It has to be the whole answer. Case, outer spaces and a final period do not count. If the question had that phrase as one of its options when it was first asked, the answer is an ordinary one; "(Recommended)" after the phrase does not count. For a question that was saved without options (`ledger.py add question`), only "drop it" sets a status. Every other answer sets `answered`. A question in any other wording makes a second item.
 
 An open request is asked again in the same way: a question with its saved wording updates the request and makes no second item. An answer that starts with "work on it", "file it" or "drop it" sets its status too. With any other answer, the request stays open and the answer is saved on it, because only those three settle a request. The hook tells the session to act on the answer and then to resolve the request with `ledger.py resolve`.
 
@@ -63,7 +63,7 @@ The hook adds only questions. A request of the user that is not finished goes in
 It blocks the end of a turn in two cases, once for each stop:
 
 - An open question, request or landing was last asked `reask_hours` ago or more (default 4). The block lists the items and counts as asking, so the next one comes `reask_hours` later. A question is listed with its options, to offer again plus "Drop it", at most 4 in all. A request gets the three choices. A landing that waits for a step of the user can stay open, and it is listed again after `reask_hours`, not at each stop.
-- The reply asks the user to merge or review a PR that is still a draft, or calls it ready. It looks at the first 3 PRs of the reply, with one `gh pr view` each. When `gh` fails, it does not block.
+- The reply asks the user to merge or review a PR that is still a draft, or calls it ready. It looks at the first 10 PRs of the reply, with one `gh pr view` each, and a block names the PRs that it did not check. When `gh` fails, it does not block.
 
 ## 4. Watchdog (Stop, `asyncRewake`), key `watchdog`
 
@@ -72,11 +72,11 @@ It blocks the end of a turn in two cases, once for each stop:
 On each poll it takes a draft out of draft when its blocker is `ready`, and sets the label `ready for review`. It never merges. It wakes the session for:
 
 - a PR that became ready to merge, with its risk
-- a PR out of draft that is ready to merge again, once after each repair. Before that it had a conflict, a failed check, a missing review or a hold, or it was reported as stalled. Checks that only run again after a push are no news. The label goes back to `ready for review`
-- a merge, which also opens a landing in the ledger, or a close without a merge
-- a failed check or a merge conflict, also on a PR that already has one when the session first sees it. The first poll of a session is the exception: it only records what is there
+- a PR out of draft that is ready to merge again, once after each repair of a problem that a poll saw. The problem is a conflict, a failed check, a missing review, a hold or a reported stall. One that came and went between two polls is no news. Checks that only run again after a push are no news. The label goes back to `ready for review`
+- a merge, which also opens a landing in the ledger, or a close without a merge. For a PR that the session never saw in its search, this can come up to 30 minutes late
+- a failed check or a merge conflict, also on a PR that already has one when the session first sees it. The first poll of a session is the exception: it only records what is there. A conflict that GitHub had not computed at that poll is told as a stall after 1 hour
 - a review, a comment or a review thread by someone else
-- a PR with the same blocker for 60 minutes. Repeats come after 2 hours, then every 4 hours. A draft that never had a recorded review is reported at most 3 times for the same head in one session, and a new head starts the count again. Two kinds of PR are left out: one held by an open question, because the due gate asks that question again, and one held by a PR that is `ready` and out of draft, because that one waits for the user. When the other PR stops being `ready`, the 60 minutes start
+- a PR with the same blocker for 60 minutes. Repeats come after 2 hours, then every 4 hours. A draft that never had a recorded review is reported at most 3 times for the same head in one session, and a new head starts the count again. Two kinds of PR are left out: one held by an open question, because the due gate asks that question again, and one held, directly or through other held PRs, by a PR that is `ready` and out of draft, because that one waits for the user. When the other PR stops being `ready`, the 60 minutes start
 - a PR that is `ready` but could not be taken out of draft for 60 minutes
 - a PR that someone put back in draft after it was marked ready. It stays a draft, whatever is pushed, until `pr_ready.py reviewed` runs again, and it does not count as stalled
 - 10 polls in a row that failed

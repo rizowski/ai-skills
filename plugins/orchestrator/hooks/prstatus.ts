@@ -1,6 +1,6 @@
 import type { EngineInterface } from 'claude-code'
 
-import { allowsCommand, PR_REFRESH_MS, runner, runSerial } from './refresh'
+import { allowsCommand, later, PR_REFRESH_MS, runner, runSerial } from './refresh'
 import type { CommandGate, Run, Serial } from './refresh'
 
 export { GIT_OR_GH } from './refresh'
@@ -68,7 +68,7 @@ export function refresh($: EngineInterface): Promise<void> {
   return runSerial(reads, () => refreshOnce($))
 }
 
-/** Starts the 60 second refresh and reads once now. */
+/** Starts the 60 second refresh, and reads once as soon as the hook has ended. */
 export function startPrStatus($: EngineInterface) {
   gate.last = undefined
   tick?.cancel()
@@ -77,7 +77,7 @@ export function startPrStatus($: EngineInterface) {
   } catch {
     tick = undefined
   }
-  void refresh($)
+  later($, () => refresh($))
 }
 
 /**
@@ -85,5 +85,5 @@ export function startPrStatus($: EngineInterface) {
  * subagent's command (agentId set), and at most once per 60 seconds.
  */
 export async function refreshAfterCommand($: EngineInterface, command: unknown, agentId?: unknown) {
-  if (await allowsCommand($, gate, command, agentId)) void refresh($)
+  if (await allowsCommand($, gate, command, agentId)) later($, () => refresh($))
 }

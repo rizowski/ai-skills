@@ -15,6 +15,7 @@ import re
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import guard_lib  # noqa: E402  (also puts scripts/ on sys.path)
@@ -23,7 +24,7 @@ from ledger import Ledger  # noqa: E402
 LEDGER_PY = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts", "ledger.py")
 REASK_HOURS = 4
 GH_TIMEOUT = 5
-MAX_PRS = 3  # keeps the gh calls inside the hook's time limit
+MAX_PRS = 10  # read at the same time, so they stay inside the hook's time limit
 REF = r"(https://github\.com/[\w.-]+/[\w.-]+/pull/\d+|(?:(?:PR|pull request)\s*#?|#)\d+)"
 HANDOVERS = [re.compile(p, re.IGNORECASE) for p in (
     r"\b(?:merge|review)\s+[\[*_`]*" + REF,
@@ -31,7 +32,7 @@ HANDOVERS = [re.compile(p, re.IGNORECASE) for p in (
           r"|(?:is\s+)?(?:now\s+)?ready\s+for\s+your\s+review)\b",
     r"\b(?:now\s+)?ready\s+(?:to\s+merge|for\s+(?:your\s+)?review):\s*[\[*_`]*" + REF,
 )]
-NEGATED = re.compile(r"(?:\bnot|\bnever|n['\u2019]t)\s+$", re.IGNORECASE)
+NEGATED = re.compile(r"(?:\bnot|\bnever|n['\u2019]t)(?:\s+yet)?\s+$", re.IGNORECASE)
 LEAD = "Ask these again with AskUserQuestion, word for word. The answer is saved for you."
 QUESTION = ('Question (Q): offer its own options again plus "Drop it", at most 4 options, with "Drop it" only once. If '
             'it has 4 already, leave "Drop it" out and say before the dialog that the user can type it. If the user '
@@ -51,7 +52,7 @@ def handovers(reply):
             ref = ref if ref.startswith("https:") else re.search(r"\d+$", ref).group()
             if ref not in refs:
                 refs.append(ref)
-    return refs[:MAX_PRS]
+    return refs
 
 
 def is_draft(ref, cwd):
@@ -77,9 +78,13 @@ def main():
     if not data or data.get("agent_id") or data.get("stop_hook_active"):
         return
     cwd = data.get("cwd") or os.getcwd()
+    refs = handovers(str(data.get("last_assistant_message") or ""))
+    with ThreadPoolExecutor(MAX_PRS) as pool:
+        drafts = list(pool.map(lambda ref: is_draft(ref, cwd), refs[:MAX_PRS]))
     notes = ["#%s is a draft. Finish what is left and mark it ready before you ask the user to merge or "
-             "review it." % ref.rsplit("/", 1)[-1]
-             for ref in handovers(str(data.get("last_assistant_message") or "")) if is_draft(ref, cwd)]
+             "review it." % ref.rsplit("/", 1)[-1] for ref, found in zip(refs, drafts) if found]
+    if notes and refs[MAX_PRS:]:
+        notes.append("Not checked: %s." % ", ".join("#" + ref.rsplit("/", 1)[-1] for ref in refs[MAX_PRS:]))
     hours = guard_lib.load_config().get("reask_hours")
     if not guard_lib.is_number(hours) or not hours > 0:
         hours = REASK_HOURS
