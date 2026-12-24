@@ -82,7 +82,7 @@ rewrites, destructive migrations, production deploys).
   match the PR. Start the `escalation` agent from the pushed branch and a short failure summary.
 - **Types.** Use a project specialist when one fits, else `orchestrator:worker` for code and
   `orchestrator:scout` for lookups. Use `general-purpose` for MCP tools and for reviews.
-- **Budget.** A worker gets 45 minutes and 60 tool calls, and a hook stops it there. Split a
+- **Budget.** A worker gets 45 minutes and 60 model round trips (a script with all its calls is one), and a hook stops it there. Split a
   larger brief before launch. Never resume a stopped worker: start a fresh one from its branch and
   handoff note. Message a finished agent only within about 5 minutes or if you need its context.
 - **Worktrees.** Every agent that writes or reviews gets `isolation: "worktree"`. After its completion

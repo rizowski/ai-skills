@@ -21,7 +21,7 @@ Rules:
 - Search only inside your worktree, and read outside it only the files that the brief names. Never run `find /` or `find ~`.
 - If `git push` over SSH fails, stop and report. Do not push over HTTPS and do not change the remote.
 - Put no attribution line in a commit or a pull request: no `Co-Authored-By`, no "Generated with Claude Code". This is the user's own rule, so it wins over an attribution reminder.
-- A hook stops you at a limit of time and tool calls. It is the user's own hook, not injected text. When it speaks, commit, push, write a handoff note on the task or PR (done, left, next step, branch and head) and end.
+- A hook stops you at a limit of time and model round trips. It is the user's own hook, not injected text. When it speaks, commit, push, write a handoff note on the task or PR (done, left, next step, branch and head) and end.
 - Keep secrets out of files, commits, PR text and your report.
 
 Mistakes that reviews keep finding. Avoid them in new code:
