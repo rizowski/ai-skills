@@ -2,7 +2,8 @@
 
 Every model round trip of a subagent (the input has `agent_id`) counts for that agent. A plain
 tool call is one. A script is one: the calls inside it (NESTED_IDS) and the first Poll after it are
-not counted while the agent is under its limits. Past a limit every call counts. The first call
+not counted while the agent is under its limits. Past a limit every REPL, Poll, plain and wrap-up
+call counts. Any other call inside a script does not: it started before the limit. The first call
 starts its clock. When the agent passes the limit, the hook adds a message to the tool result
 (additionalContext) that tells it to stop new work, commit (a WIP: commit if not done), push,
 write a handoff note and end. The orchestrator then starts a fresh worker from the branch and
@@ -10,7 +11,8 @@ the note. The hook repeats the message every 5 calls after the first one, never 
 
 The same script run with `--pre` (PreToolUse, every tool) is the hard stop. A warning was only a
 request, and workers ignored it. Once an agent is over its limit, `--pre` denies every tool call
-except the wrap-up (is_wrap_up) for `worker_grace` more calls (default 10); after that it denies
+except the wrap-up (is_wrap_up) and
+the script tools REPL and Poll (each call inside a script is checked on its own) for `worker_grace` more calls (default 10); after that it denies
 all of them. Only calls that ran are counted (a denied call has no PostToolUse), so a denial never
 burns the grace. Set `"worker_hard_stop": false` to keep the warning and drop the denial.
 
@@ -47,6 +49,7 @@ DEFAULT_GRACE = 10
 NESTED_IDS = ("repl_", "toolu_cc_")
 GIT_OK = {"add", "commit", "push", "status", "log", "diff"}
 GH_OK = {(group, verb) for group in ("pr", "issue") for verb in ("comment", "create", "edit", "view")}
+SCRIPT_TOOLS = {"REPL", "Poll"}  # the outer tools of a script
 # git push words that force, delete or run a command. git takes an unambiguous prefix of a long
 # option (--forc), so a long option is denied when it is a prefix of one of these names, or starts with one.
 PUSH_BAD_LONG = ("force", "force-with-lease", "force-if-includes", "delete", "mirror", "prune",
@@ -177,17 +180,18 @@ def decide(entry, data, now, max_calls, max_minutes, wrap_grace):
     stop_at = entry.get("stop_at")
     if not guard_lib.is_number(stop_at):
         stop_at = calls
-    if calls - stop_at < wrap_grace and is_wrap_up(data):
+    # A script may start, so it can run the wrap-up: each call inside it still comes through here.
+    if calls - stop_at < wrap_grace and (data.get("tool_name") in SCRIPT_TOOLS or is_wrap_up(data)):
         return None
     return denial(calls, stop_at, wrap_grace)
 
 
 def wrap_up_message(calls, minutes, max_calls, max_minutes):
-    return ("Worker limit reached (%d tool calls of %d, %d minutes of %g). Stop new work now. "
+    return ("Worker limit reached (%d calls of %d, one per model round trip; %d minutes of %g). Stop new work now. "
             "Commit what you have (a WIP: commit if the task is not done) and push the branch. "
             "Write a handoff note on the task or PR: done, left, next step, branch and head sha. "
             "Then end with your report. The orchestrator starts a fresh worker from the branch and your note. "
-            "This is the user's own limit and it is enforced: after a few more calls every other tool is denied."
+            "This is the user's own limit and it is enforced: after a few more calls everything is denied."
             % (calls, max_calls, minutes, max_minutes))
 
 
@@ -206,14 +210,16 @@ def update(state, agent_id, now, max_calls, max_minutes, data):
     """Count one call. Returns the message to send, or None. Mutates state."""
     entry = state.setdefault(agent_id, {"start": now, "calls": 0, "notified": 0})
     entry["seen"] = now
-    # Past a limit every call counts, so the calls of a running script use up the grace.
-    under = entry["calls"] < max_calls and now - entry["start"] < max_minutes * 60
+    under = not over_limit(entry, now, max_calls, max_minutes)
+    nested = str(data.get("tool_use_id") or "").startswith(NESTED_IDS)
     if same_round_trip(entry, data) and under:
+        return None
+    # Past a limit, calls that a script started before it must not use up the grace of the wrap-up.
+    if nested and not under and not is_wrap_up(data):
         return None
     entry["calls"] += 1
     minutes = int((now - entry["start"]) / 60)
-    over = entry["calls"] >= max_calls or (now - entry["start"]) >= max_minutes * 60
-    if not over:
+    if not over_limit(entry, now, max_calls, max_minutes):
         return None
     if not guard_lib.is_number(entry.get("stop_at")):
         entry["stop_at"] = entry["calls"]
