@@ -542,10 +542,19 @@ class WorkerLimits(Base):
     def test_repeats_every_five_calls_only(self):
         self.mark()
         self.config(worker_max_calls=1)
-        self.assertIsNotNone(self.call())
+        wrap_up = {"tool_input": {"command": "git status"}}  # past the limit only the wrap-up counts
+        self.assertIsNotNone(self.call(**wrap_up))
         for _ in range(4):
-            self.assertIsNone(self.call())
-        self.assertIsNotNone(self.call())
+            self.assertIsNone(self.call(**wrap_up))
+        self.assertIsNotNone(self.call(**wrap_up))
+
+    def test_without_the_hard_stop_every_plain_call_still_counts(self):
+        self.mark()
+        self.config(worker_max_calls=1, worker_hard_stop=False)
+        self.assertIsNotNone(self.call(tool_name="Read"))
+        for _ in range(4):
+            self.assertIsNone(self.call(tool_name="Read"))
+        self.assertIsNotNone(self.call(tool_name="Read"))
 
     def test_time_limit(self):
         self.mark()
@@ -752,6 +761,7 @@ class WorkerHardStop(Base):
             self.assertEqual(self.pre("Read")["permissionDecision"], "deny")  # denied calls are not counted
         rc, _ = self.run_hook("worker_limits.py", {"session_id": "s1", "tool_name": "Bash", "agent_id": "a1",
                                                    "agent_type": "orchestrator:worker",
+                                                   "tool_input": {"command": "git push origin x"},
                                                    "hook_event_name": "PostToolUseFailure"})
         with open(os.path.join(self.state, "worker_limits.json")) as f:
             self.assertEqual(json.load(f)["a1"]["calls"], 6)  # a failed call is counted
@@ -768,7 +778,7 @@ class WorkerHardStop(Base):
 
 
 class WorkerScripts(Base):
-    """Calls made inside one script (nested ids) are one round trip: only the outer call counts."""
+    """Calls made inside one script (nested ids) never count: only the outer call does."""
 
     def setUp(self):
         super().setUp()
@@ -821,10 +831,9 @@ class WorkerScripts(Base):
         self.age(46)
         self.assertEqual(self.hook("Read", "repl_2", "--pre")["permissionDecision"], "deny")
         self.assertIn("Worker limit reached", self.hook("Bash", "repl_2")["additionalContext"])
-        for i in range(2):  # past the limit nested calls count, so they use up the grace
-            self.assertIsNone(self.hook("Bash", "repl_w%d" % i, "--pre"))
-            self.hook("Bash", "repl_w%d" % i)
-        self.assertEqual(self.hook("Bash", "repl_3", "--pre")["permissionDecision"], "deny")
+        self.assertIsNone(self.hook("Bash", "repl_3"))  # one message, not one for each nested call
+        self.assertEqual((self.entry()["calls"], self.entry()["stop_at"]), (0, 0))
+        self.assertIsNone(self.hook("Bash", "repl_4", "--pre", command="git push origin x"))
 
     def reach_limit(self):
         for i in range(3):
@@ -844,6 +853,48 @@ class WorkerScripts(Base):
             self.hook("Bash", "repl_%d" % i, command="npm test")
         self.assertEqual(self.entry()["calls"], 3)
         self.assertIsNone(self.hook("Bash", "repl_push", "--pre", command="git push origin x"))
+
+    def test_parallel_plain_calls_at_the_limit_leave_the_grace_whole(self):
+        self.reach_limit()
+        for i in range(10):
+            self.assertIsNone(self.hook("Read", "toolu_01x%d" % i))
+        for i in range(3):
+            self.hook("Bash", "repl_v%d" % i, command="gh pr view 3")
+        self.assertEqual(self.entry()["calls"], 3)
+        self.assertIsNone(self.hook("Bash", "toolu_01push", "--pre", command="git push origin x"))
+
+    def test_a_wrap_up_script_past_the_limit_costs_one_call(self):
+        self.reach_limit()
+        self.assertIsNone(self.hook("REPL", "toolu_01r", "--pre"))
+        self.hook("REPL", "toolu_01r")
+        for i, command in enumerate(("git commit -m x", "git push origin x", "gh pr comment 3 --body x")):
+            self.assertIsNone(self.hook("Bash", "repl_%d" % i, "--pre", command=command), command)
+            self.hook("Bash", "repl_%d" % i, command=command)
+        self.assertIsNone(self.hook("Poll", "toolu_01p", "--pre"))
+        self.hook("Poll", "toolu_01p")
+        self.assertEqual(self.entry()["calls"], 4)
+        self.hook("Poll", "toolu_01q")  # a later Poll counts
+        self.assertEqual(self.entry()["calls"], 5)
+
+    def test_the_grace_ends_after_ten_scripts(self):
+        self.config(worker_max_calls=3, worker_grace=10)
+        self.reach_limit()
+        for i in range(10):
+            self.assertIsNone(self.hook("REPL", "toolu_01r%d" % i, "--pre"), i)
+            self.hook("Bash", "repl_%d" % i)
+            self.hook("REPL", "toolu_01r%d" % i)
+            self.hook("Poll", "toolu_01p%d" % i)
+        self.assertEqual(self.entry()["calls"], 13)
+        for tool, call_id in (("REPL", "toolu_01z"), ("Bash", "repl_z"), ("Bash", "toolu_01y")):
+            self.assertEqual(self.hook(tool, call_id, "--pre")["permissionDecision"], "deny")
+
+    def test_a_nested_edit_past_the_limit_is_denied(self):
+        self.reach_limit()
+        self.hook("REPL", "toolu_01r")
+        denied = self.hook("Edit", "repl_1", "--pre")
+        self.assertEqual(denied["permissionDecision"], "deny")
+        self.assertIn("one script", denied["permissionDecisionReason"])
+        self.assertIn("denied at once", denied["permissionDecisionReason"])
 
     def test_the_grace_ends_for_scripts(self):
         self.reach_limit()
