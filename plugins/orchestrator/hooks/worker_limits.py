@@ -1,16 +1,20 @@
 """Worker limits: a PostToolUse warning and a PreToolUse hard stop for a worker subagent.
 
-Every tool call of a subagent (the input has `agent_id`) counts for that agent. The first call
-starts its clock. When the agent passes the limit, the hook adds a message to the tool result
-(additionalContext) that tells it to stop new work, commit (a WIP: commit if not done), push,
-write a handoff note and end. The orchestrator then starts a fresh worker from the branch and
-the note. The hook repeats the message every 5 calls after the first one, never on every call.
+A plain tool call counts one, also when it runs in parallel with others. A script (REPL) counts one:
+the calls inside it (NESTED_IDS) and the first Poll after it never count. Past a limit, a plain call
+counts only when `--pre` lets it through. Any other plain call that finishes then was already
+running, so it does not use up the grace. The first call starts its clock. When the agent passes the
+limit, the hook adds a message to the tool result (additionalContext) that tells it to stop new work,
+commit (a WIP: commit if not done), push, write a handoff note and end. The orchestrator then starts a
+fresh worker from the branch and the note. The hook repeats the message every 5 calls after the first
+one, never on every call.
 
 The same script run with `--pre` (PreToolUse, every tool) is the hard stop. A warning was only a
 request, and workers ignored it. Once an agent is over its limit, `--pre` denies every tool call
-except the wrap-up (is_wrap_up) for `worker_grace` more calls (default 10); after that it denies
-all of them. Only calls that ran are counted (a denied call has no PostToolUse), so a denial never
-burns the grace. Set `"worker_hard_stop": false` to keep the warning and drop the denial.
+except the wrap-up (is_wrap_up) and the script tools REPL and Poll, for `worker_grace` more counted
+calls (default 10). Each call inside a script is checked on its own. After the grace it denies all of
+them. Only calls that ran are counted (a denied call has no PostToolUse), so a denial never burns the
+grace. Set `"worker_hard_stop": false` to keep the warning and drop the denial.
 
 Limits (the first value that is set wins; a bad value is ignored):
   env ORCHESTRATOR_WORKER_MAX_CALLS / ORCHESTRATOR_WORKER_MAX_MINUTES
@@ -21,7 +25,7 @@ Config key to switch it off: "worker_limits": false.
 
 Only an agent whose `agent_type` is in `writing_agents` is counted. The main thread (no
 `agent_id`) and read-only agents never are. Input fields used: session_id, agent_id,
-agent_type, tool_name. State: worker_limits.json in the state folder, agents idle for a day dropped.
+agent_type, tool_name, tool_use_id. State: worker_limits.json in the state folder, agents idle for a day dropped.
 
 Each call reads, changes and writes the state under an exclusive lock (worker_limits.json.lock),
 so parallel calls never lose a count. When the lock is not free within LOCK_TIMEOUT seconds, the
@@ -41,8 +45,11 @@ import guard_lib  # noqa: E402
 DEFAULT_CALLS = 60
 DEFAULT_MINUTES = 45
 DEFAULT_GRACE = 10
+# tool_use_id prefixes of a call made from inside a script. An id from the model starts with "toolu_01".
+NESTED_IDS = ("repl_", "toolu_cc_")
 GIT_OK = {"add", "commit", "push", "status", "log", "diff"}
 GH_OK = {(group, verb) for group in ("pr", "issue") for verb in ("comment", "create", "edit", "view")}
+SCRIPT_TOOLS = {"REPL", "Poll"}  # the outer tools of a script
 # git push words that force, delete or run a command. git takes an unambiguous prefix of a long
 # option (--forc), so a long option is denied when it is a prefix of one of these names, or starts with one.
 PUSH_BAD_LONG = ("force", "force-with-lease", "force-if-includes", "delete", "mirror", "prune",
@@ -156,7 +163,13 @@ def denial(calls, stop_at, wrap_grace):
     return head + ("Only the wrap-up is allowed now. 1. git add and git commit your work (start the subject with WIP: "
                    "if it is not done). 2. git push origin <your branch>. 3. Post a handoff note with gh pr comment, "
                    "gh issue comment or the tracker comment tool: done, left, next commands. 4. Send your final report "
-                   "as your reply. Any other tool call is denied (%d wrap-up calls left)." % (wrap_grace - (calls - stop_at)))
+                   "as your reply. While 2 or more calls are left, one script (REPL) that runs the commit, the push "
+                   "and the note still works, and it counts as one call. Any other tool is denied at once, also "
+                   "inside a script (%d wrap-up calls left)." % (wrap_grace - (calls - stop_at)))
+
+
+def over_limit(entry, now, max_calls, max_minutes):
+    return entry["calls"] >= max_calls or now - entry["start"] >= max_minutes * 60
 
 
 def decide(entry, data, now, max_calls, max_minutes, wrap_grace):
@@ -164,40 +177,54 @@ def decide(entry, data, now, max_calls, max_minutes, wrap_grace):
     if not entry:
         return None
     calls = entry["calls"]
-    if calls < max_calls and now - entry["start"] < max_minutes * 60:
+    if not over_limit(entry, now, max_calls, max_minutes):
         return None
     stop_at = entry.get("stop_at")
     if not guard_lib.is_number(stop_at):
         stop_at = calls
-    if calls - stop_at < wrap_grace and is_wrap_up(data):
+    # A script may start, so it can run the wrap-up: each call inside it still comes through here.
+    if calls - stop_at < wrap_grace and (data.get("tool_name") in SCRIPT_TOOLS or is_wrap_up(data)):
         return None
     return denial(calls, stop_at, wrap_grace)
 
 
 def wrap_up_message(calls, minutes, max_calls, max_minutes):
-    return ("Worker limit reached (%d tool calls of %d, %d minutes of %g). Stop new work now. "
+    return ("Worker limit reached (%d calls of %d, a script counts as one; %d minutes of %g). Stop new work now. "
             "Commit what you have (a WIP: commit if the task is not done) and push the branch. "
             "Write a handoff note on the task or PR: done, left, next step, branch and head sha. "
             "Then end with your report. The orchestrator starts a fresh worker from the branch and your note. "
-            "This is the user's own limit and it is enforced: after a few more calls every other tool is denied."
+            "This is the user's own limit and it is enforced: only the wrap-up still works, as plain calls or in "
+            "one script. Any other tool is denied at once, and after a few more calls everything is denied."
             % (calls, max_calls, minutes, max_minutes))
 
 
-def update(state, agent_id, now, max_calls, max_minutes):
-    """Count one call. Returns the message to send, or None. Mutates state."""
+def counts(entry, data, stopped):
+    """True when a finished call counts. `stopped`: --pre was already denying calls. Mutates entry."""
+    if str(data.get("tool_use_id") or "").startswith(NESTED_IDS):
+        return False
+    name = data.get("tool_name")
+    if name == "REPL":
+        entry["poll_free"] = True  # the first Poll after a script collects its result
+    elif name == "Poll" and entry.pop("poll_free", False):
+        return False
+    # --pre denies any other call then, so one that finishes now was already running.
+    return not stopped or name in SCRIPT_TOOLS or is_wrap_up(data)
+
+
+def update(state, agent_id, now, max_calls, max_minutes, data, hard_stop=True):
+    """Record one finished call. Returns the message to send, or None. Mutates state."""
     entry = state.setdefault(agent_id, {"start": now, "calls": 0, "notified": 0})
-    entry["calls"] += 1
     entry["seen"] = now
-    minutes = int((now - entry["start"]) / 60)
-    over = entry["calls"] >= max_calls or (now - entry["start"]) >= max_minutes * 60
-    if not over:
+    counted = counts(entry, data, hard_stop and over_limit(entry, now, max_calls, max_minutes))
+    entry["calls"] += counted
+    if not over_limit(entry, now, max_calls, max_minutes):
         return None
     if not guard_lib.is_number(entry.get("stop_at")):
-        entry["stop_at"] = entry["calls"]
-    if entry["notified"] and entry["calls"] - entry["notified"] < REPEAT_EVERY:
+        entry["stop_at"] = entry["calls"]  # also for a call that does not count: the time limit may end a long script
+    elif not counted or entry["calls"] - entry["notified"] < REPEAT_EVERY:
         return None
     entry["notified"] = entry["calls"]
-    return wrap_up_message(entry["calls"], minutes, max_calls, max_minutes)
+    return wrap_up_message(entry["calls"], int((now - entry["start"]) / 60), max_calls, max_minutes)
 
 
 def clean(state, now):
@@ -209,14 +236,14 @@ def clean(state, now):
     return guard_lib.prune_state(good, now, STATE_TTL, "seen")
 
 
-def count_call(path, agent_id, max_calls, max_minutes, timeout=LOCK_TIMEOUT):
+def count_call(path, agent_id, max_calls, max_minutes, timeout=LOCK_TIMEOUT, data=None, hard_stop=True):
     """Count one call of agent_id in the state file at path. Returns the message to send, or None."""
     with guard_lib.file_lock(path + ".lock", timeout) as locked:
         if not locked:
             return None
         now = time.time()
         state = clean(guard_lib.read_json(path), now)
-        message = update(state, agent_id, now, max_calls, max_minutes)
+        message = update(state, agent_id, now, max_calls, max_minutes, data or {}, hard_stop)
         guard_lib.write_json_atomic(path, state)
     return message
 
@@ -242,7 +269,8 @@ def main():
                                                        "permissionDecisionReason": reason}})
         return
     # PostToolUse and PostToolUseFailure both count: a failed call is still a call.
-    message = count_call(path, agent_id, max_calls, max_minutes)
+    message = count_call(path, agent_id, max_calls, max_minutes, data=data,
+                         hard_stop=guard_lib.hook_enabled(cfg, "worker_hard_stop"))
     if message:
         event = data.get("hook_event_name") or "PostToolUse"
         guard_lib.emit({"hookSpecificOutput": {"hookEventName": event, "additionalContext": message}})
