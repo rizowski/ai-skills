@@ -767,5 +767,65 @@ class WorkerHardStop(Base):
         self.assertIsNone(self.pre())
 
 
+class WorkerScripts(Base):
+    """Calls made inside one script (nested ids) are one round trip: only the outer call counts."""
+
+    def setUp(self):
+        super().setUp()
+        self.mark()
+        self.config(worker_max_calls=3, worker_grace=2)
+
+    def hook(self, tool, call_id, *flags):
+        payload = {"session_id": "s1", "tool_name": tool, "tool_use_id": call_id, "agent_id": "a1",
+                   "agent_type": "orchestrator:worker", "tool_input": {"command": "git status"}}
+        out = subprocess.run([sys.executable, os.path.join(HERE, "worker_limits.py"), *flags],
+                             input=json.dumps(payload), capture_output=True, text=True, env=self.env, timeout=30)
+        self.assertEqual(out.returncode, 0)
+        return json.loads(out.stdout)["hookSpecificOutput"] if out.stdout else None
+
+    def entry(self):
+        with open(os.path.join(self.state, "worker_limits.json")) as f:
+            return json.load(f)["a1"]
+
+    def age(self, minutes):
+        path = os.path.join(self.state, "worker_limits.json")
+        state = {"a1": self.entry()}
+        state["a1"]["start"] -= minutes * 60
+        with open(path, "w") as f:
+            json.dump(state, f)
+
+    def test_script_with_nested_calls_counts_as_one(self):
+        for prefix in ("repl_", "toolu_cc_"):
+            for i in range(5):
+                self.assertIsNone(self.hook("Bash", prefix + str(i)))
+        self.assertIsNone(self.hook("REPL", "toolu_01a"))
+        self.assertEqual(self.entry()["calls"], 1)
+
+    def test_the_poll_after_a_script_is_the_same_call(self):
+        self.hook("REPL", "toolu_01a")
+        self.hook("Bash", "repl_1")
+        self.hook("Poll", "toolu_01b")
+        self.assertEqual(self.entry()["calls"], 1)
+        self.hook("Poll", "toolu_01c")  # a later wait is its own round trip
+        self.assertEqual(self.entry()["calls"], 2)
+
+    def test_plain_calls_count_one_each_and_the_limit_still_stops(self):
+        self.assertIsNone(self.hook("Bash", "toolu_01a"))
+        self.assertIsNone(self.hook("Read", "toolu_01b"))
+        self.assertEqual(self.entry()["calls"], 2)
+        self.assertIn("3 tool calls of 3", self.hook("REPL", "toolu_01c")["additionalContext"])
+        self.assertEqual(self.hook("Read", "repl_1", "--pre")["permissionDecision"], "deny")
+
+    def test_time_limit_stops_a_script_that_keeps_calling(self):
+        self.hook("Bash", "repl_1")  # a nested call starts the clock
+        self.age(46)
+        self.assertEqual(self.hook("Read", "repl_2", "--pre")["permissionDecision"], "deny")
+        self.assertIn("Worker limit reached", self.hook("Bash", "repl_2")["additionalContext"])
+        for i in range(2):  # past the limit nested calls count, so they use up the grace
+            self.assertIsNone(self.hook("Bash", "repl_w%d" % i, "--pre"))
+            self.hook("Bash", "repl_w%d" % i)
+        self.assertEqual(self.hook("Bash", "repl_3", "--pre")["permissionDecision"], "deny")
+
+
 if __name__ == "__main__":
     unittest.main()
