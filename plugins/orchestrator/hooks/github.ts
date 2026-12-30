@@ -1,7 +1,7 @@
 import type { Loaded, TaskGroup, TaskRow } from '../types'
 import type { GithubSource } from './config'
 import { readCached } from './cache'
-import type { Cached, Run } from './cache'
+import type { Cached, Limit, Run } from './cache'
 import { isRecord, tryJson } from './json'
 
 export const GITHUB_LABEL = 'GitHub'
@@ -34,18 +34,54 @@ const ghJson = async (run: Run, args: string[]): Promise<unknown> => {
   return parsed.value
 }
 
+// Both queries ask for `rateLimit`: the cache stops reading when few points are left.
+
+/** The fields of an item that the pane uses. Draft items have no number, so `content` is empty for them. */
+const ITEM_PAGE = `pageInfo{hasNextPage endCursor} nodes{fieldValueByName(name:"Status"){... on ProjectV2ItemFieldSingleSelectValue{name}} content{... on Issue{number title repository{nameWithOwner}} ... on PullRequest{number title repository{nameWithOwner}}}}`
+
+/** Every Project of the owner with its first page of items. Both queries take `$q`, a Project view filter that GitHub applies. */
+const PROJECTS_QUERY = `query($owner:String!,$q:String!){rateLimit{cost remaining resetAt} repositoryOwner(login:$owner){... on ProjectV2Owner{projectsV2(first:100){nodes{number title closed items(first:100,query:$q){${ITEM_PAGE}}}}}}}`
+
+const PAGE_QUERY = `query($owner:String!,$q:String!,$number:Int!,$after:String!){rateLimit{cost remaining resetAt} repositoryOwner(login:$owner){... on ProjectV2Owner{projectV2(number:$number){items(first:100,after:$after,query:$q){${ITEM_PAGE}}}}}}`
+
+/** Runs one query and returns `data.repositoryOwner`. */
+const ghOwner = async (run: Run, query: string, vars: string[], onLimit?: (limit: Limit) => void) => {
+  const answer = await ghJson(run, ['api', 'graphql', ...vars, '-f', `query=${query}`])
+  const data = isRecord(answer) && isRecord(answer.data) ? answer.data : undefined
+  if (isRecord(data?.rateLimit)) {
+    const { remaining, resetAt } = data.rateLimit
+    const reset = typeof resetAt === 'string' ? Date.parse(resetAt) : NaN
+    if (typeof remaining === 'number' && Number.isFinite(reset)) onLimit?.({ remaining, resetAt: reset })
+  }
+  if (!isRecord(data?.repositoryOwner)) throw new Error('gh api graphql gave no owner')
+
+  return data.repositoryOwner
+}
+
 const toProject = (value: unknown) =>
   isRecord(value) && typeof value.number === 'number' && typeof value.title === 'string' && value.closed !== true
-    ? [{ number: value.number, title: value.title }]
+    ? [{ number: value.number, title: value.title, items: value.items }]
     : []
 
 const toItem = (value: unknown): Item[] => {
   if (!isRecord(value) || !isRecord(value.content)) return []
   const { number, title, repository } = value.content
+  const status = isRecord(value.fieldValueByName) ? value.fieldValueByName.name : undefined
 
-  return typeof number === 'number' && typeof title === 'string' && typeof repository === 'string'
-    ? [{ number, title, repository, status: typeof value.status === 'string' ? value.status : '' }]
+  return typeof number === 'number' && typeof title === 'string' && isRecord(repository) && typeof repository.nameWithOwner === 'string'
+    ? [{ number, title, repository: repository.nameWithOwner, status: typeof status === 'string' ? status : '' }]
     : []
+}
+
+/** The items of one page of a Project, and the cursor of the next page when there is one. */
+const toPage = (page: unknown) => {
+  const nodes = isRecord(page) && Array.isArray(page.nodes) ? page.nodes : []
+  const info = isRecord(page) && isRecord(page.pageInfo) ? page.pageInfo : undefined
+
+  return {
+    items: nodes.flatMap(toItem),
+    after: info?.hasNextPage === true && typeof info.endCursor === 'string' ? info.endCursor : undefined,
+  }
 }
 
 /** Groups the items by Status in the order of `statuses` (matched without regard to case), each group sorted by issue number. */
@@ -77,42 +113,50 @@ const cacheKey = (source: GithubSource, owner: string, name: string | undefined)
 
 /**
  * Reads the issues and pull requests of this repository from the owner's
- * GitHub Projects, with the `gh` CLI, and keeps those whose Status is listed.
- * `known` lists the Project numbers that held items of this repository, and
- * `lastSeen` the Projects that existed at the last read. `gh project list` runs
- * every time; only the `known` Projects are read unless one is new. Throws when `gh` fails,
- * when no owner is known, or when a listed Project title does not exist.
+ * GitHub Projects with `gh api graphql`, and keeps those whose Status is listed.
+ * GitHub filters by repository and Status, so one query (1 point) reads every
+ * Project; a Project with more than 100 matching items costs one more query
+ * for each further page. Throws when `gh` fails, when no owner is known, or
+ * when a listed Project title does not exist.
  */
-const readProjects = async (source: GithubSource, remote: string | null | undefined, run: Run, known: number[] | undefined, lastSeen: number[] | undefined) => {
+const readProjects = async (
+  source: GithubSource,
+  remote: string | null | undefined,
+  run: Run,
+  onLimit?: (limit: Limit) => void,
+): Promise<Loaded> => {
   const repo = repoOfRemote(remote)
   const owner = source.owner ?? repo?.owner
   if (owner === undefined) throw new Error('no owner: the repository has no origin remote')
 
-  const listed = await ghJson(run, ['project', 'list', '--owner', owner, '--format', 'json', '--limit', '100'])
-  const open = isRecord(listed) && Array.isArray(listed.projects) ? listed.projects.flatMap(toProject) : []
+  const here = repo === undefined ? undefined : `${repo.owner}/${repo.name}`.toLowerCase()
+  const statuses = source.statuses.map(status => `"${status.replace(/"/g, '')}"`).join(',')
+  const filter = [...(here === undefined ? [] : [`repo:${here}`]), `status:${statuses}`].join(' ')
+  const vars = ['-f', `owner=${owner}`, '-f', `q=${filter}`]
+
+  const { projectsV2 } = await ghOwner(run, PROJECTS_QUERY, vars, onLimit)
+  const open = isRecord(projectsV2) && Array.isArray(projectsV2.nodes) ? projectsV2.nodes.flatMap(toProject) : []
   const missing = (source.projects ?? []).filter(title => !open.some(p => p.title === title))
   if (missing.length > 0) throw new Error(`${owner} has no open Project titled "${missing.join('", "')}"`)
   const wanted = source.projects === undefined ? open : open.filter(p => source.projects?.includes(p.title))
-  const seen = wanted.map(p => p.number)
-  // A Project that was not seen at the last read may hold items of this repository: read them all.
-  const isFull = known === undefined || lastSeen === undefined || seen.some(number => !lastSeen.includes(number))
-  const projects = isFull ? wanted : wanted.filter(p => known.includes(p.number))
 
   const lists = await Promise.all(
-    projects.map(p =>
-      ghJson(run, ['project', 'item-list', String(p.number), '--owner', owner, '--format', 'json', '--limit', '500']),
-    ),
-  )
-  const here = repo === undefined ? undefined : `${repo.owner}/${repo.name}`.toLowerCase()
-  const perProject = lists.map(list =>
-    (isRecord(list) && Array.isArray(list.items) ? list.items.flatMap(toItem) : []).filter(
-      item => here === undefined || item.repository.toLowerCase() === here,
-    ),
-  )
-  const items = perProject.flat()
-  const relevant = projects.filter((_, i) => (perProject[i]?.length ?? 0) > 0).map(p => p.number)
+    wanted.map(async p => {
+      let { items, after } = toPage(p.items)
+      while (after !== undefined) {
+        // -F makes the number an Int; the strings go with -f, so an all-digit one stays a string.
+        const { projectV2 } = await ghOwner(run, PAGE_QUERY, [...vars, '-F', `number=${p.number}`, '-f', `after=${after}`], onLimit)
+        const next = toPage(isRecord(projectV2) ? projectV2.items : undefined)
+        items = items.concat(next.items)
+        after = next.after
+      }
 
-  return { relevant, seen, isFull, loaded: { groups: groupByStatus(items, source.statuses) } satisfies Loaded }
+      return items
+    }),
+  )
+  const items = lists.flat().filter(item => here === undefined || item.repository.toLowerCase() === here)
+
+  return { groups: groupByStatus(items, source.statuses) }
 }
 
 /**
@@ -125,12 +169,10 @@ export const loadGithub = async (
   run: Run,
   cache?: GithubCache,
 ): Promise<Loaded> => {
-  if (cache === undefined) return (await readProjects(source, remote, run, undefined, undefined)).loaded
+  if (cache === undefined) return readProjects(source, remote, run)
   const repo = repoOfRemote(remote)
   const owner = source.owner ?? repo?.owner
   if (owner === undefined) throw new Error('no owner: the repository has no origin remote')
 
-  return readCached({ ...cache, key: cacheKey(source, owner, repo?.name) }, (known, seen) =>
-    readProjects(source, remote, run, known, seen),
-  )
+  return readCached({ ...cache, key: cacheKey(source, owner, repo?.name) }, onLimit => readProjects(source, remote, run, onLimit))
 }

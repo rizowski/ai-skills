@@ -20,9 +20,9 @@ const HOME = '/home/someone'
 const CONFIG_PATH = '/repo/.claude/orchestrator-tasks.json'
 const ABORTED = 'orchestrator: $.process.run(gh) aborted'
 
-const PROJECTS = { projects: [{ number: 1, title: 'Core', closed: false }] }
-const ITEMS = {
-  items: [{ status: 'Doing', title: 'Issue 7', content: { number: 7, title: 'Issue 7', repository: 'acme/shop', type: 'Issue' } }],
+const ITEM = { fieldValueByName: { name: 'Doing' }, content: { number: 7, title: 'Issue 7', repository: { nameWithOwner: 'acme/shop' } } }
+const ANSWER = {
+  data: { repositoryOwner: { projectsV2: { nodes: [{ number: 1, title: 'Core', closed: false, items: { pageInfo: { hasNextPage: false }, nodes: [ITEM] } }] } } },
 }
 
 type Shell = {
@@ -34,7 +34,7 @@ type Shell = {
   ghTimeouts?: (number | undefined)[]
   /** When set, every gh call is refused with this message. */
   ghError?: string
-  /** When set, every gh call that is not `gh api` never answers. */
+  /** When set, every gh call but `gh api rate_limit` never answers. */
   isHanging?: boolean
 }
 
@@ -73,7 +73,7 @@ const shell = (on: Parameters<TestBody>[1], state: Shell) => {
 
       return done('')
     }
-    if (rest[0] === 'api') return done(JSON.stringify({ remaining: 4000, reset: Date.UTC(2026, 10, 16, 13, 0) / 1000 }))
+    if (rest[1] === 'rate_limit') return done(JSON.stringify({ remaining: 4000, reset: Date.UTC(2026, 10, 16, 13, 0) / 1000 }))
     state.ghCalls.push(e.argv.join(' '))
     state.ghTimeouts?.push(e.init?.timeoutMs)
     if (state.isHanging) return new Promise<never>(() => undefined)
@@ -83,7 +83,7 @@ const shell = (on: Parameters<TestBody>[1], state: Shell) => {
       return { deny: ABORTED }
     }
 
-    return done(JSON.stringify(rest[1] === 'list' ? PROJECTS : ITEMS))
+    return done(JSON.stringify(ANSWER))
   })
 }
 
