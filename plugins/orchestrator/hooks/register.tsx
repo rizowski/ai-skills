@@ -276,7 +276,7 @@ const readPrsOnce = async ($: EngineInterface) => {
 const taskReads: Serial = { running: undefined, isStale: false }
 const ledgerReads: Serial = { running: undefined, isStale: false }
 const prReads: Serial = { running: undefined, isStale: false }
-/** Set by a refresh that follows a write: the shared GitHub read may be reused only if it is under 30 seconds old. */
+/** Set by a refresh that follows a write: the shared GitHub read may be reused only if it is under 60 seconds old. */
 let isForced = false
 /** The value of `isForced` that the read in progress started with. */
 let isReadForced = false

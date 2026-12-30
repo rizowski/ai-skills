@@ -221,8 +221,7 @@ How it works:
   - a `gh` command that changes an issue, a Project item or a pull request
   - a `pr_ready.py` or `ledger.py` command that writes, or an answered question
 - The tasks, the pull requests and the questions are read apart from each other. A read of the pull requests stops after 15 seconds, and a call to a tracker after 20 seconds.
-- The `github` source shares one read between all sessions. The result is kept for 10 minutes in `~/.claude/dev-mods/orchestrator-tasks-cache/`, and a lock makes one session read while the others wait. A check after a `gh` write reads again only when the shared result is older than 30 seconds.
-- After the first full scan, the pane reads only the Projects that held items of this repository. It scans every Project again after 24 hours, and after a `gh` write or `/orchestrator-tasks`.
+- The `github` source shares one read between all sessions. The result is kept for 10 minutes in `~/.claude/dev-mods/orchestrator-tasks-cache/`, and a lock makes one session read while the others wait. After a `gh` write, a check reads again only when the shared result is older than 60 seconds. One read is one `gh api graphql` query of 1 point for all Projects, plus 1 for each further page of 100 items. GitHub filters the items by repository and status.
 - After a failed read, no session reads GitHub for 5 minutes, then 10, 20, 40 and at most 60. After a rate limit error, none reads for 30 minutes. When fewer than 300 GraphQL points are left (the `gh api rate_limit` call costs none), none reads until the limit resets. The pane shows the time of the next read.
 - If a part cannot be read, the pane shows an error line for it, keeps its last list and tries again. It says `Loading…` until the first reads end.
 

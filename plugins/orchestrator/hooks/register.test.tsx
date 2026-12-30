@@ -48,10 +48,43 @@ const ghItem = (number: number, status: string | null, repository = 'acme/shop')
   content: { number, title: `Issue ${number}`, repository, type: 'Issue', body: 'long body that must never be drawn' },
 })
 
-const GH_ITEMS: Record<string, unknown> = {
+type GhItems = Record<string, { items: Array<{ status: string | null; content: Record<string, unknown> }> }>
+
+const GH_ITEMS: GhItems = {
   '1': { items: [ghItem(12, 'Review'), ghItem(7, 'Doing'), ghItem(9, 'Todo'), ghItem(30, 'Doing', 'acme/other')] },
   '2': { items: [ghItem(5, 'Review'), ghItem(8, null), { status: 'Doing', title: 'A draft', content: { type: 'DraftIssue', title: 'A draft' } }] },
 }
+
+/** One item of the fixtures as the GraphQL API gives it: a draft has no number or repository. */
+const toNode = ({ status, content }: GhItems[string]['items'][number]) => ({
+  fieldValueByName: status === null ? null : { name: status },
+  content: typeof content.number === 'number' ? { number: content.number, title: content.title, repository: { nameWithOwner: content.repository } } : {},
+})
+
+/** The `-f name=value` variable of a `gh api graphql` call. */
+const varOf = (argv: readonly string[], name: string) => argv.find(a => a.startsWith(`${name}=`))?.slice(name.length + 1)
+
+/** The answer of `gh api graphql` to either query of the pane, with `size` items to a page. */
+const graphql = (argv: readonly string[], projects = GH_PROJECTS, items: GhItems = GH_ITEMS, size = 100) => {
+  const page = (number: number, from: number) => {
+    const all = items[String(number)]?.items ?? []
+
+    return { pageInfo: { hasNextPage: from + size < all.length, endCursor: String(from + size) }, nodes: all.slice(from, from + size).map(toNode) }
+  }
+  const number = varOf(argv, 'number')
+  const repositoryOwner =
+    number === undefined
+      ? { projectsV2: { nodes: projects.projects.map(p => ({ ...p, items: page(p.number, 0) })) } }
+      : { projectV2: { items: page(Number(number), Number(varOf(argv, 'after'))) } }
+
+  return JSON.stringify({ data: { rateLimit: { cost: 1, remaining: 4000 }, repositoryOwner } })
+}
+
+/** A recorded `gh api graphql` call, without the text of the query. */
+const label = (argv: readonly string[]) => argv.filter(a => a !== '-f' && a !== '-F' && !a.startsWith('query=')).join(' ')
+
+const FILTER = 'q=repo:acme/shop status:"Doing","In progress","Review"'
+const READ = `gh api graphql owner=acme ${FILTER}`
 
 /** The answer to the pane's reads of the PRs and the ledger; state.test.tsx covers them. */
 const NO_STATE = { value: { exitCode: 0, stdout: '[]', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
@@ -63,15 +96,14 @@ const noState = (on: Parameters<TestBody>[1]) => {
   if (!shells.has(on)) on('process.run', () => NO_STATE)
 }
 
-/** Stands for the `gh` CLI: answers the project list and each project's items, and records each call. */
-const gh = (on: Parameters<TestBody>[1]) => {
+/** Stands for the `gh` CLI: answers the GraphQL queries, and records each call. */
+const gh = (on: Parameters<TestBody>[1], items: GhItems = GH_ITEMS, size = 100) => {
   const calls: string[] = []
   shells.add(on)
   on('process.run', (_, e) => {
     if (e.argv[0] === 'python3') return NO_STATE
-    calls.push(e.argv.join(' '))
-    const stdout =
-      e.argv[2] === 'list' ? JSON.stringify(GH_PROJECTS) : JSON.stringify(GH_ITEMS[e.argv[3] ?? ''] ?? { items: [] })
+    calls.push(label(e.argv))
+    const stdout = graphql(e.argv, GH_PROJECTS, items, size)
 
     return { value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
@@ -379,11 +411,7 @@ test('falls back to GitHub Projects when the mcp source does not answer', async 
   const calls = gh(on)
   await start($, on, JSON.stringify({ sources: [MCP, { type: 'github' }] }))
 
-  expect(calls).toEqual([
-    'gh project list --owner acme --format json --limit 100',
-    'gh project item-list 1 --owner acme --format json --limit 500',
-    'gh project item-list 2 --owner acme --format json --limit 500',
-  ])
+  expect(calls).toEqual([READ])
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface })
     expect((await ui.find({ type: 'Text', text: /Issue 7/ }))?.text).toBe('#7 Issue 7')
@@ -403,10 +431,7 @@ test('the project config file picks the owner, the projects and the statuses', a
   await start($, on, JSON.stringify({ sources: [{ type: 'github', owner: 'other-org', projects: ['Shop'], statuses: ['Review'] }] }))
 
   expect(mcpCalls).toBe(0)
-  expect(calls).toEqual([
-    'gh project list --owner other-org --format json --limit 100',
-    'gh project item-list 2 --owner other-org --format json --limit 500',
-  ])
+  expect(calls).toEqual(['gh api graphql owner=other-org q=repo:acme/shop status:"Review"'])
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(await drawn(ui)).toBe('Nothing in progress.')
   await ui.unmount()
@@ -416,12 +441,12 @@ test('a GitHub board with the column In Progress shows its tasks with no `status
   shells.add(on)
   on('process.run', (_, e) => {
     if (e.argv[0] === 'python3') return NO_STATE
-    const items: Record<string, unknown> = {
+    const items: GhItems = {
       '1': { items: [ghItem(7, 'In Progress'), ghItem(8, 'Todo'), ghItem(9, 'doing')] },
       '2': { items: [ghItem(7, 'Doing')] },
     }
 
-    return { value: { exitCode: 0, stdout: JSON.stringify(e.argv[2] === 'list' ? GH_PROJECTS : items[e.argv[3] ?? '']), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    return { value: { exitCode: 0, stdout: graphql(e.argv, GH_PROJECTS, items), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
   await start($, on, GITHUB_CONFIG)
 
@@ -482,7 +507,7 @@ test('a gh command that moves an issue refreshes the pane, and another command d
 
   await $.tool.call({ tool: 'Bash', command: 'gh project item-edit 2 --owner acme --url u --field Status --value Doing' })
   await clock.settle()
-  expect(calls.length).toBe(before + 3)
+  expect(calls.length).toBe(before + 1)
 })
 
 const CACHE = '/home/someone/.claude/dev-mods/orchestrator-tasks-cache'
@@ -492,9 +517,9 @@ const MINUTE = 60 * 1000
 /**
  * Stands for the shell and `gh` of a machine whose home is `/home/someone`:
  * `files` holds the cache and lock files, `limit` is the GraphQL points left,
- * `isFailing` makes every `gh project` command fail with a rate limit error,
- * and `isCut` has the engine cut every command from the next `gh project` on.
- * Records each `gh project` call in `calls`.
+ * `isFailing` makes every `gh api graphql` command fail with a rate limit error,
+ * and `isCut` has the engine cut every command from the next `gh api graphql` on.
+ * Records each `gh api graphql` call in `calls`.
  */
 const sharedGh = (on: Parameters<TestBody>[1], files: Map<string, string>, state: { remaining: number; isFailing: boolean; isCut?: boolean; projects?: typeof GH_PROJECTS; lockMtime?: number }) => {
   const calls: string[] = []
@@ -504,7 +529,7 @@ const sharedGh = (on: Parameters<TestBody>[1], files: Map<string, string>, state
   on('process.run', (_, e) => {
     if (e.argv[0] === 'python3') return NO_STATE
     const [cmd, ...rest] = e.argv
-    isDead = state.isCut === true && (isDead || (cmd === 'gh' && rest[0] === 'project'))
+    isDead = state.isCut === true && (isDead || (cmd === 'gh' && rest[1] === 'graphql'))
     if (isDead) return { deny: `orchestrator: $.process.run(${cmd}) aborted` }
     const done = (stdout: string, exitCode = 0, stderr = '') => ({
       value: { exitCode, stdout, stderr, isStdoutTruncated: false, isStderrTruncated: false },
@@ -537,61 +562,62 @@ const sharedGh = (on: Parameters<TestBody>[1], files: Map<string, string>, state
 
       return done('')
     }
-    if (rest[0] === 'api') {
+    if (rest[1] === 'rate_limit') {
       return done(JSON.stringify({ limit: 5000, remaining: state.remaining, used: 5000 - state.remaining, reset: Date.UTC(2026, 10, 16, 13, 0) / 1000 }))
     }
-    calls.push(e.argv.join(' '))
+    calls.push(label(e.argv))
     if (state.isFailing) return done('', 1, 'GraphQL: API rate limit already exceeded for user ID 1')
 
-    return done(rest[1] === 'list' ? JSON.stringify(state.projects ?? GH_PROJECTS) : JSON.stringify(GH_ITEMS[rest[2] ?? ''] ?? { items: [] }))
+    return done(graphql(e.argv, state.projects))
   })
 
   return calls
 }
 
-const FULL_SCAN = [
-  'gh project list --owner acme --format json --limit 100',
-  'gh project item-list 1 --owner acme --format json --limit 500',
-  'gh project item-list 2 --owner acme --format json --limit 500',
-]
+const FULL_SCAN = [READ]
 
-test('one GitHub read serves every tick for ten minutes, then reads only the Projects that held this repository', async ($, on) => {
+test('one GitHub read serves every tick for ten minutes, then one query reads every Project again', async ($, on) => {
   const files = new Map<string, string>()
   const calls = sharedGh(on, files, { remaining: 4000, isFailing: false })
   const clock = await start($, on, GITHUB_CONFIG)
   expect(calls).toEqual(FULL_SCAN)
 
   await advance($, clock, 8 * MINUTE)
-  expect(calls).toHaveLength(3)
+  expect(calls).toHaveLength(1)
   expect(files.has(`${CACHE_FILE}.lock`)).toBe(false)
 
   await advance($, clock, 4 * MINUTE)
-  expect(calls.slice(3)).toEqual([
-    'gh project list --owner acme --format json --limit 100',
-    'gh project item-list 1 --owner acme --format json --limit 500',
-    'gh project item-list 2 --owner acme --format json --limit 500',
-  ])
+  expect(calls.slice(1)).toEqual(FULL_SCAN)
 })
 
-test('a Project that is new since the last read makes the next read a full scan', async ($, on) => {
+test('a Project that is new since the last read is in the next read', async ($, on) => {
   const files = new Map<string, string>()
-  const state = { remaining: 4000, isFailing: false, projects: GH_PROJECTS }
+  const state = { remaining: 4000, isFailing: false, projects: { projects: GH_PROJECTS.projects.filter(p => p.number !== 1) } }
   const calls = sharedGh(on, files, state)
   const clock = await start($, on, GITHUB_CONFIG)
-  expect(calls).toEqual(FULL_SCAN)
+  const shown = async () => {
+    const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+    const text = await drawn(ui)
+    await ui.unmount()
 
-  state.projects = { projects: [...GH_PROJECTS.projects, { number: 4, title: 'Fresh', closed: false }] }
-  await advance($, clock, 12 * MINUTE)
-  expect(calls.slice(3)).toEqual([
-    'gh project list --owner acme --format json --limit 100',
-    'gh project item-list 1 --owner acme --format json --limit 500',
-    'gh project item-list 2 --owner acme --format json --limit 500',
-    'gh project item-list 4 --owner acme --format json --limit 500',
-  ])
+    return text
+  }
+  expect(await shown()).not.toContain('Issue 7')
 
-  // Project 4 is seen now and held nothing, so the next read goes back to the short form.
+  state.projects = GH_PROJECTS
   await advance($, clock, 12 * MINUTE)
-  expect(calls.slice(7)).toEqual(FULL_SCAN)
+  expect(calls).toEqual([READ, READ])
+  expect(await shown()).toContain('Issue 7')
+})
+
+test('a Project with more items than one page is read to its end', async ($, on) => {
+  const calls = gh(on, { '1': { items: [ghItem(7, 'Doing'), ghItem(9, 'Doing'), ghItem(12, 'Doing')] } }, 2)
+  await start($, on, GITHUB_CONFIG)
+
+  expect(calls).toEqual([READ, `gh api graphql owner=acme ${FILTER} number=1 after=2`])
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await drawn(ui)).toContain('Issue 12')
+  await ui.unmount()
 })
 
 test('a session that finds a fresh shared cache reads nothing from GitHub', async ($, on) => {
@@ -614,7 +640,7 @@ test('a rate limit error stops every read until the back-off ends, and never ret
   const state = { remaining: 4000, isFailing: true }
   const calls = sharedGh(on, files, state)
   const clock = await start($, on, GITHUB_CONFIG)
-  expect(calls).toEqual(['gh project list --owner acme --format json --limit 100'])
+  expect(calls).toEqual(FULL_SCAN)
 
   await advance($, clock, 20 * MINUTE)
   expect(calls).toHaveLength(1)
@@ -670,22 +696,22 @@ test('a lock file that stays empty past the stale time is broken, and the sessio
   expect(files.has(`${CACHE_FILE}.lock`)).toBe(false)
 })
 
-test('a gh write right after a read does not read again, and a write after 30 seconds does', async ($, on) => {
+test('a gh write right after a read does not read again, and a write after 60 seconds does', async ($, on) => {
   on('tool.call', () => ({ result: { ok: true } }))
   const files = new Map<string, string>()
   const calls = sharedGh(on, files, { remaining: 4000, isFailing: false })
   const clock = await start($, on, GITHUB_CONFIG)
-  expect(calls).toHaveLength(3)
+  expect(calls).toHaveLength(1)
 
   const edit = 'gh project item-edit 2 --owner acme --url u --field Status --value Doing'
   await $.tool.call({ tool: 'Bash', command: edit })
   await clock.settle()
-  expect(calls).toHaveLength(3)
+  expect(calls).toHaveLength(1)
 
   await advance($, clock, MINUTE)
   await $.tool.call({ tool: 'Bash', command: edit })
   await clock.settle()
-  expect(calls).toHaveLength(6)
+  expect(calls).toHaveLength(2)
 })
 
 test('a forced read that the engine cut is still owed, also when it left its lock', async ($, on) => {
