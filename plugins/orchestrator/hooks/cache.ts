@@ -17,6 +17,9 @@ const BACKOFF_MAX_MS = 60 * MINUTE
 const RATE_LIMIT_BACKOFF_MS = 30 * MINUTE
 const LOCK_STALE_MS = 2 * MINUTE
 
+/** The GraphQL points left and when they reset, in ms. */
+export type Limit = { remaining: number; resetAt: number }
+
 /** What one read of GitHub leaves in the shared cache file. */
 export type Entry = {
   /** When the last good read ended; 0 when there is none. */
@@ -24,6 +27,8 @@ export type Entry = {
   loaded?: Loaded
   /** Reads that failed in a row. */
   failures?: number
+  /** The `rateLimit` of the last GraphQL answer. */
+  limit?: Limit
   /** No read starts before this time. */
   backoffUntil?: number
   /** The error that set `backoffUntil`. */
@@ -38,13 +43,13 @@ export type Cached = {
   now: number
   /** A write happened that makes the cache stale; skip the TTL (not the back-off). */
   isForced: boolean
-  /** Called when a forced read got a list that may be older than the write: another session holds the lock. */
+  /** Called when a forced read got a list that may be older than the write: another session holds the lock, or the last read is under 60 seconds old. */
   onOwed: () => void
   run: Run
 }
 
-/** One read of GitHub. */
-export type Fetch = () => Promise<Loaded>
+/** One read of GitHub. It passes the `rateLimit` of each GraphQL answer to `onLimit`. */
+export type Fetch = (onLimit: (limit: Limit) => void) => Promise<Loaded>
 
 /**
  * Whether an error is the engine's own abort of a call (its dispatch ended), which reads `<plugin>: $.process.run(<cmd>) aborted`. A gh message such as "connection aborted" is not one. That is
@@ -98,7 +103,7 @@ const takeLock = async (run: Run, lock: string, now: number, retry = true): Prom
   return 'held'
 }
 
-/** The GraphQL points left and when they reset. The REST `rate_limit` endpoint costs no points. */
+/** The limit before the first GraphQL answer and after a reset. The REST `rate_limit` endpoint costs no points. */
 const graphqlLimit = async (run: Run) => {
   const { exitCode, stdout } = await run(['gh', 'api', 'rate_limit', '--jq', '.resources.graphql']).catch(() => ({
     exitCode: 1,
@@ -133,33 +138,37 @@ export const readCached = async (cache: Cached, fetch: Fetch): Promise<Loaded> =
   const first = await readEntry(run, file)
   if ((first.backoffUntil ?? 0) > now) throw new Error(backoffError(first))
   const maxAge = isForced ? FORCED_MIN_GAP_MS : CACHE_TTL_MS
-  if (first.loaded && now - first.fetchedAt < maxAge) return first.loaded
+  /** A cached list that is new enough; a forced read that settles for it is still owed. */
+  const reuse = (loaded: Loaded) => {
+    if (isForced) cache.onOwed()
+
+    return loaded
+  }
+  if (first.loaded && now - first.fetchedAt < maxAge) return reuse(first.loaded)
 
   const lock = `${file}.lock`
   if ((await takeLock(run, lock, now)) === 'held') {
     const other = await readEntry(run, file)
-    if (other.loaded) {
-      if (isForced) cache.onOwed()
-
-      return other.loaded
-    }
+    if (other.loaded) return reuse(other.loaded)
     throw new Error('Another session is reading GitHub. Waiting for it')
   }
   try {
     const entry = await readEntry(run, file)
     if ((entry.backoffUntil ?? 0) > now) throw new Error(backoffError(entry))
-    if (entry.loaded && now - entry.fetchedAt < maxAge) return entry.loaded
+    if (entry.loaded && now - entry.fetchedAt < maxAge) return reuse(entry.loaded)
 
-    const limit = await graphqlLimit(run)
+    // The last GraphQL answer counts until its reset; `gh api rate_limit` can show another number.
+    const limit = entry.limit !== undefined && entry.limit.resetAt > now ? entry.limit : await graphqlLimit(run)
     if (limit !== undefined && limit.remaining < LOW_POINTS) {
       const low = { ...entry, error: `Only ${limit.remaining} GitHub GraphQL points are left`, backoffUntil: limit.resetAt + 30 * 1000 }
       await writeEntry(run, file, low)
       throw new Error(backoffError(low))
     }
 
+    let seen = entry.limit
     try {
-      const loaded = await fetch()
-      await writeEntry(run, file, { fetchedAt: now, loaded, failures: 0 })
+      const loaded = await fetch(answered => (seen = answered))
+      await writeEntry(run, file, { fetchedAt: now, loaded, failures: 0, limit: seen })
 
       return loaded
     } catch (err) {
@@ -170,7 +179,7 @@ export const readCached = async (cache: Cached, fetch: Fetch): Promise<Loaded> =
       const delay = isRateLimitError(message)
         ? Math.max(RATE_LIMIT_BACKOFF_MS, (limit?.remaining === 0 ? limit.resetAt - now : 0))
         : Math.min(BACKOFF_BASE_MS * 2 ** (failures - 1), BACKOFF_MAX_MS)
-      await writeEntry(run, file, { ...entry, failures, error: message, backoffUntil: now + delay })
+      await writeEntry(run, file, { ...entry, limit: seen, failures, error: message, backoffUntil: now + delay })
       throw err
     }
   } finally {

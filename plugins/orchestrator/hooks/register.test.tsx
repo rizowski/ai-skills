@@ -65,7 +65,7 @@ const toNode = ({ status, content }: GhItems[string]['items'][number]) => ({
 const varOf = (argv: readonly string[], name: string) => argv.find(a => a.startsWith(`${name}=`))?.slice(name.length + 1)
 
 /** The answer of `gh api graphql` to either query of the pane, with `size` items to a page. */
-const graphql = (argv: readonly string[], projects = GH_PROJECTS, items: GhItems = GH_ITEMS, size = 100) => {
+const graphql = (argv: readonly string[], projects = GH_PROJECTS, items: GhItems = GH_ITEMS, size = 100, rateLimit: { remaining: number; resetAt?: string } = { remaining: 4000 }) => {
   const page = (number: number, from: number) => {
     const all = items[String(number)]?.items ?? []
 
@@ -77,7 +77,7 @@ const graphql = (argv: readonly string[], projects = GH_PROJECTS, items: GhItems
       ? { projectsV2: { nodes: projects.projects.map(p => ({ ...p, items: page(p.number, 0) })) } }
       : { projectV2: { items: page(Number(number), Number(varOf(argv, 'after'))) } }
 
-  return JSON.stringify({ data: { rateLimit: { cost: 1, remaining: 4000 }, repositoryOwner } })
+  return JSON.stringify({ data: { rateLimit: { cost: 1, ...rateLimit }, repositoryOwner } })
 }
 
 /** A recorded `gh api graphql` call, without the text of the query. */
@@ -521,7 +521,7 @@ const MINUTE = 60 * 1000
  * and `isCut` has the engine cut every command from the next `gh api graphql` on.
  * Records each `gh api graphql` call in `calls`.
  */
-const sharedGh = (on: Parameters<TestBody>[1], files: Map<string, string>, state: { remaining: number; isFailing: boolean; isCut?: boolean; projects?: typeof GH_PROJECTS; lockMtime?: number }) => {
+const sharedGh = (on: Parameters<TestBody>[1], files: Map<string, string>, state: { remaining: number; isFailing: boolean; isCut?: boolean; projects?: typeof GH_PROJECTS; lockMtime?: number; onLock?: () => void; graphql?: { remaining: number; resetAt: string } }) => {
   const calls: string[] = []
   let isDead = false
   shells.add(on)
@@ -555,6 +555,7 @@ const sharedGh = (on: Parameters<TestBody>[1], files: Map<string, string>, state
       if (script.includes('set -C')) {
         if (files.has(file)) return done('held\n')
         files.set(file, text)
+        state.onLock?.()
 
         return done('taken\n')
       }
@@ -568,7 +569,7 @@ const sharedGh = (on: Parameters<TestBody>[1], files: Map<string, string>, state
     calls.push(label(e.argv))
     if (state.isFailing) return done('', 1, 'GraphQL: API rate limit already exceeded for user ID 1')
 
-    return done(graphql(e.argv, state.projects))
+    return done(graphql(e.argv, state.projects, GH_ITEMS, 100, state.graphql))
   })
 
   return calls
@@ -711,6 +712,65 @@ test('a gh write right after a read does not read again, and a write after 60 se
   await advance($, clock, MINUTE)
   await $.tool.call({ tool: 'Bash', command: edit })
   await clock.settle()
+  expect(calls).toHaveLength(2)
+})
+
+test('a forced read skipped for the 60 second gap follows once, when the gap has passed', async ($, on) => {
+  on('tool.call', () => ({ result: { ok: true } }))
+  const calls = sharedGh(on, new Map(), { remaining: 4000, isFailing: false })
+  const clock = await start($, on, GITHUB_CONFIG)
+  await $.tool.call({ tool: 'Bash', command: 'gh issue close 7' })
+  await clock.settle()
+  expect(calls).toHaveLength(1)
+
+  await advance($, clock, 2 * MINUTE)
+  expect(calls).toHaveLength(2)
+  await advance($, clock, 4 * MINUTE)
+  expect(calls).toHaveLength(2)
+})
+
+test('a forced read that finds a fresh cache after taking the lock is still owed', async ($, on) => {
+  on('tool.call', () => ({ result: { ok: true } }))
+  const files = new Map<string, string>()
+  const state: Parameters<typeof sharedGh>[2] = { remaining: 4000, isFailing: false }
+  const calls = sharedGh(on, files, state)
+  const clock = await start($, on, GITHUB_CONFIG)
+  await advance($, clock, 8 * MINUTE)
+
+  // Another session writes its read between this session's look at the cache and its lock.
+  state.onLock = () => {
+    state.onLock = undefined
+    files.set(CACHE_FILE, JSON.stringify({ fetchedAt: Date.UTC(2026, 10, 16, 12, 8), loaded: { groups: [] } }))
+  }
+  await $.tool.call({ tool: 'Bash', command: 'gh issue close 7' })
+  await clock.settle()
+  expect(calls).toHaveLength(1)
+
+  await advance($, clock, 2 * MINUTE)
+  expect(calls).toHaveLength(2)
+})
+
+test('the points left in the last GraphQL answer stop reads, whatever gh api rate_limit says', async ($, on) => {
+  const state = { remaining: 4000, isFailing: false, graphql: { remaining: 81, resetAt: '2026-11-16T12:40:00Z' } }
+  const calls = sharedGh(on, new Map(), state)
+  const clock = await start($, on, GITHUB_CONFIG)
+  await advance($, clock, 12 * MINUTE)
+  expect(calls).toHaveLength(1)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /Only 81 GitHub GraphQL points/ }))?.text).toBeDefined()
+  await ui.unmount()
+
+  // After the reset the old answer says nothing.
+  await advance($, clock, 32 * MINUTE)
+  expect(calls).toHaveLength(2)
+})
+
+test('a low gh api rate_limit does not stop a read when the last GraphQL answer had points left', async ($, on) => {
+  const state = { remaining: 4000, isFailing: false, graphql: { remaining: 3433, resetAt: '2026-11-16T13:00:00Z' } }
+  const calls = sharedGh(on, new Map(), state)
+  const clock = await start($, on, GITHUB_CONFIG)
+  state.remaining = 81
+  await advance($, clock, 12 * MINUTE)
   expect(calls).toHaveLength(2)
 })
 
